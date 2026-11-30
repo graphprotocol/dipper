@@ -1,5 +1,5 @@
--- Fixture for testing batch queries across multiple indexers
--- Creates agreements for 3 different indexers with various statuses
+-- Test data for queries across several indexers: 1 open request and the agreements of 3 indexers.
+-- Indexer A has 1 offered, 1 accepted and 1 it cancelled; B has 1 offered; C has only 1 expired.
 
 -- Insert an indexing request
 INSERT INTO dipper_reg_indexing_requests (id,

@@ -1,3 +1,6 @@
+-- Test data for reading agreements: 1 open request with 11 agreements under it. Together they have
+-- every status dipper writes, and 1 it doesn't know, which must be read as unknown.
+
 -- Insert an indexing request
 INSERT INTO dipper_reg_indexing_requests (id,
                                           created_at,

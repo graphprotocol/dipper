@@ -1,4 +1,6 @@
--- Insert multiple indexing requests
+-- Test data for reading indexing requests: 1 open, 1 cancelled, and 1 with a status this release
+-- doesn't know, which must be read as unknown.
+
 -- Indexing request #1: OPEN
 INSERT INTO dipper_reg_indexing_requests (id,
                                           created_at,

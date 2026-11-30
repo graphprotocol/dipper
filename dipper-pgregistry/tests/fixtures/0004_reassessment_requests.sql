@@ -1,4 +1,5 @@
--- Fixture for testing get_open_indexing_requests_for_reassessment
+-- Test data for picking the requests that are due a reassessment: 5 requests that differ in age,
+-- status and when they were last updated, so the right ones come back in the right order.
 
 -- Request #1: OPEN, created 2 hours ago (eligible for reassessment with 1 hour min age)
 INSERT INTO dipper_reg_indexing_requests (id,
