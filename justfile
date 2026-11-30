@@ -35,44 +35,6 @@ test-it *EXTRA_FLAGS:
     @printf "\e[1;92m[2/2]\e[0m Running public API integration tests...\n"
     cargo test {{EXTRA_FLAGS}} --test '*'
 
-# Create symbolic links for migration files
-create-migrations-links:
-    #!/usr/bin/env bash
-    set -euo pipefail
-
-    # The project root directory
-    ROOT_DIR="$(pwd)"
-
-    TARGET_DIRS=(
-        "${ROOT_DIR}/migrations"
-        "${ROOT_DIR}/bin/dipper-service/migrations"
-    )
-    SRC_DIRS=(
-        "${ROOT_DIR}/dipper-pgmq/migrations"
-        "${ROOT_DIR}/dipper-pgregistry/migrations"
-    )
-
-    # Create symbolic links for each target directory
-    for TARGET_DIR in "${TARGET_DIRS[@]}"; do
-        # Check if the target directory exists
-        if [ ! -d "$TARGET_DIR" ]; then
-            mkdir -p "$TARGET_DIR"
-        fi
-
-        # Create symbolic links from the source directories
-        for SRC_DIR in "${SRC_DIRS[@]}"; do
-            # If the source directory does not exist (or it's empty), skip it
-            if [ ! -d "$SRC_DIR" ] || [ -z "$(ls -A "$SRC_DIR" 2>/dev/null || true)" ]; then
-                continue
-            fi
-
-            # Create symbolic links relative to the target directory
-            ln --symbolic --relative --force "$SRC_DIR"/* "$TARGET_DIR"/
-        done
-
-        echo "Symbolic links created in '$TARGET_DIR'"
-    done
-
 # Install Git hooks
 install-git-hooks:
     #!/usr/bin/env bash
