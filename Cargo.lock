@@ -2708,7 +2708,6 @@ dependencies = [
  "serde_with",
  "snmalloc-rs",
  "sqlx",
- "test-with",
  "thegraph-core",
  "thiserror 2.0.18",
  "time",
@@ -7145,19 +7144,6 @@ dependencies = [
  "once_cell",
  "rustix",
  "windows-sys 0.61.2",
-]
-
-[[package]]
-name = "test-with"
-version = "0.14.11"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d75791778b593ea6d76454886a69cd37245c4c9af6fee37c42f024593bf1fb03"
-dependencies = [
- "proc-macro-error2",
- "proc-macro2",
- "quote",
- "regex",
- "syn 2.0.116",
 ]
 
 [[package]]

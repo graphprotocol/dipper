@@ -77,29 +77,15 @@ jobs:
         with:
           tool: cargo-nextest
 
-      # Install sops (needed for decrypting tests .env file)
-      - name: Setup sops
-        uses: nhedger/setup-sops@187c90dbb4e28c3225263886266a5b92baa7e5a1 # v2
-
-      # Install age (needed for decrypting tests .env file)
-      - name: Setup age
-        uses: alessiodionisi/setup-age-action@82b9aea163ade7fe23441552a514cf666b214077 # v1.3.0
-
       - name: Unit tests
-        uses: LNSD/sops-exec-action@6da1fbca63459d9796097496d5f5e6233555b31a # v1
-        env:
-          SOPS_AGE_KEY: ${{ secrets.IT_TESTS_AGE_KEY }}
-        with:
-          env_file: .env
-          run: cargo nextest run --all-features -E 'test(~tests::) - test(~tests::it_)'
+        run: cargo nextest run --all-features -E 'test(~tests::) - test(~tests::it_)'
 
       - name: Install integration tests dependencies
         run: |
             KEY=/usr/share/postgresql-common/pgdg/apt.postgresql.org.asc
-            # The postgresql-common package on the runner ships the Postgres signing key, so it
-            # is downloaded only where that is missing. The download is retried, with a time
-            # limit on each try: a connection postgresql.org drops would otherwise fail the job
-            # before any database test has run.
+            # The runner's postgresql-common ships the Postgres signing key, so it is downloaded
+            # only where that is missing. Each try has a time limit and is repeated if it fails:
+            # a dropped connection would otherwise fail the job before any database test has run.
             if [ -s "$KEY" ]; then
               echo "Using the Postgres signing key already at $KEY"
             else
@@ -134,24 +120,16 @@ jobs:
             exit 1
 
       - name: Integration tests (in-tree)
-        uses: LNSD/sops-exec-action@6da1fbca63459d9796097496d5f5e6233555b31a # v1
         env:
-          SOPS_AGE_KEY: ${{ secrets.IT_TESTS_AGE_KEY }}
           REDPANDA_BROKERS: localhost:9092
           REQUIRE_REDPANDA: '1'
-        with:
-          env_file: .env
-          run: cargo nextest run --all-features -E 'test(~tests::it_)'
+        run: cargo nextest run --all-features -E 'test(~tests::it_)'
 
       - name: Integration tests (public api)
-        uses: LNSD/sops-exec-action@6da1fbca63459d9796097496d5f5e6233555b31a # v1
         env:
-          SOPS_AGE_KEY: ${{ secrets.IT_TESTS_AGE_KEY }}
           REDPANDA_BROKERS: localhost:9092
           REQUIRE_REDPANDA: '1'
-        with:
-          env_file: .env
-          run: cargo nextest run --all-features -E 'kind(test)'
+        run: cargo nextest run --all-features -E 'kind(test)'
 
   format-rust:
     runs-on: ubuntu-latest
