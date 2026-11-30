@@ -79,6 +79,9 @@ mod tests {
             crates += 1;
             for migration in fs::read_dir(&migrations).expect("the migrations can be read") {
                 let path = migration.expect("a migration").path();
+                if path.extension().is_none_or(|extension| extension != "sql") {
+                    continue;
+                }
                 let name = path.file_name().expect("a file name").to_string_lossy();
                 let (version, _) = name.split_once('_').expect("a version, then a name");
                 by_version
