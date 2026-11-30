@@ -1,8 +1,10 @@
 -- no-transaction
--- Add each check on stored values, in a transaction of its own, so a busy table can't make it hold
--- locks on the others; one that stays busy fails this start, and the next start runs all of it
--- again. A check that a stored row breaks isn't added, and that is logged at each start: added, it
--- would refuse any later write to that row.
+-- Adds the checks that dipper_stored_value_checks() lists, so the database refuses values dipper
+-- couldn't read back. A check that a stored row breaks isn't added, since it would refuse any later
+-- write to that row; that is logged here and at each start.
+--
+-- Each check has a transaction of its own, so a busy table can't make it hold locks on the others.
+-- One that stays busy fails this start, and the next start runs all of it again.
 DO
 $$
 DECLARE
