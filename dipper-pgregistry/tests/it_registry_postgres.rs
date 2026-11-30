@@ -2947,7 +2947,11 @@ where
         .get_cancelling_agreements(100, 10, 0)
         .await
         .expect("cancelling query");
-    assert!(listed[0].abandoned);
+    let marked = listed
+        .iter()
+        .find(|cancelling| cancelling.agreement.id == agreement_id)
+        .expect("the abandoned agreement is being cancelled");
+    assert!(marked.abandoned);
 
     end(&registry, &agreement_id).await;
 

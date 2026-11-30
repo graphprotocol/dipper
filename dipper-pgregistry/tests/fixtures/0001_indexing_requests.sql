@@ -35,7 +35,10 @@ VALUES ('01930105-d664-79ad-8535-5b82b0ad1aab'::uuid,
         '\x000000000000a4b1'::bytea, -- arbitrum-one (chain_id: 42161)
         3);
 
--- Indexing request #3: Random state (should map to UNKNOWN)
+-- Indexing request #3: Random state (should map to UNKNOWN), as a newer release whose migrations
+-- widened the check could have stored
+ALTER TABLE dipper_reg_indexing_requests
+    DROP CONSTRAINT IF EXISTS dipper_reg_indexing_requests_status_known;
 INSERT INTO dipper_reg_indexing_requests (id,
                                           created_at,
                                           updated_at,
