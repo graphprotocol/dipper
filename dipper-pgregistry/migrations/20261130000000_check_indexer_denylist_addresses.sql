@@ -2,6 +2,8 @@
 -- every read of it, and with it every reassessment. Refuse such rows, have the procedures say what
 -- is wrong with an address, and have undeny_indexer say so when it removed nothing.
 
+SET LOCAL lock_timeout = '5s'; -- a busy table fails this start, rather than hang it
+
 -- A row of another length names no indexer, so dropping it lifts no denial. Each is logged.
 DO
 $$
