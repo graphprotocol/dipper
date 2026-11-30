@@ -34,11 +34,9 @@ fn connect_options(conf: &DbConfig) -> anyhow::Result<PgConnectOptions> {
     })
 }
 
-/// Connects the pool every database call of this process goes through, once the database
-/// answers. Each of its sessions belongs to the process with `writer` as its token: the writer
-/// fence lets its writes through only while that process is the writer, and a takeover by
-/// another process ends them (see [`crate::writer`]). The connections opened from the pool's
-/// options, such as the queue's listener and the Studio consumer's lock, belong to it too.
+/// Connects the pool every database call of this process goes through, once the database answers.
+/// Its sessions carry `writer` as their token: the writer fence lets their writes through only while
+/// this process is the writer, and a takeover ends them (see [`crate::writer`]).
 pub async fn connect(conf: &DbConfig, writer: Uuid) -> anyhow::Result<Pool<Postgres>> {
     let conn_options = connect_options(conf)?;
     // Without a password, dipper only gets in where the server asks for none.
@@ -96,10 +94,9 @@ pub async fn connect(conf: &DbConfig, writer: Uuid) -> anyhow::Result<Pool<Postg
     Ok(pool)
 }
 
-/// The pool of 1 connection a chain broadcast's writer check runs on, beside `pool`: a check holds
-/// its connection for as long as its broadcast lasts, so it gets one of its own rather than 1 the
-/// worker loops are counted on. Broadcasts take turns, so 1 is enough. Its session belongs to the
-/// same process as `pool`'s, as `dipper/<token>/broadcast`, and it connects when first used.
+/// The pool of 1 connection a chain broadcast's writer check runs on, held for as long as the
+/// broadcast lasts, so it isn't 1 the worker loops are counted on. Broadcasts take turns. Its session
+/// belongs to `pool`'s process, as `dipper/<token>/broadcast`, and connects when first used.
 pub fn broadcast_check_pool(pool: &Pool<Postgres>) -> Pool<Postgres> {
     let options = writer_fence::named(pool.connect_options().as_ref().clone(), "broadcast");
     PgPoolOptions::new()
@@ -119,6 +116,23 @@ pub async fn connect_operator(conf: &DbConfig) -> anyhow::Result<PgConnection> {
         .context("failed to open the DB session for migrations")
 }
 
+/// Warns, at each start, of the checks on stored values the database doesn't enforce because rows
+/// already stored break them.
+pub async fn warn_of_missing_checks(conn: &mut PgConnection) -> anyhow::Result<()> {
+    let missing = dipper_pgregistry::missing_stored_value_checks(conn)
+        .await
+        .context("failed to list the checks on stored values")?;
+    if !missing.is_empty() {
+        tracing::warn!(
+            event = "stored_value_checks_missing",
+            checks = ?missing,
+            "rows stored earlier break these checks, so the database doesn't enforce them. Correct \
+             the rows, then add the checks as dipper_stored_value_checks() gives them"
+        );
+    }
+    Ok(())
+}
+
 /// The longest 1 connection attempt may take while waiting for the database at startup.
 const CONNECT_ATTEMPT_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -132,12 +146,9 @@ enum ConnectFailure {
 }
 
 impl ConnectFailure {
-    /// Whether the attempt may succeed if made again. A database that cannot be reached, drops
-    /// the connection, does not answer, is still starting up or has no connection to spare may
-    /// be back soon. Anything else fails the same way each time, and ends the wait at once: a
-    /// refused password or a missing database, a certificate the TLS check rejects (rustls
-    /// reports those as invalid data), something other than Postgres answering (a protocol
-    /// error), or the connection set up wrongly.
+    /// Whether the attempt may succeed if made again: a database that can't be reached, drops the
+    /// connection, doesn't answer, is starting up or is full may be back soon. Anything else, such as
+    /// a refused password or certificate (invalid data to rustls), fails the same way each time.
     fn worth_retrying(&self) -> bool {
         match self {
             Self::TimedOut(_) => true,

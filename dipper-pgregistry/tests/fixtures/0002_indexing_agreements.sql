@@ -39,7 +39,7 @@ VALUES ('\x00000000000000000000000000000001'::bytea,
         'https://qyxrksoqsm.com/yrmgcijervj',
         '{
             "payer": "0x442a24985444cdc6a4db9503d354918d27b5ea97",
-            "service_provider": "0x442a24985444cdc6a4db9503d354918d27b5ea97",
+            "service_provider": "0xc509d8fdd5bd42d4915167b49375cc5680c3c604",
             "data_service": "0x442a24985444cdc6a4db9503d354918d27b5ea97",
             "deadline": 1700000300,
             "ends_at": 1700086400,
@@ -51,8 +51,8 @@ VALUES ('\x00000000000000000000000000000001'::bytea,
                 "tokens_per_second": "1",
                 "tokens_per_entity_per_second": "1",
                 "subgraph_deployment_id": "QmUzRg2HHMpbgf6Q4VHKNDbtBEJnyp5JWCh2gUX9AV6jXv",
-                "protocol_network": 1,
-                "chain_id": 1
+                "protocol_network": 42161,
+                "chain_id": 42161
             }
         }'::json);
 
@@ -78,7 +78,7 @@ VALUES ('\x00000000000000000000000000000002'::bytea,
         'https://qyxrksoqsm.com/yrmgcijervj',
         '{
             "payer": "0x442a24985444cdc6a4db9503d354918d27b5ea97",
-            "service_provider": "0x442a24985444cdc6a4db9503d354918d27b5ea97",
+            "service_provider": "0xc509d8fdd5bd42d4915167b49375cc5680c3c604",
             "data_service": "0x442a24985444cdc6a4db9503d354918d27b5ea97",
             "deadline": 1700000300,
             "ends_at": 1700086400,
@@ -90,8 +90,8 @@ VALUES ('\x00000000000000000000000000000002'::bytea,
                 "tokens_per_second": "1",
                 "tokens_per_entity_per_second": "1",
                 "subgraph_deployment_id": "QmUzRg2HHMpbgf6Q4VHKNDbtBEJnyp5JWCh2gUX9AV6jXv",
-                "protocol_network": 1,
-                "chain_id": 1
+                "protocol_network": 42161,
+                "chain_id": 42161
             }
         }'::json);
 
@@ -117,7 +117,7 @@ VALUES ('\x00000000000000000000000000000003'::bytea,
         'https://indexer2.example.com/graphql',
         '{
             "payer": "0x442a24985444cdc6a4db9503d354918d27b5ea97",
-            "service_provider": "0x442a24985444cdc6a4db9503d354918d27b5ea97",
+            "service_provider": "0xd609e9fdd6ce53e5a26278c50486dd6791d4d705",
             "data_service": "0x442a24985444cdc6a4db9503d354918d27b5ea97",
             "deadline": 1700000300,
             "ends_at": 1700086400,
@@ -129,8 +129,8 @@ VALUES ('\x00000000000000000000000000000003'::bytea,
                 "tokens_per_second": "1",
                 "tokens_per_entity_per_second": "1",
                 "subgraph_deployment_id": "QmUzRg2HHMpbgf6Q4VHKNDbtBEJnyp5JWCh2gUX9AV6jXv",
-                "protocol_network": 1,
-                "chain_id": 1
+                "protocol_network": 42161,
+                "chain_id": 42161
             }
         }'::json);
 
@@ -156,7 +156,7 @@ VALUES ('\x00000000000000000000000000000004'::bytea,
         'https://qyxrksoqsm.com/yrmgcijervj',
         '{
             "payer": "0x442a24985444cdc6a4db9503d354918d27b5ea97",
-            "service_provider": "0x442a24985444cdc6a4db9503d354918d27b5ea97",
+            "service_provider": "0xc509d8fdd5bd42d4915167b49375cc5680c3c604",
             "data_service": "0x442a24985444cdc6a4db9503d354918d27b5ea97",
             "deadline": 1700000300,
             "ends_at": 1700086400,
@@ -168,16 +168,12 @@ VALUES ('\x00000000000000000000000000000004'::bytea,
                 "tokens_per_second": "1",
                 "tokens_per_entity_per_second": "1",
                 "subgraph_deployment_id": "QmUzRg2HHMpbgf6Q4VHKNDbtBEJnyp5JWCh2gUX9AV6jXv",
-                "protocol_network": 1,
-                "chain_id": 1
+                "protocol_network": 42161,
+                "chain_id": 42161
             }
         }'::json);
 
--- Indexing agreement #5: CANCELLED_BY_REQUESTER
--- The cancellation of an indexing agreement is done by the requester
--- It implies that all agreements must be cancelled
-
--- Indexing agreement #6: CANCELLED_BY_INDEXER
+-- Indexing agreement #5: CANCELED_BY_INDEXER
 INSERT INTO dipper_reg_indexing_agreements (id,
                                             nonce_uuid,
                                             created_at,
@@ -192,14 +188,14 @@ VALUES ('\x00000000000000000000000000000005'::bytea,
         '019300e1-6568-751d-b006-420bb5dc1b9e'::uuid,
         timezone('UTC', now()),
         timezone('UTC', now()),
-        4, -- IndexingAgreementStatus::CancelledByIndexer
+        4, -- IndexingAgreementStatus::CanceledByIndexer
         '019300ce-4751-780e-b58c-bf696b67eb23'::uuid,
         'QmUzRg2HHMpbgf6Q4VHKNDbtBEJnyp5JWCh2gUX9AV6jXv',
         '\xc509d8fdd5bd42d4915167b49375cc5680c3c604'::bytea,
         'https://qyxrksoqsm.com/yrmgcijervj',
         '{
             "payer": "0x442a24985444cdc6a4db9503d354918d27b5ea97",
-            "service_provider": "0x442a24985444cdc6a4db9503d354918d27b5ea97",
+            "service_provider": "0xc509d8fdd5bd42d4915167b49375cc5680c3c604",
             "data_service": "0x442a24985444cdc6a4db9503d354918d27b5ea97",
             "deadline": 1700000300,
             "ends_at": 1700086400,
@@ -211,12 +207,12 @@ VALUES ('\x00000000000000000000000000000005'::bytea,
                 "tokens_per_second": "1",
                 "tokens_per_entity_per_second": "1",
                 "subgraph_deployment_id": "QmUzRg2HHMpbgf6Q4VHKNDbtBEJnyp5JWCh2gUX9AV6jXv",
-                "protocol_network": 1,
-                "chain_id": 1
+                "protocol_network": 42161,
+                "chain_id": 42161
             }
         }'::json);
 
--- Indexing agreement #7: EXPIRED
+-- Indexing agreement #6: EXPIRED
 INSERT INTO dipper_reg_indexing_agreements (id,
                                             nonce_uuid,
                                             created_at,
@@ -238,7 +234,7 @@ VALUES ('\x00000000000000000000000000000006'::bytea,
         'https://qyxrksoqsm.com/yrmgcijervj',
         '{
             "payer": "0x442a24985444cdc6a4db9503d354918d27b5ea97",
-            "service_provider": "0x442a24985444cdc6a4db9503d354918d27b5ea97",
+            "service_provider": "0xc509d8fdd5bd42d4915167b49375cc5680c3c604",
             "data_service": "0x442a24985444cdc6a4db9503d354918d27b5ea97",
             "deadline": 1700000300,
             "ends_at": 1700086400,
@@ -250,12 +246,19 @@ VALUES ('\x00000000000000000000000000000006'::bytea,
                 "tokens_per_second": "1",
                 "tokens_per_entity_per_second": "1",
                 "subgraph_deployment_id": "QmUzRg2HHMpbgf6Q4VHKNDbtBEJnyp5JWCh2gUX9AV6jXv",
-                "protocol_network": 1,
-                "chain_id": 1
+                "protocol_network": 42161,
+                "chain_id": 42161
             }
         }'::json);
 
--- Indexing agreement #8: Random state (should map to UNKNOWN)
+-- Indexing agreement #7: Random state (should map to UNKNOWN), as a newer release whose migrations
+-- widened the check could have stored
+DO
+$do$
+DECLARE
+    known TEXT := (SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE conname = 'dipper_reg_indexing_agreements_status_known');
+BEGIN
+ALTER TABLE dipper_reg_indexing_agreements DROP CONSTRAINT dipper_reg_indexing_agreements_status_known;
 INSERT INTO dipper_reg_indexing_agreements (id,
                                             nonce_uuid,
                                             created_at,
@@ -277,7 +280,7 @@ VALUES ('\x00000000000000000000000000000007'::bytea,
         'https://qyxrksoqsm.com/yrmgcijervj',
         '{
             "payer": "0x442a24985444cdc6a4db9503d354918d27b5ea97",
-            "service_provider": "0x442a24985444cdc6a4db9503d354918d27b5ea97",
+            "service_provider": "0xc509d8fdd5bd42d4915167b49375cc5680c3c604",
             "data_service": "0x442a24985444cdc6a4db9503d354918d27b5ea97",
             "deadline": 1700000300,
             "ends_at": 1700086400,
@@ -289,7 +292,166 @@ VALUES ('\x00000000000000000000000000000007'::bytea,
                 "tokens_per_second": "1",
                 "tokens_per_entity_per_second": "1",
                 "subgraph_deployment_id": "QmUzRg2HHMpbgf6Q4VHKNDbtBEJnyp5JWCh2gUX9AV6jXv",
-                "protocol_network": 1,
-                "chain_id": 1
+                "protocol_network": 42161,
+                "chain_id": 42161
+            }
+        }'::json);
+EXECUTE format('ALTER TABLE dipper_reg_indexing_agreements ADD CONSTRAINT dipper_reg_indexing_agreements_status_known %s NOT VALID', known);
+END
+$do$;
+
+-- Indexing agreement #8: CANCELED_BY_REQUESTER
+INSERT INTO dipper_reg_indexing_agreements (id,
+                                            nonce_uuid,
+                                            created_at,
+                                            updated_at,
+                                            status,
+                                            indexing_request_id,
+                                            deployment_id,
+                                            indexer_id,
+                                            indexer_url,
+                                            terms)
+VALUES ('\x00000000000000000000000000000008'::bytea,
+        '019300e6-1b04-7c1e-9d25-0f6b7a3c8d08'::uuid,
+        timezone('UTC', now()),
+        timezone('UTC', now()),
+        3, -- IndexingAgreementStatus::CanceledByRequester
+        '019300ce-4751-780e-b58c-bf696b67eb23'::uuid,
+        'QmUzRg2HHMpbgf6Q4VHKNDbtBEJnyp5JWCh2gUX9AV6jXv',
+        '\xc509d8fdd5bd42d4915167b49375cc5680c3c604'::bytea,
+        'https://qyxrksoqsm.com/yrmgcijervj',
+        '{
+            "payer": "0x442a24985444cdc6a4db9503d354918d27b5ea97",
+            "service_provider": "0xc509d8fdd5bd42d4915167b49375cc5680c3c604",
+            "data_service": "0x442a24985444cdc6a4db9503d354918d27b5ea97",
+            "deadline": 1700000300,
+            "ends_at": 1700086400,
+            "max_initial_tokens": "4096",
+            "max_ongoing_tokens_per_second": "1",
+            "min_seconds_per_collection": 86400,
+            "max_seconds_per_collection": 2419200,
+            "metadata": {
+                "tokens_per_second": "1",
+                "tokens_per_entity_per_second": "1",
+                "subgraph_deployment_id": "QmUzRg2HHMpbgf6Q4VHKNDbtBEJnyp5JWCh2gUX9AV6jXv",
+                "protocol_network": 42161,
+                "chain_id": 42161
+            }
+        }'::json);
+
+-- Indexing agreement #9: REJECTED
+INSERT INTO dipper_reg_indexing_agreements (id,
+                                            nonce_uuid,
+                                            created_at,
+                                            updated_at,
+                                            status,
+                                            indexing_request_id,
+                                            deployment_id,
+                                            indexer_id,
+                                            indexer_url,
+                                            terms)
+VALUES ('\x00000000000000000000000000000009'::bytea,
+        '019300e6-2c15-7d2f-8e36-1a7c8b4d9e09'::uuid,
+        timezone('UTC', now()),
+        timezone('UTC', now()),
+        7, -- IndexingAgreementStatus::Rejected
+        '019300ce-4751-780e-b58c-bf696b67eb23'::uuid,
+        'QmUzRg2HHMpbgf6Q4VHKNDbtBEJnyp5JWCh2gUX9AV6jXv',
+        '\xc509d8fdd5bd42d4915167b49375cc5680c3c604'::bytea,
+        'https://qyxrksoqsm.com/yrmgcijervj',
+        '{
+            "payer": "0x442a24985444cdc6a4db9503d354918d27b5ea97",
+            "service_provider": "0xc509d8fdd5bd42d4915167b49375cc5680c3c604",
+            "data_service": "0x442a24985444cdc6a4db9503d354918d27b5ea97",
+            "deadline": 1700000300,
+            "ends_at": 1700086400,
+            "max_initial_tokens": "4096",
+            "max_ongoing_tokens_per_second": "1",
+            "min_seconds_per_collection": 86400,
+            "max_seconds_per_collection": 2419200,
+            "metadata": {
+                "tokens_per_second": "1",
+                "tokens_per_entity_per_second": "1",
+                "subgraph_deployment_id": "QmUzRg2HHMpbgf6Q4VHKNDbtBEJnyp5JWCh2gUX9AV6jXv",
+                "protocol_network": 42161,
+                "chain_id": 42161
+            }
+        }'::json);
+
+-- Indexing agreement #10: ABANDONED_BY_INDEXER
+INSERT INTO dipper_reg_indexing_agreements (id,
+                                            nonce_uuid,
+                                            created_at,
+                                            updated_at,
+                                            status,
+                                            indexing_request_id,
+                                            deployment_id,
+                                            indexer_id,
+                                            indexer_url,
+                                            terms)
+VALUES ('\x0000000000000000000000000000000a'::bytea,
+        '019300e6-3d26-7e30-9f47-2b8d9c5eaf0a'::uuid,
+        timezone('UTC', now()),
+        timezone('UTC', now()),
+        8, -- IndexingAgreementStatus::AbandonedByIndexer
+        '019300ce-4751-780e-b58c-bf696b67eb23'::uuid,
+        'QmUzRg2HHMpbgf6Q4VHKNDbtBEJnyp5JWCh2gUX9AV6jXv',
+        '\xc509d8fdd5bd42d4915167b49375cc5680c3c604'::bytea,
+        'https://qyxrksoqsm.com/yrmgcijervj',
+        '{
+            "payer": "0x442a24985444cdc6a4db9503d354918d27b5ea97",
+            "service_provider": "0xc509d8fdd5bd42d4915167b49375cc5680c3c604",
+            "data_service": "0x442a24985444cdc6a4db9503d354918d27b5ea97",
+            "deadline": 1700000300,
+            "ends_at": 1700086400,
+            "max_initial_tokens": "4096",
+            "max_ongoing_tokens_per_second": "1",
+            "min_seconds_per_collection": 86400,
+            "max_seconds_per_collection": 2419200,
+            "metadata": {
+                "tokens_per_second": "1",
+                "tokens_per_entity_per_second": "1",
+                "subgraph_deployment_id": "QmUzRg2HHMpbgf6Q4VHKNDbtBEJnyp5JWCh2gUX9AV6jXv",
+                "protocol_network": 42161,
+                "chain_id": 42161
+            }
+        }'::json);
+
+-- Indexing agreement #11: CANCELLING
+INSERT INTO dipper_reg_indexing_agreements (id,
+                                            nonce_uuid,
+                                            created_at,
+                                            updated_at,
+                                            status,
+                                            indexing_request_id,
+                                            deployment_id,
+                                            indexer_id,
+                                            indexer_url,
+                                            terms)
+VALUES ('\x0000000000000000000000000000000b'::bytea,
+        '019300e6-4e37-7f41-8a58-3c9ead6fb00b'::uuid,
+        timezone('UTC', now()),
+        timezone('UTC', now()),
+        9, -- IndexingAgreementStatus::Cancelling
+        '019300ce-4751-780e-b58c-bf696b67eb23'::uuid,
+        'QmUzRg2HHMpbgf6Q4VHKNDbtBEJnyp5JWCh2gUX9AV6jXv',
+        '\xc509d8fdd5bd42d4915167b49375cc5680c3c604'::bytea,
+        'https://qyxrksoqsm.com/yrmgcijervj',
+        '{
+            "payer": "0x442a24985444cdc6a4db9503d354918d27b5ea97",
+            "service_provider": "0xc509d8fdd5bd42d4915167b49375cc5680c3c604",
+            "data_service": "0x442a24985444cdc6a4db9503d354918d27b5ea97",
+            "deadline": 1700000300,
+            "ends_at": 1700086400,
+            "max_initial_tokens": "4096",
+            "max_ongoing_tokens_per_second": "1",
+            "min_seconds_per_collection": 86400,
+            "max_seconds_per_collection": 2419200,
+            "metadata": {
+                "tokens_per_second": "1",
+                "tokens_per_entity_per_second": "1",
+                "subgraph_deployment_id": "QmUzRg2HHMpbgf6Q4VHKNDbtBEJnyp5JWCh2gUX9AV6jXv",
+                "protocol_network": 42161,
+                "chain_id": 42161
             }
         }'::json);

@@ -27,10 +27,9 @@ use thegraph_core::{
 use url::Url;
 use uuid::uuid;
 
-/// A temporary Postgres for a test, and how to connect to it: through its Unix socket only. pgtemp
-/// picks a free TCP port and starts Postgres on it a moment later, and in a parallel test run
-/// another process can take the port in between, which leaves the test waiting out its pool's
-/// timeout on a server that never started.
+/// A temporary Postgres for a test, reached through its Unix socket only: pgtemp picks a free TCP
+/// port before starting Postgres on it, and in a parallel run another process can take the port in
+/// between, leaving the test waiting on a server that never started.
 fn temp_postgres() -> (PgTempDB, PgConnectOptions) {
     let temp_db = PgTempDBBuilder::new()
         .with_config_param("listen_addresses", "")
@@ -44,11 +43,9 @@ fn temp_postgres() -> (PgTempDB, PgConnectOptions) {
     (temp_db, options)
 }
 
-/// Initialize a temporary database for integration testing, as dipper's start leaves it: the
-/// migrations run and every table fenced by an operator's session, and a pool whose sessions
-/// belong to the process that is the writer. Every test here so runs through the writer fence.
-///
-/// It returns the database connection pool and the temporary database guard.
+/// A temporary database as dipper's start leaves it, with its guard: the migrations run, every
+/// table fenced by an operator's session, and a pool whose sessions belong to the writer, so every
+/// test here runs through the writer fence.
 #[expect(
     clippy::expect_used,
     reason = "test setup; a failure should stop the test"
@@ -841,11 +838,8 @@ async fn get_pending_agreement_indexers_by_deployment_aggregation() {
         .expect("Failed to get aggregated agreements");
 
     //* Then
-    // Should return 3 deployments (only those with active agreements):
-    // - QmAAAAAA...1a -> [Indexer A] (Created)
-    // - QmBBBBBB...2b -> [Indexer A] (AcceptedOnChain)
-    // - QmDDDDDD...4d -> [Indexer B] (Created)
-    // CanceledByIndexer and Expired agreements should NOT be included
+    // Only the 3 deployments with an active agreement: QmAAAAAA...1a (indexer A, Created),
+    // QmBBBBBB...2b (indexer A, AcceptedOnChain) and QmDDDDDD...4d (indexer B, Created).
     assert_eq!(result.len(), 3);
 
     // Verify specific deployments
@@ -2223,6 +2217,271 @@ async fn indexer_denylist_excludes_expired_entries() {
     );
 }
 
+/// Deny the indexer at `address` the way an operator does.
+async fn deny(db: &Pool<Postgres>, address: &str, expires_in: &str) -> Result<(), sqlx::Error> {
+    sqlx::query("CALL deny_indexer($1, 'slow', 'test@example.com', $2)")
+        .bind(address)
+        .bind(expires_in)
+        .execute(db)
+        .await
+        .map(drop)
+}
+
+/// Take the indexer at `address` off the denylist the way an operator does.
+async fn undeny(db: &Pool<Postgres>, address: &str) -> Result<(), sqlx::Error> {
+    sqlx::query("CALL undeny_indexer($1)")
+        .bind(address)
+        .execute(db)
+        .await
+        .map(drop)
+}
+
+/// Deny the indexer at `address` from a session in the time zone `zone`.
+#[expect(
+    clippy::expect_used,
+    reason = "test helper; a failure should stop the test"
+)]
+async fn deny_in_zone(db: &Pool<Postgres>, zone: &str, address: &str, expires_in: &str) {
+    let mut tx = db.begin().await.expect("Failed to begin");
+    sqlx::query("SELECT set_config('TimeZone', $1, true)")
+        .bind(zone)
+        .execute(&mut *tx)
+        .await
+        .expect("Failed to set the time zone");
+    sqlx::query("CALL deny_indexer($1, 'slow', 'test@example.com', $2)")
+        .bind(address)
+        .bind(expires_in)
+        .execute(&mut *tx)
+        .await
+        .expect("Failed to deny");
+    tx.commit().await.expect("Failed to commit");
+}
+
+/// When the denial of `indexer` ends.
+#[expect(
+    clippy::expect_used,
+    reason = "test helper; a failure should stop the test"
+)]
+async fn denied_until(db: &Pool<Postgres>, indexer: IndexerId) -> time::OffsetDateTime {
+    let (expires_at,) =
+        sqlx::query_as("SELECT expires_at FROM dipper_indexer_denylist WHERE indexer_id = $1")
+            .bind(indexer.as_slice())
+            .fetch_one(db)
+            .await
+            .expect("Failed to read the denial");
+    expires_at
+}
+
+/// Whether `time` is within a minute of `from_now` from now.
+fn is_about(time: time::OffsetDateTime, from_now: time::Duration) -> bool {
+    (time - time::OffsetDateTime::now_utc() - from_now).abs() < time::Duration::minutes(1)
+}
+
+#[tokio::test]
+async fn deny_indexer_adds_an_indexer_however_its_address_is_written() {
+    //* Given
+    let (db, _temp_db) = temp_registry_db().await;
+    let registry = PgRegistry::new(db.clone());
+
+    //* When
+    deny(&db, "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "30 days")
+        .await
+        .expect("Failed to deny an address with its 0x");
+    deny(&db, "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB", "30 days")
+        .await
+        .expect("Failed to deny an upper case address without its 0x");
+
+    //* Then
+    let denylist = registry
+        .get_indexer_denylist()
+        .await
+        .expect("Failed to get denylist");
+    assert_eq!(denylist.len(), 2);
+    assert!(denylist.contains(&indexer_id!("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")));
+    assert!(denylist.contains(&indexer_id!("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")));
+}
+
+#[tokio::test]
+async fn deny_indexer_takes_an_interval_or_a_timestamp_and_replaces_an_earlier_denial() {
+    //* Given
+    let (db, _temp_db) = temp_registry_db().await;
+    let address = "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    let indexer = indexer_id!("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
+
+    //* When
+    deny(&db, address, "30 days").await.expect("an interval");
+    let first = denied_until(&db, indexer).await;
+    deny(&db, address, "3000-01-01").await.expect("a timestamp");
+    let second = denied_until(&db, indexer).await;
+    let neither = deny(&db, address, "soon").await;
+    let too_long = deny(&db, address, "10000000 years").await;
+
+    //* Then
+    assert!(is_about(first, time::Duration::days(30)), "{first}");
+    assert_eq!(second, time::macros::datetime!(3000-01-01 00:00 UTC));
+    assert!(neither.is_err(), "an expiry that is neither is refused");
+    assert_eq!(
+        denied_until(&db, indexer).await,
+        second,
+        "a refused call changes nothing"
+    );
+    let too_long = too_long.expect_err("it ends too late").to_string();
+    assert!(too_long.contains("out of range"), "{too_long}");
+}
+
+/// Postgres reads most dates as badly written intervals, and those in December as out of range.
+#[tokio::test]
+async fn deny_indexer_takes_a_date_in_any_month() {
+    //* Given
+    let (db, _temp_db) = temp_registry_db().await;
+    let address = "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    let indexer = indexer_id!("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
+
+    for (date, until) in [
+        ("2999-11-30", time::macros::datetime!(2999-11-30 00:00 UTC)),
+        ("2999-12-31", time::macros::datetime!(2999-12-31 00:00 UTC)),
+        (
+            "2999-12-31 10:00",
+            time::macros::datetime!(2999-12-31 10:00 UTC),
+        ),
+        ("12-31-2999", time::macros::datetime!(2999-12-31 00:00 UTC)),
+    ] {
+        //* When
+        deny(&db, address, date).await.expect(date);
+
+        //* Then
+        assert_eq!(denied_until(&db, indexer).await, until, "{date}");
+    }
+}
+
+#[tokio::test]
+async fn deny_indexer_ends_a_denial_at_the_same_time_in_any_session_time_zone() {
+    //* Given
+    let (db, _temp_db) = temp_registry_db().await;
+
+    //* When
+    for (zone, address) in [
+        ("Asia/Tokyo", "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"),
+        (
+            "America/New_York",
+            "0xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        ),
+    ] {
+        deny_in_zone(&db, zone, address, "2 hours").await;
+    }
+
+    //* Then
+    let rows: Vec<(
+        time::OffsetDateTime,
+        time::OffsetDateTime,
+        time::OffsetDateTime,
+    )> = sqlx::query_as("SELECT created_at, updated_at, expires_at FROM dipper_indexer_denylist")
+        .fetch_all(&db)
+        .await
+        .expect("Failed to read the denials");
+    assert_eq!(rows.len(), 2);
+    for (created_at, updated_at, expires_at) in rows {
+        assert!(is_about(created_at, time::Duration::ZERO), "{created_at}");
+        assert!(is_about(updated_at, time::Duration::ZERO), "{updated_at}");
+        assert!(
+            is_about(expires_at, time::Duration::hours(2)),
+            "{expires_at}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn deny_indexer_reads_a_timestamp_without_a_zone_as_utc_in_any_session_time_zone() {
+    //* Given
+    let (db, _temp_db) = temp_registry_db().await;
+
+    for zone in ["Asia/Tokyo", "America/New_York"] {
+        //* When
+        deny_in_zone(
+            &db,
+            zone,
+            "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "3000-01-01",
+        )
+        .await;
+
+        //* Then
+        assert_eq!(
+            denied_until(&db, indexer_id!("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")).await,
+            time::macros::datetime!(3000-01-01 00:00 UTC),
+            "{zone}"
+        );
+    }
+}
+
+/// Dipper reads the whole denylist at once, so a row it can't read would fail every read of it.
+#[tokio::test]
+async fn the_denylist_refuses_what_is_not_an_address() {
+    //* Given
+    let (db, _temp_db) = temp_registry_db().await;
+    let registry = PgRegistry::new(db.clone());
+
+    for not_an_address in [
+        "",
+        "0x1234",
+        "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "0xzzaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    ] {
+        //* When
+        let denied = deny(&db, not_an_address, "30 days").await;
+        let undenied = undeny(&db, not_an_address).await;
+
+        //* Then
+        for refused in [denied, undenied] {
+            let refusal = refused.expect_err("it is refused").to_string();
+            assert!(refusal.contains("not an indexer address"), "{refusal}");
+        }
+    }
+    let inserted = sqlx::query(
+        "INSERT INTO dipper_indexer_denylist (indexer_id, reason, created_by, expires_at) \
+         VALUES ('\\x1234', 'slow', 'test@example.com', '3000-01-01')",
+    )
+    .execute(&db)
+    .await;
+    assert!(inserted.is_err(), "nor is one inserted by hand allowed");
+    assert!(
+        registry
+            .get_indexer_denylist()
+            .await
+            .expect("the denylist can still be read")
+            .is_empty()
+    );
+}
+
+#[tokio::test]
+async fn undeny_indexer_removes_a_denial_and_says_so_when_there_is_none() {
+    //* Given
+    let (db, _temp_db) = temp_registry_db().await;
+    let registry = PgRegistry::new(db.clone());
+    let address = "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    deny(&db, address, "30 days").await.expect("Failed to deny");
+
+    //* When
+    let other = undeny(&db, "0xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb").await;
+    let removed = undeny(&db, address).await;
+    let again = undeny(&db, address).await;
+
+    //* Then
+    removed.expect("a denied indexer is removed");
+    for missing in [other, again] {
+        let refusal = missing.expect_err("there was none").to_string();
+        assert!(refusal.contains("not on the denylist"), "{refusal}");
+    }
+    assert!(
+        registry
+            .get_indexer_denylist()
+            .await
+            .expect("Failed to get denylist")
+            .is_empty()
+    );
+}
+
 // =============================================================================
 // Reassessment query tests
 // =============================================================================
@@ -2288,10 +2547,7 @@ async fn get_open_indexing_requests_for_reassessment_orders_by_updated_at() {
         .expect("Failed to get requests for reassessment");
 
     //* Then
-    // Results should be ordered by updated_at ASC (oldest first)
-    // Request #5 (updated 3 hours ago) should come first
-    // Request #2 (updated 2 hours ago) should come second
-    // Request #1 (updated 30 min ago) should come last
+    // Oldest update first: request #5 (3 hours ago), #2 (2 hours ago), then #1 (30 minutes ago).
     let expected_order: Vec<IndexingRequestId> = vec![
         uuid!("01940005-0005-7000-0005-000000000005").into(),
         uuid!("01940002-0002-7000-0002-000000000002").into(),
@@ -2753,7 +3009,11 @@ where
         .get_cancelling_agreements(100, 10, 0)
         .await
         .expect("cancelling query");
-    assert!(listed[0].abandoned);
+    let marked = listed
+        .iter()
+        .find(|cancelling| cancelling.agreement.id == agreement_id)
+        .expect("the abandoned agreement is being cancelled");
+    assert!(marked.abandoned);
 
     end(&registry, &agreement_id).await;
 
@@ -3334,10 +3594,9 @@ const MISS_INDEXER: &str = "1111111111111111111111111111111111111111";
 const MISS_DEPLOYMENT: &str = "QmAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA1a";
 const OTHER_DEPLOYMENT: &str = "QmBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB2b";
 
-/// Add an offer to indexer A on `deployment`, made 10 minutes before it was last updated
-/// `minutes_ago`, with its deadline 5 minutes before that update, as dipper marks an offer expired
-/// a grace after its deadline. A missed offer is one that landed on chain and expired with no
-/// reason given.
+/// Add an offer to indexer A on `deployment` that landed on chain and expired with no reason given,
+/// last updated `minutes_ago`: made 10 minutes before that, with its deadline 5 minutes before, as
+/// dipper marks an offer expired a grace after its deadline.
 async fn add_missed_offer(db: &Pool<Postgres>, n: u8, deployment: &str, minutes_ago: i32) {
     add_offer(db, n, deployment, 5, minutes_ago, None).await;
 }
@@ -4079,13 +4338,10 @@ async fn get_declined_indexers_manifest_too_large_uses_30_day_window() {
 
 // =============================================================================
 // apply_reconciliation_batch tests
-//
-// These exercise the production batch SQL path that the chain_listener loop
-// drives every poll. The chain_listener-level tests use a MockRegistry whose
-// batch falls back to the per-row trait default, so without these the real
-// `apply_reconciliation_batch` SQL is only validated by the single-row
-// `apply_reconciliation` tests above.
 // =============================================================================
+
+// The chain listener's own tests use a MockRegistry whose batch falls back to the per-row default,
+// so only these run the batch SQL that its loop drives every poll.
 
 #[tokio::test]
 async fn apply_reconciliation_batch_handles_all_four_item_shapes() {
@@ -4288,10 +4544,8 @@ async fn recording_a_missed_accept_announces_the_agreement_once() {
 
 #[tokio::test]
 async fn pending_emission_queries_cover_the_paired_accept_then_cancel() {
-    // Regression guard: an agreement accepted and then cancelled in a single
-    // snapshot (paired accept+cancel -- dipper was behind) ends up terminal, but
-    // must still surface for BOTH the accepted and terminated emission sweeps. The
-    // accepted event must not be lost just because the row is no longer
+    // An agreement accepted and cancelled in 1 snapshot, as when dipper was behind, must still
+    // surface for both the accepted and the terminated sweep, though it is no longer
     // AcceptedOnChain.
     let (db, _temp_db) = temp_registry_db().await;
     run_fixture(
@@ -4380,11 +4634,9 @@ async fn pending_emission_queries_cover_the_paired_accept_then_cancel() {
 
 #[tokio::test]
 async fn apply_reconciliation_batch_no_op_cas_miss_present_with_default_outcome() {
-    // Documents the contract the chain_listener relies on to distinguish
-    // "row CAS-guard didn't match" (default outcome present) from "whole
-    // batch failed" (id missing from outcome map). Without the pre-fill,
-    // the listener's batch-fail double-count fix would misclassify every
-    // CAS no-op as a batch failure.
+    // The chain listener tells "the row's status didn't match" (a default outcome) from "the whole
+    // batch failed" (no outcome) by this. Without the pre-fill it would count every no-op as a
+    // failed batch.
 
     //* Given
     let (db, _temp_db) = temp_registry_db().await;
@@ -4436,11 +4688,9 @@ async fn apply_reconciliation_batch_empty_input_is_ok() {
 
 #[tokio::test]
 async fn apply_reconciliation_batch_paired_rolls_back_on_unmatched_cancel() {
-    // The Accept-then-Cancel-in-one-snapshot invariant: if the accept
-    // landed but the paired cancel matched no row, commit would leave
-    // an AcceptedOnChain visible to concurrent readers without its
-    // follow-up cancel. The batch must roll back the whole tx so the
-    // accept doesn't land alone.
+    // If the accept landed but its paired cancel matched no row, a commit would show other readers
+    // an AcceptedOnChain row without its cancel, so the batch must roll back and not let the
+    // accept land alone.
 
     //* Given
     let (db, _temp_db) = temp_registry_db().await;
@@ -4454,10 +4704,8 @@ async fn apply_reconciliation_batch_paired_rolls_back_on_unmatched_cancel() {
 
     let created_id =
         IndexingAgreementId::from_bytes([0xaa, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]);
-    // Both cancel kinds' allowed_from already includes AcceptedOnChain,
-    // so a paired accept that lands always permits the cancel — the
-    // rollback path is unreachable from valid input under the current
-    // allowed_from sets. Asserts the corresponding success invariant.
+    // Both cancel kinds allow AcceptedOnChain, so a paired accept that lands always permits the
+    // cancel and the rollback can't be reached from valid input: this asserts the success.
     let items = vec![ReconciliationItem {
         agreement_id: created_id,
         apply_accept: true,
@@ -5220,10 +5468,9 @@ async fn a_database_that_refuses_the_idle_timeout_still_gives_a_connection_for_t
     assert!(conn.is_alive().await);
 }
 
-/// The lock's session has a name of its own, so that the session holding the lock can be
-/// told from the pool's in `pg_stat_activity` when someone has to end it by hand. It follows
-/// the pool's own name, so a takeover by another dipper process ends it with the rest of this
-/// process's sessions.
+/// The lock's session has a name of its own, so it can be told from the pool's in
+/// `pg_stat_activity` when someone has to end it by hand. The name follows the pool's, so a
+/// takeover by another dipper process ends it with the rest.
 #[tokio::test]
 async fn a_lock_connection_is_listed_by_the_database_under_its_name() {
     //* Given
@@ -6275,4 +6522,349 @@ async fn an_end_is_announced_once_its_transaction_is_known_or_after_an_hour() {
         pending().await,
         "goes out as soon as its transaction is known"
     );
+}
+
+// =============================================================================
+// Schema checks
+// =============================================================================
+
+/// A check that left out a status dipper writes would fail every write of it.
+#[tokio::test]
+async fn every_status_dipper_writes_can_be_stored() {
+    use num_traits::FromPrimitive as _;
+
+    //* Given
+    let (db, _temp_db) = temp_registry_db().await;
+    run_fixture(
+        &db,
+        include_str!("fixtures/0003_multi_indexer_agreements.sql"),
+    )
+    .await
+    .expect("Failed to run fixture");
+    let agreement_statuses: Vec<i32> = (-100..1_000)
+        .filter(|n| IndexingAgreementStatus::from_i32(*n).is_some())
+        .collect();
+    let request_statuses: Vec<i32> = (-100..1_000)
+        .filter(|n| IndexingRequestStatus::from_i32(*n).is_some())
+        .collect();
+    assert_eq!(agreement_statuses.len(), 9, "{agreement_statuses:?}");
+    assert_eq!(request_statuses.len(), 2, "{request_statuses:?}");
+
+    //* Then
+    for status in agreement_statuses {
+        sqlx::query("UPDATE dipper_reg_indexing_agreements SET status = $1 WHERE id = $2")
+            .bind(status)
+            .bind(fixture_agreement(0xcc))
+            .execute(&db)
+            .await
+            .unwrap_or_else(|err| panic!("agreement status {status} is refused: {err}"));
+    }
+    for status in request_statuses {
+        sqlx::query("UPDATE dipper_reg_indexing_requests SET status = $1")
+            .bind(status)
+            .execute(&db)
+            .await
+            .unwrap_or_else(|err| panic!("request status {status} is refused: {err}"));
+    }
+}
+
+#[tokio::test]
+async fn values_dipper_could_not_read_back_are_refused() {
+    //* Given
+    let (db, _temp_db) = temp_registry_db().await;
+    run_fixture(
+        &db,
+        include_str!("fixtures/0003_multi_indexer_agreements.sql"),
+    )
+    .await
+    .expect("Failed to run fixture");
+
+    for (check, bad_write) in [
+        (
+            "dipper_reg_indexing_requests_status_known",
+            "UPDATE dipper_reg_indexing_requests SET status = 22",
+        ),
+        (
+            "dipper_reg_indexing_requests_requested_by_20_bytes",
+            "UPDATE dipper_reg_indexing_requests SET requested_by = '\\x1234'",
+        ),
+        (
+            "dipper_reg_indexing_requests_chain_id_8_bytes",
+            "UPDATE dipper_reg_indexing_requests SET deployment_chain_id = '\\x01'",
+        ),
+        (
+            "dipper_reg_indexing_agreements_status_known",
+            "UPDATE dipper_reg_indexing_agreements SET status = 2",
+        ),
+        (
+            "dipper_reg_indexing_agreements_id_16_bytes",
+            "UPDATE dipper_reg_indexing_agreements SET id = id || '\\x00'::bytea",
+        ),
+        (
+            "dipper_reg_indexing_agreements_indexer_id_20_bytes",
+            "UPDATE dipper_reg_indexing_agreements SET indexer_id = indexer_id || '\\x00'::bytea",
+        ),
+        (
+            "dipper_reg_indexing_agreements_offer_tx_hash_32_bytes",
+            "UPDATE dipper_reg_indexing_agreements SET offer_tx_hash = '\\x1234'",
+        ),
+        (
+            "dipper_reg_indexing_agreements_terms_version_hash_32_bytes",
+            "UPDATE dipper_reg_indexing_agreements SET terms_version_hash = '\\x1234'",
+        ),
+        (
+            "dipper_reg_indexing_agreements_has_request",
+            "UPDATE dipper_reg_indexing_agreements SET indexing_request_id = NULL",
+        ),
+        (
+            "dipper_chain_listener_state_last_processed_id_16_bytes",
+            "INSERT INTO dipper_chain_listener_state \
+             (chain_id, last_processed_block, last_processed_id) VALUES (1, 1, '\\x1234')",
+        ),
+        (
+            "dipper_chain_listener_set_aside_agreement_id_16_bytes",
+            "INSERT INTO dipper_chain_listener_set_aside_changes (agreement_id, change_block) \
+         VALUES ('\\x1234', 1)",
+        ),
+        (
+            "dipper_indexer_dips_info_missing_indexer_id_20_bytes",
+            "INSERT INTO dipper_indexer_dips_info_missing (indexer_id, missing_secs) \
+         VALUES ('\\x1234', 1)",
+        ),
+        (
+            "dipper_reg_request_signing_times_requested_by_20_bytes",
+            "INSERT INTO dipper_reg_request_signing_times \
+             (requested_by, deployment_id, deployment_chain_id, newest_signed_at) \
+         VALUES ('\\x1234', 'Qm', '\\x000000000000a4b1', 1)",
+        ),
+        (
+            "dipper_reg_request_signing_times_chain_id_8_bytes",
+            "INSERT INTO dipper_reg_request_signing_times \
+             (requested_by, deployment_id, deployment_chain_id, newest_signed_at) \
+         VALUES ('\\x442a24985444cdc6a4db9503d354918d27b5ea97', 'Qm', '\\x01', 1)",
+        ),
+        (
+            "dipper_studio_set_aside_requests_requested_by_20_bytes",
+            "INSERT INTO dipper_studio_set_aside_requests \
+             (requested_by, deployment_id, deployment_chain_id, num_candidates, topic, \
+              partition_id, record_offset, event_id, reason, next_attempt_at) \
+         VALUES ('\\x1234', 'Qm', '\\x000000000000a4b1', 1, 't', 0, 0, 'e', 'r', now())",
+        ),
+        (
+            "dipper_studio_set_aside_requests_chain_id_8_bytes",
+            "INSERT INTO dipper_studio_set_aside_requests \
+             (requested_by, deployment_id, deployment_chain_id, num_candidates, topic, \
+              partition_id, record_offset, event_id, reason, next_attempt_at) \
+         VALUES ('\\x442a24985444cdc6a4db9503d354918d27b5ea97', 'Qm', '\\x01', 1, 't', 0, 0, \
+                 'e', 'r', now())",
+        ),
+    ] {
+        //* When
+        let written = sqlx::query(bad_write).execute(&db).await;
+
+        //* Then
+        let refused_by = match &written {
+            Err(sqlx::Error::Database(err)) => err.constraint(),
+            _ => None,
+        };
+        assert_eq!(refused_by, Some(check), "{bad_write}: {written:?}");
+    }
+}
+
+/// Every time column's default must mean the same in an operator's session, whatever its time
+/// zone, as in dipper's.
+#[tokio::test]
+async fn no_column_default_depends_on_the_session_time_zone() {
+    let (db, _temp_db) = temp_registry_db().await;
+
+    let depending: Vec<(String,)> = sqlx::query_as(
+        "SELECT table_name || '.' || column_name FROM information_schema.columns \
+         WHERE table_schema = current_schema() AND column_default IS NOT NULL \
+           AND (data_type = 'timestamp without time zone' \
+                OR (data_type = 'timestamp with time zone' \
+                    AND column_default NOT IN ('now()', 'CURRENT_TIMESTAMP', 'clock_timestamp()')))",
+    )
+    .fetch_all(&db)
+    .await
+    .expect("Failed to list the defaults");
+
+    assert!(depending.is_empty(), "{depending:?}");
+}
+
+#[tokio::test]
+async fn agreements_are_indexed_by_their_request() {
+    let (db, _temp_db) = temp_registry_db().await;
+
+    let (indexed,): (bool,) = sqlx::query_as(
+        "SELECT EXISTS (SELECT 1 FROM pg_index i \
+                        JOIN pg_attribute a ON a.attrelid = i.indrelid AND a.attnum = i.indkey[0] \
+                        WHERE i.indrelid = 'dipper_reg_indexing_agreements'::regclass \
+                          AND a.attname = 'indexing_request_id' \
+                          AND i.indpred IS NULL AND i.indisvalid)",
+    )
+    .fetch_one(&db)
+    .await
+    .expect("Failed to list the indexes");
+
+    assert!(indexed);
+}
+
+/// A connection as migrations use, to a database with only those before the checks applied.
+#[expect(
+    clippy::expect_used,
+    reason = "test helper; a failure should stop the test"
+)]
+async fn before_the_checks(base: &PgConnectOptions) -> sqlx::PgConnection {
+    let mut operator = writer_fence::operator_options(base.clone())
+        .connect()
+        .await
+        .expect("Failed to connect to temporary database");
+    let mut earlier = sqlx::migrate!("./migrations");
+    earlier.migrations = earlier
+        .iter()
+        .filter(|migration| migration.version < 20_261_130_000_000)
+        .cloned()
+        .collect();
+    earlier
+        .run(&mut operator)
+        .await
+        .expect("Failed to run the earlier migrations");
+    operator
+}
+
+/// The names of the checks on stored values that the database enforces.
+#[expect(
+    clippy::expect_used,
+    reason = "test helper; a failure should stop the test"
+)]
+async fn stored_value_checks(db: &mut sqlx::PgConnection) -> Vec<String> {
+    sqlx::query_scalar(
+        "SELECT conname::text FROM pg_constraint \
+         WHERE contype = 'c' AND conname ~ '^dipper_.*_(known|bytes|has_request)$' ORDER BY 1",
+    )
+    .fetch_all(db)
+    .await
+    .expect("Failed to list the checks")
+}
+
+/// A row stored before a check was added must not stop dipper from starting, or fail dipper's
+/// later writes to it.
+#[tokio::test]
+async fn the_migrations_apply_over_rows_the_checks_would_refuse() {
+    //* Given
+    let (_temp_db, base) = temp_postgres();
+    let mut operator = before_the_checks(&base).await;
+    operator
+        .execute(
+            r"
+            INSERT INTO dipper_indexer_denylist (indexer_id, reason, created_by, expires_at)
+            VALUES ('\x1234', 'slow', 'test@example.com', '3000-01-01'),
+                   ('\xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', 'slow', 'test@example.com',
+                    '3000-01-01');
+            INSERT INTO dipper_reg_indexing_requests
+                (id, created_at, updated_at, status, requested_by, deployment_id,
+                 deployment_chain_id)
+            VALUES (gen_random_uuid(), now(), now(), 22, '\x1234', 'Qm', '\x01');
+            ",
+        )
+        .await
+        .expect("Failed to store the earlier rows");
+
+    //* When
+    dipper_pgregistry::run_db_migrations(&mut operator)
+        .await
+        .expect("the later migrations apply");
+
+    //* Then
+    let denied: Vec<(Vec<u8>,)> = sqlx::query_as("SELECT indexer_id FROM dipper_indexer_denylist")
+        .fetch_all(&mut operator)
+        .await
+        .expect("Failed to read the denylist");
+    assert_eq!(
+        denied,
+        [(vec![0xaa; 20],)],
+        "only a row naming no indexer is dropped"
+    );
+    let checks = stored_value_checks(&mut operator).await;
+    assert_eq!(checks.len(), 14, "{checks:?}");
+    assert!(
+        !checks
+            .iter()
+            .any(|name| name.starts_with("dipper_reg_indexing_requests_")),
+        "the 3 checks the stored request breaks aren't added: {checks:?}"
+    );
+    let missing = dipper_pgregistry::missing_stored_value_checks(&mut operator)
+        .await
+        .expect("Failed to list the missing checks");
+    assert_eq!(missing.len(), 3, "each start names them: {missing:?}");
+    operator
+        .execute("UPDATE dipper_reg_indexing_requests SET updated_at = now()")
+        .await
+        .expect("the stored request can still be written");
+}
+
+/// A table that stays busy must not keep the others locked, and a start it fails can be repeated.
+#[tokio::test]
+async fn a_start_failed_by_a_busy_table_is_finished_by_the_next() {
+    //* Given
+    let (_temp_db, base) = temp_postgres();
+    let mut first_start = before_the_checks(&base).await;
+    let mut busy = writer_fence::operator_options(base.clone())
+        .connect()
+        .await
+        .expect("Failed to connect to temporary database");
+    busy.execute("BEGIN; SELECT 1 FROM dipper_reg_indexing_agreements")
+        .await
+        .expect("Failed to keep a table busy");
+
+    //* When
+    let failed = dipper_pgregistry::run_db_migrations(&mut first_start).await;
+    let mut other = writer_fence::operator_options(base.clone())
+        .connect()
+        .await
+        .expect("Failed to connect to temporary database");
+    let checks_so_far = stored_value_checks(&mut other).await;
+    let other_table = other
+        .execute("SET lock_timeout = '1s'; LOCK TABLE dipper_reg_indexing_requests IN SHARE MODE")
+        .await;
+    sqlx::Connection::close(first_start)
+        .await
+        .expect("Failed to disconnect");
+    busy.execute("ROLLBACK").await.expect("Failed to roll back");
+    let mut second_start = writer_fence::operator_options(base)
+        .connect()
+        .await
+        .expect("Failed to connect to temporary database");
+    let finished = dipper_pgregistry::run_db_migrations(&mut second_start).await;
+
+    //* Then
+    let failure = failed.expect_err("the busy table fails it").to_string();
+    assert!(failure.contains("lock timeout"), "{failure}");
+    assert_eq!(
+        checks_so_far.len(),
+        4,
+        "those on the tables before the busy one: {checks_so_far:?}"
+    );
+    other_table.expect("a table done before it isn't held");
+    finished.expect("the next start finishes the rest");
+    let checks = stored_value_checks(&mut second_start).await;
+    assert_eq!(checks.len(), 17, "{checks:?}");
+    let missing = dipper_pgregistry::missing_stored_value_checks(&mut second_start)
+        .await
+        .expect("Failed to list the missing checks");
+    assert!(missing.is_empty(), "{missing:?}");
+}
+
+/// On a new database every check is added, and holds for every row.
+#[tokio::test]
+async fn every_check_is_proven_on_a_new_database() {
+    let (db, _temp_db) = temp_registry_db().await;
+
+    let unproven: Vec<(String,)> =
+        sqlx::query_as("SELECT conname::text FROM pg_constraint WHERE NOT convalidated")
+            .fetch_all(&db)
+            .await
+            .expect("Failed to list the checks");
+
+    assert!(unproven.is_empty(), "{unproven:?}");
 }
