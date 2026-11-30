@@ -2217,6 +2217,209 @@ async fn indexer_denylist_excludes_expired_entries() {
     );
 }
 
+/// Deny the indexer at `address` the way an operator does.
+async fn deny(db: &Pool<Postgres>, address: &str, expires_in: &str) -> Result<(), sqlx::Error> {
+    sqlx::query("CALL deny_indexer($1, 'slow', 'test@example.com', $2)")
+        .bind(address)
+        .bind(expires_in)
+        .execute(db)
+        .await
+        .map(drop)
+}
+
+/// Take the indexer at `address` off the denylist the way an operator does.
+async fn undeny(db: &Pool<Postgres>, address: &str) -> Result<(), sqlx::Error> {
+    sqlx::query("CALL undeny_indexer($1)")
+        .bind(address)
+        .execute(db)
+        .await
+        .map(drop)
+}
+
+/// When the denial of `indexer` ends.
+#[expect(
+    clippy::expect_used,
+    reason = "test helper; a failure should stop the test"
+)]
+async fn denied_until(db: &Pool<Postgres>, indexer: IndexerId) -> time::OffsetDateTime {
+    let (expires_at,) =
+        sqlx::query_as("SELECT expires_at FROM dipper_indexer_denylist WHERE indexer_id = $1")
+            .bind(indexer.as_slice())
+            .fetch_one(db)
+            .await
+            .expect("Failed to read the denial");
+    expires_at
+}
+
+/// Whether `time` is within a minute of `from_now` from now.
+fn is_about(time: time::OffsetDateTime, from_now: time::Duration) -> bool {
+    (time - time::OffsetDateTime::now_utc() - from_now).abs() < time::Duration::minutes(1)
+}
+
+#[tokio::test]
+async fn deny_indexer_adds_an_indexer_however_its_address_is_written() {
+    //* Given
+    let (db, _temp_db) = temp_registry_db().await;
+    let registry = PgRegistry::new(db.clone());
+
+    //* When
+    deny(&db, "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "30 days")
+        .await
+        .expect("Failed to deny an address with its 0x");
+    deny(&db, "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB", "30 days")
+        .await
+        .expect("Failed to deny an upper case address without its 0x");
+
+    //* Then
+    let denylist = registry
+        .get_indexer_denylist()
+        .await
+        .expect("Failed to get denylist");
+    assert_eq!(denylist.len(), 2);
+    assert!(denylist.contains(&indexer_id!("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")));
+    assert!(denylist.contains(&indexer_id!("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")));
+}
+
+#[tokio::test]
+async fn deny_indexer_takes_an_interval_or_a_timestamp_and_replaces_an_earlier_denial() {
+    //* Given
+    let (db, _temp_db) = temp_registry_db().await;
+    let address = "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    let indexer = indexer_id!("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
+
+    //* When
+    deny(&db, address, "30 days").await.expect("an interval");
+    let first = denied_until(&db, indexer).await;
+    deny(&db, address, "3000-01-01").await.expect("a timestamp");
+    let second = denied_until(&db, indexer).await;
+    let neither = deny(&db, address, "soon").await;
+
+    //* Then
+    assert!(is_about(first, time::Duration::days(30)), "{first}");
+    assert_eq!(second, time::macros::datetime!(3000-01-01 00:00 UTC));
+    assert!(neither.is_err(), "an expiry that is neither is refused");
+    assert_eq!(
+        denied_until(&db, indexer).await,
+        second,
+        "a refused call changes nothing"
+    );
+}
+
+#[tokio::test]
+async fn deny_indexer_ends_a_denial_at_the_same_time_in_any_session_time_zone() {
+    //* Given
+    let (db, _temp_db) = temp_registry_db().await;
+
+    //* When
+    for (zone, address) in [
+        ("Asia/Tokyo", "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"),
+        (
+            "America/New_York",
+            "0xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        ),
+    ] {
+        let mut tx = db.begin().await.expect("Failed to begin");
+        sqlx::query("SELECT set_config('TimeZone', $1, true)")
+            .bind(zone)
+            .execute(&mut *tx)
+            .await
+            .expect("Failed to set the time zone");
+        sqlx::query("CALL deny_indexer($1, 'slow', 'test@example.com', '2 hours')")
+            .bind(address)
+            .execute(&mut *tx)
+            .await
+            .expect("Failed to deny");
+        tx.commit().await.expect("Failed to commit");
+    }
+
+    //* Then
+    let rows: Vec<(
+        time::OffsetDateTime,
+        time::OffsetDateTime,
+        time::OffsetDateTime,
+    )> = sqlx::query_as("SELECT created_at, updated_at, expires_at FROM dipper_indexer_denylist")
+        .fetch_all(&db)
+        .await
+        .expect("Failed to read the denials");
+    assert_eq!(rows.len(), 2);
+    for (created_at, updated_at, expires_at) in rows {
+        assert!(is_about(created_at, time::Duration::ZERO), "{created_at}");
+        assert!(is_about(updated_at, time::Duration::ZERO), "{updated_at}");
+        assert!(
+            is_about(expires_at, time::Duration::hours(2)),
+            "{expires_at}"
+        );
+    }
+}
+
+/// Dipper reads the whole denylist at once, so a row it can't read would fail every read of it.
+#[tokio::test]
+async fn the_denylist_refuses_what_is_not_an_address() {
+    //* Given
+    let (db, _temp_db) = temp_registry_db().await;
+    let registry = PgRegistry::new(db.clone());
+
+    for not_an_address in [
+        "",
+        "0x1234",
+        "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "0xzzaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    ] {
+        //* When
+        let denied = deny(&db, not_an_address, "30 days").await;
+        let undenied = undeny(&db, not_an_address).await;
+
+        //* Then
+        for refused in [denied, undenied] {
+            let refusal = refused.expect_err("it is refused").to_string();
+            assert!(refusal.contains("not an indexer address"), "{refusal}");
+        }
+    }
+    let inserted = sqlx::query(
+        "INSERT INTO dipper_indexer_denylist (indexer_id, reason, created_by, expires_at) \
+         VALUES ('\\x1234', 'slow', 'test@example.com', '3000-01-01')",
+    )
+    .execute(&db)
+    .await;
+    assert!(inserted.is_err(), "nor is one inserted by hand allowed");
+    assert!(
+        registry
+            .get_indexer_denylist()
+            .await
+            .expect("the denylist can still be read")
+            .is_empty()
+    );
+}
+
+#[tokio::test]
+async fn undeny_indexer_removes_a_denial_and_says_so_when_there_is_none() {
+    //* Given
+    let (db, _temp_db) = temp_registry_db().await;
+    let registry = PgRegistry::new(db.clone());
+    let address = "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    deny(&db, address, "30 days").await.expect("Failed to deny");
+
+    //* When
+    let other = undeny(&db, "0xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb").await;
+    let removed = undeny(&db, address).await;
+    let again = undeny(&db, address).await;
+
+    //* Then
+    removed.expect("a denied indexer is removed");
+    for missing in [other, again] {
+        let refusal = missing.expect_err("there was none").to_string();
+        assert!(refusal.contains("not on the denylist"), "{refusal}");
+    }
+    assert!(
+        registry
+            .get_indexer_denylist()
+            .await
+            .expect("Failed to get denylist")
+            .is_empty()
+    );
+}
+
 // =============================================================================
 // Reassessment query tests
 // =============================================================================
@@ -6253,4 +6456,225 @@ async fn an_end_is_announced_once_its_transaction_is_known_or_after_an_hour() {
         pending().await,
         "goes out as soon as its transaction is known"
     );
+}
+
+// =============================================================================
+// Schema checks
+// =============================================================================
+
+/// Postgres's codes for a row a CHECK refuses (`check_violation`) and for an empty value where
+/// there must be one (`not_null_violation`).
+const REFUSED_VALUE: [&str; 2] = ["23514", "23502"];
+
+/// A check that left out a status dipper writes would fail every write of it.
+#[tokio::test]
+async fn every_status_dipper_writes_can_be_stored() {
+    use num_traits::FromPrimitive as _;
+
+    //* Given
+    let (db, _temp_db) = temp_registry_db().await;
+    run_fixture(
+        &db,
+        include_str!("fixtures/0003_multi_indexer_agreements.sql"),
+    )
+    .await
+    .expect("Failed to run fixture");
+    let agreement_statuses: Vec<i32> = (-100..1_000)
+        .filter(|n| IndexingAgreementStatus::from_i32(*n).is_some())
+        .collect();
+    let request_statuses: Vec<i32> = (-100..1_000)
+        .filter(|n| IndexingRequestStatus::from_i32(*n).is_some())
+        .collect();
+    assert_eq!(agreement_statuses.len(), 9, "{agreement_statuses:?}");
+    assert_eq!(request_statuses.len(), 2, "{request_statuses:?}");
+
+    //* Then
+    for status in agreement_statuses {
+        sqlx::query("UPDATE dipper_reg_indexing_agreements SET status = $1 WHERE id = $2")
+            .bind(status)
+            .bind(fixture_agreement(0xcc))
+            .execute(&db)
+            .await
+            .unwrap_or_else(|err| panic!("agreement status {status} is refused: {err}"));
+    }
+    for status in request_statuses {
+        sqlx::query("UPDATE dipper_reg_indexing_requests SET status = $1")
+            .bind(status)
+            .execute(&db)
+            .await
+            .unwrap_or_else(|err| panic!("request status {status} is refused: {err}"));
+    }
+}
+
+#[tokio::test]
+async fn values_dipper_could_not_read_back_are_refused() {
+    //* Given
+    let (db, _temp_db) = temp_registry_db().await;
+    run_fixture(
+        &db,
+        include_str!("fixtures/0003_multi_indexer_agreements.sql"),
+    )
+    .await
+    .expect("Failed to run fixture");
+
+    for bad_write in [
+        "UPDATE dipper_reg_indexing_requests SET status = 22",
+        "UPDATE dipper_reg_indexing_requests SET requested_by = '\\x1234'",
+        "UPDATE dipper_reg_indexing_requests SET deployment_chain_id = '\\x01'",
+        "UPDATE dipper_reg_indexing_agreements SET status = 2",
+        "UPDATE dipper_reg_indexing_agreements SET id = id || '\\x00'::bytea",
+        "UPDATE dipper_reg_indexing_agreements SET indexer_id = indexer_id || '\\x00'::bytea",
+        "UPDATE dipper_reg_indexing_agreements SET offer_tx_hash = '\\x1234'",
+        "UPDATE dipper_reg_indexing_agreements SET terms_version_hash = '\\x1234'",
+        "UPDATE dipper_reg_indexing_agreements SET indexing_request_id = NULL",
+        "INSERT INTO dipper_chain_listener_state \
+             (chain_id, last_processed_block, last_processed_id) VALUES (1, 1, '\\x1234')",
+        "INSERT INTO dipper_chain_listener_set_aside_changes (agreement_id, change_block) \
+         VALUES ('\\x1234', 1)",
+        "INSERT INTO dipper_indexer_dips_info_missing (indexer_id, missing_secs) \
+         VALUES ('\\x1234', 1)",
+        "INSERT INTO dipper_reg_request_signing_times \
+             (requested_by, deployment_id, deployment_chain_id, newest_signed_at) \
+         VALUES ('\\x1234', 'Qm', '\\x000000000000a4b1', 1)",
+        "INSERT INTO dipper_reg_request_signing_times \
+             (requested_by, deployment_id, deployment_chain_id, newest_signed_at) \
+         VALUES ('\\x442a24985444cdc6a4db9503d354918d27b5ea97', 'Qm', '\\x01', 1)",
+        "INSERT INTO dipper_studio_set_aside_requests \
+             (requested_by, deployment_id, deployment_chain_id, num_candidates, topic, \
+              partition_id, record_offset, event_id, reason, next_attempt_at) \
+         VALUES ('\\x1234', 'Qm', '\\x000000000000a4b1', 1, 't', 0, 0, 'e', 'r', now())",
+        "INSERT INTO dipper_studio_set_aside_requests \
+             (requested_by, deployment_id, deployment_chain_id, num_candidates, topic, \
+              partition_id, record_offset, event_id, reason, next_attempt_at) \
+         VALUES ('\\x442a24985444cdc6a4db9503d354918d27b5ea97', 'Qm', '\\x01', 1, 't', 0, 0, \
+                 'e', 'r', now())",
+    ] {
+        //* When
+        let written = sqlx::query(bad_write).execute(&db).await;
+
+        //* Then
+        let code = match &written {
+            Err(sqlx::Error::Database(err)) => err.code().unwrap_or_default().into_owned(),
+            _ => String::new(),
+        };
+        assert!(
+            REFUSED_VALUE.contains(&code.as_str()),
+            "{bad_write}: {written:?}"
+        );
+    }
+}
+
+/// Every time column's default must mean the same in an operator's session, whatever its time
+/// zone, as in dipper's.
+#[tokio::test]
+async fn no_column_default_depends_on_the_session_time_zone() {
+    let (db, _temp_db) = temp_registry_db().await;
+
+    let depending: Vec<(String,)> = sqlx::query_as(
+        "SELECT table_name || '.' || column_name FROM information_schema.columns \
+         WHERE table_schema = current_schema() AND column_default ILIKE '%timezone%'",
+    )
+    .fetch_all(&db)
+    .await
+    .expect("Failed to list the defaults");
+
+    assert!(depending.is_empty(), "{depending:?}");
+}
+
+#[tokio::test]
+async fn agreements_are_indexed_by_their_request() {
+    let (db, _temp_db) = temp_registry_db().await;
+
+    let (indexed,): (bool,) = sqlx::query_as(
+        "SELECT EXISTS (SELECT 1 FROM pg_index i \
+                        JOIN pg_attribute a ON a.attrelid = i.indrelid AND a.attnum = i.indkey[0] \
+                        WHERE i.indrelid = 'dipper_reg_indexing_agreements'::regclass \
+                          AND a.attname = 'indexing_request_id' \
+                          AND i.indpred IS NULL AND i.indisvalid)",
+    )
+    .fetch_one(&db)
+    .await
+    .expect("Failed to list the indexes");
+
+    assert!(indexed);
+}
+
+/// A row stored before a check was added must not stop dipper from starting. On a new database
+/// every check holds for every row.
+#[tokio::test]
+async fn the_migrations_apply_over_rows_the_checks_would_refuse() {
+    //* Given
+    let (_temp_db, base) = temp_postgres();
+    let mut operator = writer_fence::operator_options(base)
+        .connect()
+        .await
+        .expect("Failed to connect to temporary database");
+    let mut before_the_checks = sqlx::migrate!("./migrations");
+    before_the_checks.migrations = before_the_checks
+        .iter()
+        .filter(|migration| migration.version < 20_261_130_000_000)
+        .cloned()
+        .collect();
+    before_the_checks
+        .run(&mut operator)
+        .await
+        .expect("Failed to run the earlier migrations");
+    operator
+        .execute(
+            r"
+            INSERT INTO dipper_indexer_denylist (indexer_id, reason, created_by, expires_at)
+            VALUES ('\x1234', 'slow', 'test@example.com', '3000-01-01'),
+                   ('\xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', 'slow', 'test@example.com',
+                    '3000-01-01');
+            INSERT INTO dipper_reg_indexing_requests
+                (id, created_at, updated_at, status, requested_by, deployment_id,
+                 deployment_chain_id)
+            VALUES (gen_random_uuid(), now(), now(), 22, '\x1234', 'Qm', '\x01');
+            ",
+        )
+        .await
+        .expect("Failed to store the earlier rows");
+
+    //* When
+    dipper_pgregistry::run_db_migrations(&mut operator)
+        .await
+        .expect("the later migrations apply");
+
+    //* Then
+    let denied: Vec<(Vec<u8>,)> = sqlx::query_as("SELECT indexer_id FROM dipper_indexer_denylist")
+        .fetch_all(&mut operator)
+        .await
+        .expect("Failed to read the denylist");
+    assert_eq!(
+        denied,
+        [(vec![0xaa; 20],)],
+        "only a row naming no indexer is dropped"
+    );
+    let unproven: Vec<(String,)> =
+        sqlx::query_as("SELECT conname::text FROM pg_constraint WHERE NOT convalidated ORDER BY 1")
+            .fetch_all(&mut operator)
+            .await
+            .expect("Failed to list the checks");
+    assert_eq!(
+        unproven.len(),
+        3,
+        "the checks the stored request breaks: {unproven:?}"
+    );
+    let stored = operator
+        .execute("UPDATE dipper_reg_indexing_requests SET status = 23")
+        .await;
+    assert!(stored.is_err(), "they still hold for what is written next");
+}
+
+#[tokio::test]
+async fn every_check_is_proven_on_a_new_database() {
+    let (db, _temp_db) = temp_registry_db().await;
+
+    let unproven: Vec<(String,)> =
+        sqlx::query_as("SELECT conname::text FROM pg_constraint WHERE NOT convalidated")
+            .fetch_all(&db)
+            .await
+            .expect("Failed to list the checks");
+
+    assert!(unproven.is_empty(), "{unproven:?}");
 }
