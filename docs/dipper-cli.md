@@ -73,6 +73,8 @@ You can use a `.env` file to store the configuration of the `indexings` and `agr
 dipper-cli indexings --env-file /path/to/.env <subcommand>
 ```
 
+Don't keep your only copy of a signing key in a `.env` at the root of this repository. Older branches and tags track a file of that name, so switching to one replaces yours without asking, and switching back deletes it.
+
 Each setting comes from the first of these that sets it: a command-line flag, a variable already set in your shell, then the file. The CLI prints a warning, naming the setting but never its value, whenever a flag or a shell variable overrides a setting in the file, whether you named it with `--env-file` or the CLI found it in the current directory. It also warns when the server URL and the signing key come from different places, naming both, so a variable left exported in your shell cannot quietly send a command to a different server. A flag or variable that repeats the file's value, even written differently, such as a URL without its trailing slash, raises no warning.
 
 Only `DIPS_` settings are read from a file. Other variables in it are not passed on, so a proxy setting such as `HTTPS_PROXY`, which the manifest and networks registry downloads in `set-target-candidates` follow, has to be exported in your shell. The `init keygen` and `init placeholder` commands read no file at all: they take the server URL from `--server-url` or from `DIPS_SERVER_URL` in your shell.
