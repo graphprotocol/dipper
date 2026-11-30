@@ -2314,6 +2314,7 @@ async fn deny_indexer_takes_an_interval_or_a_timestamp_and_replaces_an_earlier_d
     deny(&db, address, "3000-01-01").await.expect("a timestamp");
     let second = denied_until(&db, indexer).await;
     let neither = deny(&db, address, "soon").await;
+    let too_long = deny(&db, address, "10000000 years").await;
 
     //* Then
     assert!(is_about(first, time::Duration::days(30)), "{first}");
@@ -2324,6 +2325,33 @@ async fn deny_indexer_takes_an_interval_or_a_timestamp_and_replaces_an_earlier_d
         second,
         "a refused call changes nothing"
     );
+    let too_long = too_long.expect_err("it ends too late").to_string();
+    assert!(too_long.contains("out of range"), "{too_long}");
+}
+
+/// Postgres reads most dates as badly written intervals, and those in December as out of range.
+#[tokio::test]
+async fn deny_indexer_takes_a_date_in_any_month() {
+    //* Given
+    let (db, _temp_db) = temp_registry_db().await;
+    let address = "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    let indexer = indexer_id!("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
+
+    for (date, until) in [
+        ("2999-11-30", time::macros::datetime!(2999-11-30 00:00 UTC)),
+        ("2999-12-31", time::macros::datetime!(2999-12-31 00:00 UTC)),
+        (
+            "2999-12-31 10:00",
+            time::macros::datetime!(2999-12-31 10:00 UTC),
+        ),
+        ("12-31-2999", time::macros::datetime!(2999-12-31 00:00 UTC)),
+    ] {
+        //* When
+        deny(&db, address, date).await.expect(date);
+
+        //* Then
+        assert_eq!(denied_until(&db, indexer).await, until, "{date}");
+    }
 }
 
 #[tokio::test]

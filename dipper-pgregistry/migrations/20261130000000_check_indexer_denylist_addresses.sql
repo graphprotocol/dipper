@@ -52,15 +52,20 @@ CREATE OR REPLACE PROCEDURE deny_indexer(
 $$
 DECLARE
     indexer_bytes BYTEA := dipper_indexer_address(address);
+    lasts         INTERVAL;
     expiry        TIMESTAMPTZ;
 BEGIN
-    -- Try the expiry as an interval first, then as a timestamp.
+    -- Try the expiry as an interval first, then as a timestamp. Read as an interval, a date is
+    -- either badly written or, in December, out of range: '2026-12-31' is 2026 years, 12 months.
     BEGIN
-        expiry := now() + expires_in::interval;
+        lasts := expires_in::interval;
     EXCEPTION
-        WHEN invalid_datetime_format THEN
+        WHEN invalid_datetime_format OR interval_field_overflow THEN
             expiry := expires_in::timestamptz;
     END;
+    IF lasts IS NOT NULL THEN
+        expiry := now() + lasts;
+    END IF;
 
     INSERT INTO dipper_indexer_denylist (indexer_id, reason, created_by, expires_at)
     VALUES (indexer_bytes, reason, created_by, expiry)
