@@ -132,4 +132,4 @@ Dipper depends on the IISA service for every fresh selection decision, and there
 | `dipper-producer` | The Kafka producer emitting agreement lifecycle events |
 | `dipper-rpc` | The admin JSON-RPC and indexer gRPC definitions, plus the signed agreement types |
 
-Day-to-day commands live in the [justfile](./justfile): `just fmt`, `just check`, `just test-unit`, and `just test-it` cover formatting, lints, and tests. Please refer to [CONTRIBUTING.md](CONTRIBUTING.md) for more on how to contribute to this project.
+Day-to-day commands live in the [justfile](./justfile): `just fmt`, `just check`, `just test-unit`, and `just test-it` cover formatting, lints, and tests.
