@@ -6610,7 +6610,10 @@ async fn no_column_default_depends_on_the_session_time_zone() {
 
     let depending: Vec<(String,)> = sqlx::query_as(
         "SELECT table_name || '.' || column_name FROM information_schema.columns \
-         WHERE table_schema = current_schema() AND column_default ILIKE '%timezone%'",
+         WHERE table_schema = current_schema() AND column_default IS NOT NULL \
+           AND (data_type = 'timestamp without time zone' \
+                OR (data_type = 'timestamp with time zone' \
+                    AND column_default NOT IN ('now()', 'CURRENT_TIMESTAMP', 'clock_timestamp()')))",
     )
     .fetch_all(&db)
     .await
