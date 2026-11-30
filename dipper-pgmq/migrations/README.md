@@ -2,7 +2,7 @@
 
 These files build dipper's job queue, the list of background work it has to do. Dipper runs each of them once, in order, when it starts.
 
-A migration that a database has already run can't be edited, comments included: dipper compares each file with the copy it ran and refuses to start if they differ. So the descriptions of the older files live here, and corrections go in a new migration. Open a new migration with a comment that says what it does and why, and add it to this list.
+A migration that a database has already run can't be edited, comments included: dipper compares each file with the copy it ran and refuses to start if they differ. So the descriptions of the older files live here, and corrections go in a new migration. Open a new migration with a comment that says what it does and why, and add it to this list. The registry's migrations have a list of their own, but share their version numbers with these, so no version may be used twice.
 
 | Migration | What it does |
 |---|---|
