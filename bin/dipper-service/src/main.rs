@@ -61,17 +61,14 @@ const INDEXER_URLS_FETCH_MAX_RETRIES: u32 = 5;
 /// above the stop sequence's own ceiling, [`TEARDOWN_CEILING`], and below the pod's 90s grace.
 const TEARDOWN_GRACE: std::time::Duration = std::time::Duration::from_secs(75);
 
-/// How long the worker may take to finish the jobs it is running once it stops taking new ones.
-/// A job still running then is cut off, which rolls its queue transaction back so it runs again
-/// on the next start. This only saves work: a job can be cut off at any point anyway (a crash, a
-/// kill, a job longer than any sensible grace period, up to 420s), so it must be safe to re-run
-/// whatever this allows.
+/// How long the worker may take to finish its running jobs once it stops taking new ones. A job
+/// still running then is cut off and runs again on the next start. A job (of up to 420s) can be cut
+/// off at any point anyway, so it must be safe to re-run.
 const WORKER_DRAIN: std::time::Duration = std::time::Duration::from_secs(45);
 
-/// The stop sequence's ceiling: the worker's drain and the cut-off of any job it left running,
-/// with the services that feed or call it stopping alongside, then 5 steps in turn, each capped
-/// at [`STOP_STEP_TIMEOUT`]: the services the jobs read from, the health endpoint, the event flush,
-/// the DB pool, and the writer's handover.
+/// The stop sequence's ceiling: the worker's drain and cut-off, then 5 steps in turn, each capped at
+/// [`STOP_STEP_TIMEOUT`]: the services the jobs read from, the health endpoint, the event flush, the
+/// DB pool, and the writer's handover.
 const TEARDOWN_CEILING: std::time::Duration = std::time::Duration::from_secs(
     WORKER_DRAIN.as_secs()
         + worker::service::CUT_OFF_WAIT.as_secs()
@@ -823,9 +820,8 @@ pub async fn main() -> anyhow::Result<()> {
     let mut task_tree = JoinSet::new();
 
     //- Become dipper's writer, as late as startup allows: everything above only reads. This waits
-    //  while another dipper process is the healthy writer, then takes over. The heartbeat starts
-    //  at once, so this process never looks silent while it waits for what the replaced one still
-    //  had in flight, and it runs until the last step of the stop below.
+    //  while another dipper is the healthy writer. The heartbeat starts at once, so this process
+    //  never looks silent while it waits, and runs until the last step of the stop below.
     let taken = writer::Takeover::new(&db_conn, writer_token, writer::holder())
         .take()
         .await?;
@@ -984,11 +980,9 @@ pub async fn main() -> anyhow::Result<()> {
         // treats the resulting service completions as a deliberate shutdown.
         shutdown_coordinator.request();
 
-        // Stop in 2 waves, so the time it takes is that of the slowest service in each rather than
-        // the sum of all. First the worker stops taking jobs and finishes the ones it is running,
-        // while everything that feeds it work or calls it stops alongside: the queue is in the
-        // database, so a job queued meanwhile waits there for the next start. Then the services
-        // the running jobs read from, once no job is left to read them.
+        // Stop in 2 waves, so it takes as long as the slowest service in each. First the worker
+        // finishes its running jobs while what feeds or calls it stops (queued jobs wait in the
+        // database); then the services those jobs read from, once no job is left.
         let mut all_stopped = true;
 
         let mut feeders: Vec<(&'static str, Stopping)> = vec![
@@ -1044,12 +1038,9 @@ pub async fn main() -> anyhow::Result<()> {
         }
         all_stopped &= stop_services(sources).await;
 
-        // Stop the health endpoint last: Kubernetes probes /health for as long as the pod runs,
-        // so stopping it early makes every clean teardown look like a liveness failure. The
-        // worker watermark froze when the worker stopped, at the start of the sequence, but its
-        // staleness threshold dwarfs the teardown ceiling.
-        // The metrics sampler stops in the same step, as it only exists with the endpoint and
-        // drops a sample in progress at once, so it adds no step to the sequence.
+        // Stop the health endpoint last, as Kubernetes probes /health for as long as the pod runs;
+        // the worker watermark froze at the start, but its staleness threshold dwarfs the ceiling.
+        // The metrics sampler stops with it, as it drops a sample in progress and adds no step.
         if let Some(handle) = health_stop_handle {
             let sampler = metrics_sampler_stop_handle;
             let stop_both = async move {
@@ -1187,10 +1178,9 @@ async fn stop_service_within(
 /// A service's stop, ready to run alongside others.
 type Stopping = std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>;
 
-/// Stops `services` all at once, each capped as [`stop_service`] caps 1, so together they take as
-/// long as the slowest of them. Returns whether every one stopped in time. A stop that panics is
-/// logged with its service's name, and its panic carried on once the others have stopped, so the
-/// teardown fails as it would have with the services stopped in turn.
+/// Stops `services` all at once, each capped as [`stop_service`] caps 1, and returns whether every
+/// one stopped in time. A stop that panics is logged with its service's name, and its panic carried
+/// on once the others have stopped, so the teardown fails as if they stopped in turn.
 async fn stop_services(services: Vec<(&'static str, Stopping)>) -> bool {
     let mut stopping = tokio::task::JoinSet::new();
     let mut names = std::collections::HashMap::new();
