@@ -3,6 +3,12 @@
 .idea/
 .claude/
 
+### Secrets
+# The CLI reads its settings, signing key included, from files like these
+.env
+.env.*
+!.env.template
+
 ### Rust
 /target
 
