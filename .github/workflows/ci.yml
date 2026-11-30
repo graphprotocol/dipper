@@ -83,10 +83,9 @@ jobs:
       - name: Install integration tests dependencies
         run: |
             KEY=/usr/share/postgresql-common/pgdg/apt.postgresql.org.asc
-            # The postgresql-common package on the runner ships the Postgres signing key, so it
-            # is downloaded only where that is missing. The download is retried, with a time
-            # limit on each try: a connection postgresql.org drops would otherwise fail the job
-            # before any database test has run.
+            # The runner's postgresql-common ships the Postgres signing key, so it is downloaded
+            # only where that is missing. Each try has a time limit and is repeated if it fails:
+            # a dropped connection would otherwise fail the job before any database test has run.
             if [ -s "$KEY" ]; then
               echo "Using the Postgres signing key already at $KEY"
             else
