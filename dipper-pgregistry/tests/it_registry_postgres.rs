@@ -27,10 +27,9 @@ use thegraph_core::{
 use url::Url;
 use uuid::uuid;
 
-/// A temporary Postgres for a test, and how to connect to it: through its Unix socket only. pgtemp
-/// picks a free TCP port and starts Postgres on it a moment later, and in a parallel test run
-/// another process can take the port in between, which leaves the test waiting out its pool's
-/// timeout on a server that never started.
+/// A temporary Postgres for a test, reached through its Unix socket only: pgtemp picks a free TCP
+/// port before starting Postgres on it, and in a parallel run another process can take the port in
+/// between, leaving the test waiting on a server that never started.
 fn temp_postgres() -> (PgTempDB, PgConnectOptions) {
     let temp_db = PgTempDBBuilder::new()
         .with_config_param("listen_addresses", "")
@@ -44,11 +43,9 @@ fn temp_postgres() -> (PgTempDB, PgConnectOptions) {
     (temp_db, options)
 }
 
-/// Initialize a temporary database for integration testing, as dipper's start leaves it: the
-/// migrations run and every table fenced by an operator's session, and a pool whose sessions
-/// belong to the process that is the writer. Every test here so runs through the writer fence.
-///
-/// It returns the database connection pool and the temporary database guard.
+/// A temporary database as dipper's start leaves it, with its guard: the migrations run, every
+/// table fenced by an operator's session, and a pool whose sessions belong to the writer, so every
+/// test here runs through the writer fence.
 #[expect(
     clippy::expect_used,
     reason = "test setup; a failure should stop the test"
@@ -841,11 +838,8 @@ async fn get_pending_agreement_indexers_by_deployment_aggregation() {
         .expect("Failed to get aggregated agreements");
 
     //* Then
-    // Should return 3 deployments (only those with active agreements):
-    // - QmAAAAAA...1a -> [Indexer A] (Created)
-    // - QmBBBBBB...2b -> [Indexer A] (AcceptedOnChain)
-    // - QmDDDDDD...4d -> [Indexer B] (Created)
-    // CanceledByIndexer and Expired agreements should NOT be included
+    // Only the 3 deployments with an active agreement: QmAAAAAA...1a (indexer A, Created),
+    // QmBBBBBB...2b (indexer A, AcceptedOnChain) and QmDDDDDD...4d (indexer B, Created).
     assert_eq!(result.len(), 3);
 
     // Verify specific deployments
@@ -2288,10 +2282,7 @@ async fn get_open_indexing_requests_for_reassessment_orders_by_updated_at() {
         .expect("Failed to get requests for reassessment");
 
     //* Then
-    // Results should be ordered by updated_at ASC (oldest first)
-    // Request #5 (updated 3 hours ago) should come first
-    // Request #2 (updated 2 hours ago) should come second
-    // Request #1 (updated 30 min ago) should come last
+    // Oldest update first: request #5 (3 hours ago), #2 (2 hours ago), then #1 (30 minutes ago).
     let expected_order: Vec<IndexingRequestId> = vec![
         uuid!("01940005-0005-7000-0005-000000000005").into(),
         uuid!("01940002-0002-7000-0002-000000000002").into(),
@@ -3334,10 +3325,9 @@ const MISS_INDEXER: &str = "1111111111111111111111111111111111111111";
 const MISS_DEPLOYMENT: &str = "QmAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA1a";
 const OTHER_DEPLOYMENT: &str = "QmBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB2b";
 
-/// Add an offer to indexer A on `deployment`, made 10 minutes before it was last updated
-/// `minutes_ago`, with its deadline 5 minutes before that update, as dipper marks an offer expired
-/// a grace after its deadline. A missed offer is one that landed on chain and expired with no
-/// reason given.
+/// Add an offer to indexer A on `deployment` that landed on chain and expired with no reason given,
+/// last updated `minutes_ago`: made 10 minutes before that, with its deadline 5 minutes before, as
+/// dipper marks an offer expired a grace after its deadline.
 async fn add_missed_offer(db: &Pool<Postgres>, n: u8, deployment: &str, minutes_ago: i32) {
     add_offer(db, n, deployment, 5, minutes_ago, None).await;
 }
@@ -4079,13 +4069,10 @@ async fn get_declined_indexers_manifest_too_large_uses_30_day_window() {
 
 // =============================================================================
 // apply_reconciliation_batch tests
-//
-// These exercise the production batch SQL path that the chain_listener loop
-// drives every poll. The chain_listener-level tests use a MockRegistry whose
-// batch falls back to the per-row trait default, so without these the real
-// `apply_reconciliation_batch` SQL is only validated by the single-row
-// `apply_reconciliation` tests above.
 // =============================================================================
+
+// The chain listener's own tests use a MockRegistry whose batch falls back to the per-row default,
+// so only these run the batch SQL that its loop drives every poll.
 
 #[tokio::test]
 async fn apply_reconciliation_batch_handles_all_four_item_shapes() {
@@ -4288,10 +4275,8 @@ async fn recording_a_missed_accept_announces_the_agreement_once() {
 
 #[tokio::test]
 async fn pending_emission_queries_cover_the_paired_accept_then_cancel() {
-    // Regression guard: an agreement accepted and then cancelled in a single
-    // snapshot (paired accept+cancel -- dipper was behind) ends up terminal, but
-    // must still surface for BOTH the accepted and terminated emission sweeps. The
-    // accepted event must not be lost just because the row is no longer
+    // An agreement accepted and cancelled in 1 snapshot, as when dipper was behind, must still
+    // surface for both the accepted and the terminated sweep, though it is no longer
     // AcceptedOnChain.
     let (db, _temp_db) = temp_registry_db().await;
     run_fixture(
@@ -4380,11 +4365,9 @@ async fn pending_emission_queries_cover_the_paired_accept_then_cancel() {
 
 #[tokio::test]
 async fn apply_reconciliation_batch_no_op_cas_miss_present_with_default_outcome() {
-    // Documents the contract the chain_listener relies on to distinguish
-    // "row CAS-guard didn't match" (default outcome present) from "whole
-    // batch failed" (id missing from outcome map). Without the pre-fill,
-    // the listener's batch-fail double-count fix would misclassify every
-    // CAS no-op as a batch failure.
+    // The chain listener tells "the row's status didn't match" (a default outcome) from "the whole
+    // batch failed" (no outcome) by this. Without the pre-fill it would count every no-op as a
+    // failed batch.
 
     //* Given
     let (db, _temp_db) = temp_registry_db().await;
@@ -4436,11 +4419,9 @@ async fn apply_reconciliation_batch_empty_input_is_ok() {
 
 #[tokio::test]
 async fn apply_reconciliation_batch_paired_rolls_back_on_unmatched_cancel() {
-    // The Accept-then-Cancel-in-one-snapshot invariant: if the accept
-    // landed but the paired cancel matched no row, commit would leave
-    // an AcceptedOnChain visible to concurrent readers without its
-    // follow-up cancel. The batch must roll back the whole tx so the
-    // accept doesn't land alone.
+    // If the accept landed but its paired cancel matched no row, a commit would show other readers
+    // an AcceptedOnChain row without its cancel, so the batch must roll back and not let the
+    // accept land alone.
 
     //* Given
     let (db, _temp_db) = temp_registry_db().await;
@@ -4454,10 +4435,8 @@ async fn apply_reconciliation_batch_paired_rolls_back_on_unmatched_cancel() {
 
     let created_id =
         IndexingAgreementId::from_bytes([0xaa, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]);
-    // Both cancel kinds' allowed_from already includes AcceptedOnChain,
-    // so a paired accept that lands always permits the cancel — the
-    // rollback path is unreachable from valid input under the current
-    // allowed_from sets. Asserts the corresponding success invariant.
+    // Both cancel kinds allow AcceptedOnChain, so a paired accept that lands always permits the
+    // cancel and the rollback can't be reached from valid input: this asserts the success.
     let items = vec![ReconciliationItem {
         agreement_id: created_id,
         apply_accept: true,
@@ -5220,10 +5199,9 @@ async fn a_database_that_refuses_the_idle_timeout_still_gives_a_connection_for_t
     assert!(conn.is_alive().await);
 }
 
-/// The lock's session has a name of its own, so that the session holding the lock can be
-/// told from the pool's in `pg_stat_activity` when someone has to end it by hand. It follows
-/// the pool's own name, so a takeover by another dipper process ends it with the rest of this
-/// process's sessions.
+/// The lock's session has a name of its own, so it can be told from the pool's in
+/// `pg_stat_activity` when someone has to end it by hand. The name follows the pool's, so a
+/// takeover by another dipper process ends it with the rest.
 #[tokio::test]
 async fn a_lock_connection_is_listed_by_the_database_under_its_name() {
     //* Given
