@@ -41,3 +41,39 @@ where
     migrator.run(conn).await?;
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use std::{collections::BTreeMap, fs, path::Path};
+
+    /// Every crate's migrations are recorded in 1 table, by version alone, so a version used twice
+    /// would fail dipper's start.
+    #[test]
+    fn no_2_migrations_share_a_version() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .expect("the workspace's folder");
+        let mut by_version: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        let mut crates = 0;
+        for folder in fs::read_dir(root).expect("the workspace's folder can be read") {
+            let migrations = folder.expect("a folder entry").path().join("migrations");
+            if !migrations.is_dir() {
+                continue;
+            }
+            crates += 1;
+            for migration in fs::read_dir(&migrations).expect("the migrations can be read") {
+                let path = migration.expect("a migration").path();
+                let name = path.file_name().expect("a file name").to_string_lossy();
+                let (version, _) = name.split_once('_').expect("a version, then a name");
+                by_version
+                    .entry(version.to_owned())
+                    .or_default()
+                    .push(path.display().to_string());
+            }
+        }
+
+        by_version.retain(|_, paths| paths.len() > 1);
+        assert!(crates >= 2, "the queue's and the registry's: {crates}");
+        assert!(by_version.is_empty(), "{by_version:#?}");
+    }
+}
