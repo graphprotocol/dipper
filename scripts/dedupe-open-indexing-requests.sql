@@ -31,7 +31,7 @@ WITH ranked AS (
 )
 UPDATE dipper_reg_indexing_requests
 SET status = 1,
-    updated_at = timezone('UTC', now())
+    updated_at = now()
 WHERE id IN (SELECT id FROM ranked WHERE rn > 1);
 
 COMMIT;
