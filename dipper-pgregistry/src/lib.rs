@@ -1,7 +1,7 @@
 //! # A PostgreSQL-based registry for indexing operations.
 
 use sqlx::{
-    Acquire,
+    Acquire, PgConnection,
     migrate::{Migrate, MigrateError},
 };
 
@@ -40,6 +40,20 @@ where
     migrator.set_ignore_missing(true);
     migrator.run(conn).await?;
     Ok(())
+}
+
+/// The checks on stored values that the database doesn't enforce, by name: a migration leaves off
+/// any that rows already stored break.
+pub async fn missing_stored_value_checks(conn: &mut PgConnection) -> sqlx::Result<Vec<String>> {
+    sqlx::query_scalar(
+        "SELECT c.name FROM dipper_stored_value_checks() c \
+         WHERE NOT EXISTS (SELECT 1 FROM pg_constraint p \
+                           WHERE p.conrelid = to_regclass(c.tbl) AND p.conname = c.name \
+                             AND p.convalidated) \
+         ORDER BY 1",
+    )
+    .fetch_all(conn)
+    .await
 }
 
 #[cfg(test)]

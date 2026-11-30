@@ -6750,8 +6750,12 @@ async fn the_migrations_apply_over_rows_the_checks_would_refuse() {
         !checks
             .iter()
             .any(|name| name.starts_with("dipper_reg_indexing_requests_")),
-        "the 3 checks the stored request breaks are taken off: {checks:?}"
+        "the 3 checks the stored request breaks aren't added: {checks:?}"
     );
+    let missing = dipper_pgregistry::missing_stored_value_checks(&mut operator)
+        .await
+        .expect("Failed to list the missing checks");
+    assert_eq!(missing.len(), 3, "each start names them: {missing:?}");
     operator
         .execute("UPDATE dipper_reg_indexing_requests SET updated_at = now()")
         .await
@@ -6804,9 +6808,13 @@ async fn a_start_failed_by_a_busy_table_is_finished_by_the_next() {
     finished.expect("the next start finishes the rest");
     let checks = stored_value_checks(&mut second_start).await;
     assert_eq!(checks.len(), 17, "{checks:?}");
+    let missing = dipper_pgregistry::missing_stored_value_checks(&mut second_start)
+        .await
+        .expect("Failed to list the missing checks");
+    assert!(missing.is_empty(), "{missing:?}");
 }
 
-/// On a new database every check holds for every row.
+/// On a new database every check is added, and holds for every row.
 #[tokio::test]
 async fn every_check_is_proven_on_a_new_database() {
     let (db, _temp_db) = temp_registry_db().await;

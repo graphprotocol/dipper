@@ -119,6 +119,23 @@ pub async fn connect_operator(conf: &DbConfig) -> anyhow::Result<PgConnection> {
         .context("failed to open the DB session for migrations")
 }
 
+/// Warns, at each start, of the checks on stored values the database doesn't enforce because rows
+/// already stored break them.
+pub async fn warn_of_missing_checks(conn: &mut PgConnection) -> anyhow::Result<()> {
+    let missing = dipper_pgregistry::missing_stored_value_checks(conn)
+        .await
+        .context("failed to list the checks on stored values")?;
+    if !missing.is_empty() {
+        tracing::warn!(
+            event = "stored_value_checks_missing",
+            checks = ?missing,
+            "rows stored earlier break these checks, so the database doesn't enforce them. Correct \
+             the rows, then add the checks as dipper_stored_value_checks() gives them"
+        );
+    }
+    Ok(())
+}
+
 /// The longest 1 connection attempt may take while waiting for the database at startup.
 const CONNECT_ATTEMPT_TIMEOUT: Duration = Duration::from_secs(10);
 

@@ -307,6 +307,7 @@ pub async fn main() -> anyhow::Result<()> {
         let mut operator = db::connect_operator(&conf.db).await?;
         dipper_pgmq::run_db_migrations(&mut operator).await?;
         dipper_pgregistry::run_db_migrations(&mut operator).await?;
+        db::warn_of_missing_checks(&mut operator).await?;
         writer::fence_every_table(&mut operator).await?;
         let _ = sqlx::Connection::close(operator).await;
     }
