@@ -1,0 +1,84 @@
+-- Dipper reads the denylist all at once, as 20-byte addresses, so 1 row of any other length failed
+-- every read of it, and with it every reassessment. Refuse such rows, have the procedures say what
+-- is wrong with an address, and have undeny_indexer say so when it removed nothing.
+
+-- A row of another length names no indexer, so dropping it lifts no denial. Each is logged.
+DO
+$$
+DECLARE
+    dropped RECORD;
+BEGIN
+    FOR dropped IN DELETE FROM dipper_indexer_denylist
+                   WHERE octet_length(indexer_id) <> 20
+                   RETURNING indexer_id, reason, created_by
+        LOOP
+            RAISE WARNING 'dipper: dropped a denylist row that names no indexer: %, reason %, by %',
+                dropped.indexer_id, dropped.reason, dropped.created_by;
+        END LOOP;
+END
+$$;
+
+ALTER TABLE dipper_indexer_denylist
+    ADD CONSTRAINT dipper_indexer_denylist_indexer_id_20_bytes
+        CHECK (octet_length(indexer_id) = 20);
+
+-- The bytes of an indexer's address given as 40 hex characters, with or without 0x before them.
+CREATE FUNCTION dipper_indexer_address(address TEXT) RETURNS BYTEA
+    LANGUAGE plpgsql
+    IMMUTABLE AS
+$$
+BEGIN
+    IF address IS NULL OR address !~ '^(0x)?[0-9a-fA-F]{40}$' THEN
+        RAISE EXCEPTION 'dipper: not an indexer address: %', coalesce(quote_literal(address), 'NULL')
+            USING ERRCODE = 'invalid_parameter_value',
+                HINT = 'Give its 40 hex characters, with or without 0x before them.';
+    END IF;
+    RETURN decode(right(address, 40), 'hex');
+END
+$$;
+
+-- Add an indexer to the denylist, or replace its denial.
+-- Usage: CALL deny_indexer('0x1234...', 'reason', 'admin@example.com', '30 days');
+--        CALL deny_indexer('0x1234...', 'reason', 'admin@example.com', '3000-01-01');
+CREATE OR REPLACE PROCEDURE deny_indexer(
+    address TEXT,
+    reason TEXT,
+    created_by TEXT,
+    expires_in TEXT -- interval like '30 days' or timestamp like '3000-01-01'
+)
+    LANGUAGE plpgsql AS
+$$
+DECLARE
+    indexer_bytes BYTEA := dipper_indexer_address(address);
+    expiry        TIMESTAMPTZ;
+BEGIN
+    -- Try the expiry as an interval first, then as a timestamp.
+    BEGIN
+        expiry := now() + expires_in::interval;
+    EXCEPTION
+        WHEN OTHERS THEN
+            expiry := expires_in::timestamptz;
+    END;
+
+    INSERT INTO dipper_indexer_denylist (indexer_id, reason, created_by, expires_at)
+    VALUES (indexer_bytes, reason, created_by, expiry)
+    ON CONFLICT (indexer_id) DO UPDATE SET reason     = EXCLUDED.reason,
+                                           created_by = EXCLUDED.created_by,
+                                           expires_at = EXCLUDED.expires_at,
+                                           updated_at = now();
+END
+$$;
+
+-- Remove an indexer from the denylist.
+-- Usage: CALL undeny_indexer('0x1234...');
+CREATE OR REPLACE PROCEDURE undeny_indexer(address TEXT)
+    LANGUAGE plpgsql AS
+$$
+BEGIN
+    DELETE FROM dipper_indexer_denylist WHERE indexer_id = dipper_indexer_address(address);
+    IF NOT FOUND THEN
+        RAISE EXCEPTION 'dipper: indexer % is not on the denylist', address
+            USING ERRCODE = 'no_data_found';
+    END IF;
+END
+$$;
