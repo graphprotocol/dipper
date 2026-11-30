@@ -51,7 +51,6 @@ tokio-rustls = { version = "0.26", default-features = false, features = ["aws_lc
 # `test-util` gives tests a paused clock, so timing tests assert on an elapsed
 # interval instead of really waiting for one.
 tokio = { workspace = true, features = ["test-util"] }
-test-with = { version = "0.14.4", default-features = false }
 thegraph-core = { workspace = true, features = ["fake"] }
 wiremock.workspace = true
 
