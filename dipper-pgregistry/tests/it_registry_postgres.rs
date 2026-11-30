@@ -6640,26 +6640,51 @@ async fn agreements_are_indexed_by_their_request() {
     assert!(indexed);
 }
 
-/// A row stored before a check was added must not stop dipper from starting. On a new database
-/// every check holds for every row.
-#[tokio::test]
-async fn the_migrations_apply_over_rows_the_checks_would_refuse() {
-    //* Given
-    let (_temp_db, base) = temp_postgres();
-    let mut operator = writer_fence::operator_options(base)
+/// A connection as migrations use, to a database with only those before the checks applied.
+#[expect(
+    clippy::expect_used,
+    reason = "test helper; a failure should stop the test"
+)]
+async fn before_the_checks(base: &PgConnectOptions) -> sqlx::PgConnection {
+    let mut operator = writer_fence::operator_options(base.clone())
         .connect()
         .await
         .expect("Failed to connect to temporary database");
-    let mut before_the_checks = sqlx::migrate!("./migrations");
-    before_the_checks.migrations = before_the_checks
+    let mut earlier = sqlx::migrate!("./migrations");
+    earlier.migrations = earlier
         .iter()
         .filter(|migration| migration.version < 20_261_130_000_000)
         .cloned()
         .collect();
-    before_the_checks
+    earlier
         .run(&mut operator)
         .await
         .expect("Failed to run the earlier migrations");
+    operator
+}
+
+/// The names of the checks on stored values that the database enforces.
+#[expect(
+    clippy::expect_used,
+    reason = "test helper; a failure should stop the test"
+)]
+async fn stored_value_checks(db: &mut sqlx::PgConnection) -> Vec<String> {
+    sqlx::query_scalar(
+        "SELECT conname::text FROM pg_constraint \
+         WHERE contype = 'c' AND conname ~ '^dipper_.*_(known|bytes|has_request)$' ORDER BY 1",
+    )
+    .fetch_all(db)
+    .await
+    .expect("Failed to list the checks")
+}
+
+/// A row stored before a check was added must not stop dipper from starting, or fail dipper's
+/// later writes to it.
+#[tokio::test]
+async fn the_migrations_apply_over_rows_the_checks_would_refuse() {
+    //* Given
+    let (_temp_db, base) = temp_postgres();
+    let mut operator = before_the_checks(&base).await;
     operator
         .execute(
             r"
@@ -6691,22 +6716,69 @@ async fn the_migrations_apply_over_rows_the_checks_would_refuse() {
         [(vec![0xaa; 20],)],
         "only a row naming no indexer is dropped"
     );
-    let unproven: Vec<(String,)> =
-        sqlx::query_as("SELECT conname::text FROM pg_constraint WHERE NOT convalidated ORDER BY 1")
-            .fetch_all(&mut operator)
-            .await
-            .expect("Failed to list the checks");
-    assert_eq!(
-        unproven.len(),
-        3,
-        "the checks the stored request breaks: {unproven:?}"
+    let checks = stored_value_checks(&mut operator).await;
+    assert_eq!(checks.len(), 14, "{checks:?}");
+    assert!(
+        !checks
+            .iter()
+            .any(|name| name.starts_with("dipper_reg_indexing_requests_")),
+        "the 3 checks the stored request breaks are taken off: {checks:?}"
     );
-    let stored = operator
-        .execute("UPDATE dipper_reg_indexing_requests SET status = 23")
-        .await;
-    assert!(stored.is_err(), "they still hold for what is written next");
+    operator
+        .execute("UPDATE dipper_reg_indexing_requests SET updated_at = now()")
+        .await
+        .expect("the stored request can still be written");
 }
 
+/// A table that stays busy must not keep the others locked, and a start it fails can be repeated.
+#[tokio::test]
+async fn a_start_failed_by_a_busy_table_is_finished_by_the_next() {
+    //* Given
+    let (_temp_db, base) = temp_postgres();
+    let mut first_start = before_the_checks(&base).await;
+    let mut busy = writer_fence::operator_options(base.clone())
+        .connect()
+        .await
+        .expect("Failed to connect to temporary database");
+    busy.execute("BEGIN; SELECT 1 FROM dipper_reg_indexing_agreements")
+        .await
+        .expect("Failed to keep a table busy");
+
+    //* When
+    let failed = dipper_pgregistry::run_db_migrations(&mut first_start).await;
+    let mut other = writer_fence::operator_options(base.clone())
+        .connect()
+        .await
+        .expect("Failed to connect to temporary database");
+    let checks_so_far = stored_value_checks(&mut other).await;
+    let other_table = other
+        .execute("SET lock_timeout = '1s'; LOCK TABLE dipper_reg_indexing_requests IN SHARE MODE")
+        .await;
+    sqlx::Connection::close(first_start)
+        .await
+        .expect("Failed to disconnect");
+    busy.execute("ROLLBACK").await.expect("Failed to roll back");
+    let mut second_start = writer_fence::operator_options(base)
+        .connect()
+        .await
+        .expect("Failed to connect to temporary database");
+    let finished = dipper_pgregistry::run_db_migrations(&mut second_start).await;
+
+    //* Then
+    let failure = failed.expect_err("the busy table fails it").to_string();
+    assert!(failure.contains("lock timeout"), "{failure}");
+    assert_eq!(
+        checks_so_far.len(),
+        4,
+        "those on the tables before the busy one: {checks_so_far:?}"
+    );
+    other_table.expect("a table done before it isn't held");
+    finished.expect("the next start finishes the rest");
+    let checks = stored_value_checks(&mut second_start).await;
+    assert_eq!(checks.len(), 17, "{checks:?}");
+}
+
+/// On a new database every check holds for every row.
 #[tokio::test]
 async fn every_check_is_proven_on_a_new_database() {
     let (db, _temp_db) = temp_registry_db().await;
