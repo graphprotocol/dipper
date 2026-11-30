@@ -10,10 +10,11 @@ DECLARE
 BEGIN
     FOR dropped IN DELETE FROM dipper_indexer_denylist
                    WHERE octet_length(indexer_id) <> 20
-                   RETURNING indexer_id, reason, created_by
+                   RETURNING indexer_id, reason, created_by, created_at, expires_at
         LOOP
-            RAISE WARNING 'dipper: dropped a denylist row that names no indexer: %, reason %, by %',
-                dropped.indexer_id, dropped.reason, dropped.created_by;
+            RAISE WARNING 'dipper: dropped a denylist row that names no indexer: %, reason %, by %, from % until %',
+                dropped.indexer_id, dropped.reason, dropped.created_by, dropped.created_at,
+                dropped.expires_at;
         END LOOP;
 END
 $$;
@@ -44,9 +45,10 @@ CREATE OR REPLACE PROCEDURE deny_indexer(
     address TEXT,
     reason TEXT,
     created_by TEXT,
-    expires_in TEXT -- interval like '30 days' or timestamp like '3000-01-01'
+    expires_in TEXT -- interval like '30 days' or timestamp like '3000-01-01', in UTC
 )
-    LANGUAGE plpgsql AS
+    LANGUAGE plpgsql
+    SET timezone = 'UTC' AS
 $$
 DECLARE
     indexer_bytes BYTEA := dipper_indexer_address(address);
@@ -56,7 +58,7 @@ BEGIN
     BEGIN
         expiry := now() + expires_in::interval;
     EXCEPTION
-        WHEN OTHERS THEN
+        WHEN invalid_datetime_format THEN
             expiry := expires_in::timestamptz;
     END;
 

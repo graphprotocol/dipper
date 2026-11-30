@@ -2236,6 +2236,27 @@ async fn undeny(db: &Pool<Postgres>, address: &str) -> Result<(), sqlx::Error> {
         .map(drop)
 }
 
+/// Deny the indexer at `address` from a session in the time zone `zone`.
+#[expect(
+    clippy::expect_used,
+    reason = "test helper; a failure should stop the test"
+)]
+async fn deny_in_zone(db: &Pool<Postgres>, zone: &str, address: &str, expires_in: &str) {
+    let mut tx = db.begin().await.expect("Failed to begin");
+    sqlx::query("SELECT set_config('TimeZone', $1, true)")
+        .bind(zone)
+        .execute(&mut *tx)
+        .await
+        .expect("Failed to set the time zone");
+    sqlx::query("CALL deny_indexer($1, 'slow', 'test@example.com', $2)")
+        .bind(address)
+        .bind(expires_in)
+        .execute(&mut *tx)
+        .await
+        .expect("Failed to deny");
+    tx.commit().await.expect("Failed to commit");
+}
+
 /// When the denial of `indexer` ends.
 #[expect(
     clippy::expect_used,
@@ -2318,18 +2339,7 @@ async fn deny_indexer_ends_a_denial_at_the_same_time_in_any_session_time_zone() 
             "0xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
         ),
     ] {
-        let mut tx = db.begin().await.expect("Failed to begin");
-        sqlx::query("SELECT set_config('TimeZone', $1, true)")
-            .bind(zone)
-            .execute(&mut *tx)
-            .await
-            .expect("Failed to set the time zone");
-        sqlx::query("CALL deny_indexer($1, 'slow', 'test@example.com', '2 hours')")
-            .bind(address)
-            .execute(&mut *tx)
-            .await
-            .expect("Failed to deny");
-        tx.commit().await.expect("Failed to commit");
+        deny_in_zone(&db, zone, address, "2 hours").await;
     }
 
     //* Then
@@ -2348,6 +2358,30 @@ async fn deny_indexer_ends_a_denial_at_the_same_time_in_any_session_time_zone() 
         assert!(
             is_about(expires_at, time::Duration::hours(2)),
             "{expires_at}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn deny_indexer_reads_a_timestamp_without_a_zone_as_utc_in_any_session_time_zone() {
+    //* Given
+    let (db, _temp_db) = temp_registry_db().await;
+
+    for zone in ["Asia/Tokyo", "America/New_York"] {
+        //* When
+        deny_in_zone(
+            &db,
+            zone,
+            "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "3000-01-01",
+        )
+        .await;
+
+        //* Then
+        assert_eq!(
+            denied_until(&db, indexer_id!("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")).await,
+            time::macros::datetime!(3000-01-01 00:00 UTC),
+            "{zone}"
         );
     }
 }
