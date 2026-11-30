@@ -55,7 +55,9 @@ mod tests {
             .expect("the workspace's folder");
         let mut by_version: BTreeMap<String, Vec<String>> = BTreeMap::new();
         let mut crates = 0;
-        for folder in fs::read_dir(root).expect("the workspace's folder can be read") {
+        let folders = [root.to_path_buf(), root.join("bin")]
+            .map(|parent| fs::read_dir(parent).expect("the workspace's folders can be read"));
+        for folder in folders.into_iter().flatten() {
             let migrations = folder.expect("a folder entry").path().join("migrations");
             if !migrations.is_dir() {
                 continue;
