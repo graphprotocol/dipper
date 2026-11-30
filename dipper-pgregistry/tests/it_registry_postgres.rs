@@ -6528,10 +6528,6 @@ async fn an_end_is_announced_once_its_transaction_is_known_or_after_an_hour() {
 // Schema checks
 // =============================================================================
 
-/// Postgres's codes for a row a CHECK refuses (`check_violation`) and for an empty value where
-/// there must be one (`not_null_violation`).
-const REFUSED_VALUE: [&str; 2] = ["23514", "23502"];
-
 /// A check that left out a status dipper writes would fail every write of it.
 #[tokio::test]
 async fn every_status_dipper_writes_can_be_stored() {
@@ -6583,50 +6579,95 @@ async fn values_dipper_could_not_read_back_are_refused() {
     .await
     .expect("Failed to run fixture");
 
-    for bad_write in [
-        "UPDATE dipper_reg_indexing_requests SET status = 22",
-        "UPDATE dipper_reg_indexing_requests SET requested_by = '\\x1234'",
-        "UPDATE dipper_reg_indexing_requests SET deployment_chain_id = '\\x01'",
-        "UPDATE dipper_reg_indexing_agreements SET status = 2",
-        "UPDATE dipper_reg_indexing_agreements SET id = id || '\\x00'::bytea",
-        "UPDATE dipper_reg_indexing_agreements SET indexer_id = indexer_id || '\\x00'::bytea",
-        "UPDATE dipper_reg_indexing_agreements SET offer_tx_hash = '\\x1234'",
-        "UPDATE dipper_reg_indexing_agreements SET terms_version_hash = '\\x1234'",
-        "UPDATE dipper_reg_indexing_agreements SET indexing_request_id = NULL",
-        "INSERT INTO dipper_chain_listener_state \
+    for (check, bad_write) in [
+        (
+            "dipper_reg_indexing_requests_status_known",
+            "UPDATE dipper_reg_indexing_requests SET status = 22",
+        ),
+        (
+            "dipper_reg_indexing_requests_requested_by_20_bytes",
+            "UPDATE dipper_reg_indexing_requests SET requested_by = '\\x1234'",
+        ),
+        (
+            "dipper_reg_indexing_requests_chain_id_8_bytes",
+            "UPDATE dipper_reg_indexing_requests SET deployment_chain_id = '\\x01'",
+        ),
+        (
+            "dipper_reg_indexing_agreements_status_known",
+            "UPDATE dipper_reg_indexing_agreements SET status = 2",
+        ),
+        (
+            "dipper_reg_indexing_agreements_id_16_bytes",
+            "UPDATE dipper_reg_indexing_agreements SET id = id || '\\x00'::bytea",
+        ),
+        (
+            "dipper_reg_indexing_agreements_indexer_id_20_bytes",
+            "UPDATE dipper_reg_indexing_agreements SET indexer_id = indexer_id || '\\x00'::bytea",
+        ),
+        (
+            "dipper_reg_indexing_agreements_offer_tx_hash_32_bytes",
+            "UPDATE dipper_reg_indexing_agreements SET offer_tx_hash = '\\x1234'",
+        ),
+        (
+            "dipper_reg_indexing_agreements_terms_version_hash_32_bytes",
+            "UPDATE dipper_reg_indexing_agreements SET terms_version_hash = '\\x1234'",
+        ),
+        (
+            "dipper_reg_indexing_agreements_has_request",
+            "UPDATE dipper_reg_indexing_agreements SET indexing_request_id = NULL",
+        ),
+        (
+            "dipper_chain_listener_state_last_processed_id_16_bytes",
+            "INSERT INTO dipper_chain_listener_state \
              (chain_id, last_processed_block, last_processed_id) VALUES (1, 1, '\\x1234')",
-        "INSERT INTO dipper_chain_listener_set_aside_changes (agreement_id, change_block) \
+        ),
+        (
+            "dipper_chain_listener_set_aside_agreement_id_16_bytes",
+            "INSERT INTO dipper_chain_listener_set_aside_changes (agreement_id, change_block) \
          VALUES ('\\x1234', 1)",
-        "INSERT INTO dipper_indexer_dips_info_missing (indexer_id, missing_secs) \
+        ),
+        (
+            "dipper_indexer_dips_info_missing_indexer_id_20_bytes",
+            "INSERT INTO dipper_indexer_dips_info_missing (indexer_id, missing_secs) \
          VALUES ('\\x1234', 1)",
-        "INSERT INTO dipper_reg_request_signing_times \
+        ),
+        (
+            "dipper_reg_request_signing_times_requested_by_20_bytes",
+            "INSERT INTO dipper_reg_request_signing_times \
              (requested_by, deployment_id, deployment_chain_id, newest_signed_at) \
          VALUES ('\\x1234', 'Qm', '\\x000000000000a4b1', 1)",
-        "INSERT INTO dipper_reg_request_signing_times \
+        ),
+        (
+            "dipper_reg_request_signing_times_chain_id_8_bytes",
+            "INSERT INTO dipper_reg_request_signing_times \
              (requested_by, deployment_id, deployment_chain_id, newest_signed_at) \
          VALUES ('\\x442a24985444cdc6a4db9503d354918d27b5ea97', 'Qm', '\\x01', 1)",
-        "INSERT INTO dipper_studio_set_aside_requests \
+        ),
+        (
+            "dipper_studio_set_aside_requests_requested_by_20_bytes",
+            "INSERT INTO dipper_studio_set_aside_requests \
              (requested_by, deployment_id, deployment_chain_id, num_candidates, topic, \
               partition_id, record_offset, event_id, reason, next_attempt_at) \
          VALUES ('\\x1234', 'Qm', '\\x000000000000a4b1', 1, 't', 0, 0, 'e', 'r', now())",
-        "INSERT INTO dipper_studio_set_aside_requests \
+        ),
+        (
+            "dipper_studio_set_aside_requests_chain_id_8_bytes",
+            "INSERT INTO dipper_studio_set_aside_requests \
              (requested_by, deployment_id, deployment_chain_id, num_candidates, topic, \
               partition_id, record_offset, event_id, reason, next_attempt_at) \
          VALUES ('\\x442a24985444cdc6a4db9503d354918d27b5ea97', 'Qm', '\\x01', 1, 't', 0, 0, \
                  'e', 'r', now())",
+        ),
     ] {
         //* When
         let written = sqlx::query(bad_write).execute(&db).await;
 
         //* Then
-        let code = match &written {
-            Err(sqlx::Error::Database(err)) => err.code().unwrap_or_default().into_owned(),
-            _ => String::new(),
+        let refused_by = match &written {
+            Err(sqlx::Error::Database(err)) => err.constraint(),
+            _ => None,
         };
-        assert!(
-            REFUSED_VALUE.contains(&code.as_str()),
-            "{bad_write}: {written:?}"
-        );
+        assert_eq!(refused_by, Some(check), "{bad_write}: {written:?}");
     }
 }
 
