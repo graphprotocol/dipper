@@ -37,8 +37,12 @@ VALUES ('01930105-d664-79ad-8535-5b82b0ad1aab'::uuid,
 
 -- Indexing request #3: Random state (should map to UNKNOWN), as a newer release whose migrations
 -- widened the check could have stored
-ALTER TABLE dipper_reg_indexing_requests
-    DROP CONSTRAINT IF EXISTS dipper_reg_indexing_requests_status_known;
+DO
+$do$
+DECLARE
+    known TEXT := (SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE conname = 'dipper_reg_indexing_requests_status_known');
+BEGIN
+ALTER TABLE dipper_reg_indexing_requests DROP CONSTRAINT dipper_reg_indexing_requests_status_known;
 INSERT INTO dipper_reg_indexing_requests (id,
                                           created_at,
                                           updated_at,
@@ -55,3 +59,6 @@ VALUES ('01930108-5942-7515-bd5e-2cba9c7027b7'::uuid,
         'QmZ5EcVesbdDidvgdMtd4h5xugVkEQWBgJ84CEouZrHGEq',
         '\x000000000000a4b1'::bytea, -- arbitrum-one (chain_id: 42161)
         3);
+EXECUTE format('ALTER TABLE dipper_reg_indexing_requests ADD CONSTRAINT dipper_reg_indexing_requests_status_known %s NOT VALID', known);
+END
+$do$;

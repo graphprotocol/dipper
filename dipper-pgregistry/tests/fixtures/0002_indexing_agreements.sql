@@ -253,8 +253,12 @@ VALUES ('\x00000000000000000000000000000006'::bytea,
 
 -- Indexing agreement #7: Random state (should map to UNKNOWN), as a newer release whose migrations
 -- widened the check could have stored
-ALTER TABLE dipper_reg_indexing_agreements
-    DROP CONSTRAINT IF EXISTS dipper_reg_indexing_agreements_status_known;
+DO
+$do$
+DECLARE
+    known TEXT := (SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE conname = 'dipper_reg_indexing_agreements_status_known');
+BEGIN
+ALTER TABLE dipper_reg_indexing_agreements DROP CONSTRAINT dipper_reg_indexing_agreements_status_known;
 INSERT INTO dipper_reg_indexing_agreements (id,
                                             nonce_uuid,
                                             created_at,
@@ -292,6 +296,9 @@ VALUES ('\x00000000000000000000000000000007'::bytea,
                 "chain_id": 42161
             }
         }'::json);
+EXECUTE format('ALTER TABLE dipper_reg_indexing_agreements ADD CONSTRAINT dipper_reg_indexing_agreements_status_known %s NOT VALID', known);
+END
+$do$;
 
 -- Indexing agreement #8: CANCELED_BY_REQUESTER
 INSERT INTO dipper_reg_indexing_agreements (id,
