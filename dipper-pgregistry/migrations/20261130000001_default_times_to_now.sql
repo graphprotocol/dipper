@@ -1,7 +1,8 @@
 -- no-transaction
--- These columns hold a moment in time, but defaulted to timezone('UTC', now()), which is the UTC
--- clock reading without its zone. Stored by a session in any other time zone, as an operator's can
--- be, it was off by that zone's offset. now() is the same moment in every session.
+-- Makes the times that the database fills in by itself right in any session's time zone. They
+-- defaulted to timezone('UTC', now()), the UTC clock reading without its zone, so a session in
+-- another zone, as an operator's can be, stored a time that was off by that zone's offset. now() is
+-- the same moment in every session.
 --
 -- Each table has a transaction of its own, so a busy one can't make it hold locks on the others.
 -- One that stays busy fails this start, and the next start runs all of it again.

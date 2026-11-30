@@ -1,6 +1,8 @@
--- Dipper reads the denylist all at once, as 20-byte addresses, so 1 row of any other length failed
--- every read of it, and with it every reassessment. Refuse such rows, have the procedures say what
--- is wrong with an address, and have undeny_indexer say so when it removed nothing.
+-- Stops a mistyped address from breaking the denylist, the indexers dipper must not pick. Dipper
+-- reads that list all at once, so 1 row that isn't a 20-byte address failed every read of it, and
+-- every reassessment with it. Removes such rows and refuses new ones. Has both procedures say what
+-- is wrong with an address, deny_indexer read an end without a time zone as UTC, and undeny_indexer
+-- say so when there is no denial to remove.
 
 SET LOCAL lock_timeout = '5s'; -- a busy table fails this start, rather than hang it
 

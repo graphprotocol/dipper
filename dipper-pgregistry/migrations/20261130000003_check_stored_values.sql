@@ -1,7 +1,8 @@
--- The checks on values dipper couldn't read back: a status it doesn't know, a byte id, address or
--- hash of the wrong length, or an agreement with no request. Not checked: an agreement's URL and a
--- subgraph's id, both text. A migration that adds a status must widen its rule here and its check.
--- The next migration adds each check that the rows already stored keep.
+-- Lists the rules stored values must keep for dipper to read them back: a status it knows, the
+-- right length for each byte id, address and hash, and a request for every agreement. There is no
+-- rule for an agreement's URL or a subgraph's id, which are text. Migration 20261130000006 adds a
+-- check for each rule that the rows already stored keep, and each start lists any that are missing.
+-- A migration that adds a status must replace this function, and the check, to widen its rule.
 CREATE FUNCTION dipper_stored_value_checks()
     RETURNS TABLE
             (
