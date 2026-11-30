@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.3.5](https://github.com/graphprotocol/dipper/compare/v0.3.4...v0.3.5) (2026-11-30)
+
+
+### Fixed
+
+* **db:** refuse bad denylist addresses and unreadable values ([#864](https://github.com/graphprotocol/dipper/issues/864)) ([de253c1](https://github.com/graphprotocol/dipper/commit/de253c153bcc18365c2842491fd96e75c459164a))
+
+
+### Documentation
+
+* say what every SQL file is for ([#865](https://github.com/graphprotocol/dipper/issues/865)) ([cc54db1](https://github.com/graphprotocol/dipper/commit/cc54db173d46abb98248344ac784a618267249a8))
+
 ## [0.3.4](https://github.com/graphprotocol/dipper/compare/v0.3.3...v0.3.4) (2026-11-23)
 
 
