@@ -3,8 +3,13 @@
 -- stored, so staging and testnet operators run this by hand, once, before applying it. A local
 -- network has nothing to cancel, as its data is wiped on every deploy.
 --
--- Of each group it keeps the request updated last and cancels the others. Dipper then cancels, on
--- chain, any accepted agreement under a request this cancelled. Running it again does nothing.
+-- If that migration has already failed, also drop the unfinished index it leaves behind,
+-- uniq_open_indexing_requests, or the next start takes the migration as done without it.
+--
+-- Of each group it keeps the request updated last and cancels the others. Dipper then starts
+-- cancelling any accepted agreement under a request this cancelled, but it can't cancel on chain one
+-- made before migration 20260616000000 added terms_version_hash: an operator has to end that one.
+-- Running this again does nothing unless new duplicates have been stored.
 
 BEGIN;
 
