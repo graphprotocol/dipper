@@ -15,8 +15,7 @@ Report a finding as Important when the change could:
 - stop dipper starting on a config that worked before, unless the PR says so and why
 - hide a failure, such as an error that is dropped or a fallback with no log line, metric or alert
 
-A bug fix without a test that fails when the fix is taken out is Important too, unless the PR says why none is possible. Everything else is a Nit at most, including naming, style, structure, comments and speed that nobody has measured.
-
+A bug fix without a test that fails when the fix is taken out is Important too, unless the PR says why none is possible.
 ## Do not report
 
 - What CI already checks: formatting, Clippy, dead code, unused dependencies, known vulnerabilities in dependencies, 2 migrations sharing a version, and contract declarations that differ from `contract_interfaces.txt`.
