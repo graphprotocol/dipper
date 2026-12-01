@@ -37,7 +37,7 @@ Report at most 3 Nits per review, not counting breaks of the rules under Always 
 
 **A single writer.** Every transaction sent to the chain goes through `BroadcastGate`. A new Postgres session that writes carries the writer's token, from `writer_options` or the pool's own options, or uses `operator_options` for migrations and manual work.
 
-**Work that runs twice.** A job that outlasts `PROCESS_JOB_TIMEOUT` runs again and a Kafka record can arrive twice, so handling either one again must be safe. A job reads the current state when it runs instead of trusting what was true when it was queued, and the calls it makes fit inside that timeout together. `JobError::Fatal` is for what can never succeed, `Deferred` for what can't run yet, and `Retryable` for the rest, with retries sized from the deadline the work has to meet.
+**Work that runs twice.** A job that outlasts `PROCESS_JOB_TIMEOUT` runs again and a Kafka record can arrive twice, so handling either one again must be safe. A job reads the current state when it runs instead of trusting what was true when it was queued, and the calls it makes fit inside that timeout together. In code the PR adds or changes, `JobError::Fatal` is for what can never succeed, `Deferred` for what can't run yet, and `Retryable` for the rest, with retries sized from the deadline where the work has one. A failed database read may succeed later, so it isn't `Fatal`; older handlers do treat it so, which is not to be reported where the PR leaves them alone.
 
 **The chain and the database.** An agreement is marked as cancelling in Postgres before its cancel is sent. A transaction counts as done once it is mined without reverting, not once it is sent. The chain listener keeps reading the last `reorg_buffer_blocks` blocks again on every poll, so recording the same change twice must be safe.
 
@@ -47,7 +47,7 @@ Report at most 3 Nits per review, not counting breaks of the rules under Always 
 
 **Secrets.** A secret setting is typed `Hidden` or `SecretUrl`, and never reaches a log line, an error or a metric label.
 
-**Agreement with the contracts and indexer-rs.** The agreement ID, the agreement's fields, its signing domain and the encoding of its metadata have to match both. A PR that changes a value pinned in the tests of `dipper-rpc/src/indexer.rs` says what changed on the other side, since editing the value alone makes the test pass and the mismatch go live.
+**Agreement with the contracts and indexer-rs.** The agreement ID, the agreement's fields, its signing domain and the encoding of its metadata have to match both. The tests of `dipper-rpc/src/indexer.rs` pin the agreement ID and the agreement's signed type, but nothing pins the metadata. So a PR that changes a pinned value, or the fields of `AcceptIndexingAgreementMetadata` or `IndexingAgreementTermsV1`, says what changed on the other side, since changing dipper alone makes the tests pass and the mismatch go live.
 
 **Local-network settings.** `bypass_chain_clock_defenses` and `allow_private_addresses` stay off by default, and no other setting or code path has their effect.
 
