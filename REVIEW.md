@@ -6,7 +6,7 @@ Dipper signs payment agreements and sends them on-chain, keeps their state in Po
 
 Report a finding as Important when the change could:
 
-- sign, offer or pay on terms nobody intended, such as a price above a cap, the same offer or cancel sent twice, or a cancelled agreement left live on-chain
+- sign, offer or pay on terms nobody intended, such as an IISA price above a cap, the same offer or cancel sent twice, or a cancelled agreement left live on-chain
 - lose or misread on-chain state, or leave Postgres and the chain disagreeing with nothing that later corrects it
 - leave work stuck, such as a job that retries forever, gives up while its deadline is still open, or stops without an alert
 - show a secret, or let an indexer or an unsigned caller reach or change something they shouldn't
@@ -22,11 +22,12 @@ Report at most 3 Nits per review, not counting breaks of the rules under Always 
 ## Do not report
 
 - What CI already checks: formatting, Clippy, dead code, unused dependencies, known vulnerabilities in dependencies, 2 migrations sharing a version, and contract declarations that differ from `contract_interfaces.txt`.
-- Generated files: `dipper-producer/src/proto/*.v1.rs`, `bin/dipper-service/src/chain_client/contract_interfaces.txt`, `Cargo.lock`, `CHANGELOG.md` and `.release-please-manifest.json`.
+- Generated files: `dipper-producer/src/proto/*.v1.rs`, `bin/dipper-service/src/chain_client/contract_interfaces.txt`, `CHANGELOG.md` and `.release-please-manifest.json`. CI doesn't run the generators of the first 2 again, so do report signs of an edit by hand: bindings that changed without their `.proto`, or contract interfaces that changed without a new contracts commit in their header or a change to the script that writes them.
+- `Cargo.lock`, apart from a dependency whose version goes down.
 - The version changes in release-please's own PRs.
 - `unwrap` and `expect` in tests, which `clippy.toml` allows.
 - Lint exceptions marked "predates this lint; fix when next touched", in code the PR doesn't touch.
-- What dipper intends: admin reads that need no signature, an allowlisted operator creating, resizing or cancelling requests, Studio's Kafka records carrying no signature, no selection made while IISA is down, and operator sessions passing the writer fence. Report a PR that widens one of these.
+- What dipper intends: admin reads that need no signature, an allowlisted operator creating, resizing or cancelling requests, Studio's Kafka records carrying no signature, no selection made while IISA is down, prices from the operator's own pricing table offered without a check against the caps, and operator sessions passing the writer fence. Report a PR that widens one of these.
 
 ## Always check
 
