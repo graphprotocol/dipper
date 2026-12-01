@@ -11,11 +11,13 @@ Report a finding as Important when the change could:
 - leave work stuck, such as a job that retries forever, gives up while its deadline is still open, or stops without an alert
 - show a secret, or let an indexer or an unsigned caller reach or change something they shouldn't
 - stop dipper starting on a database that already holds data, damage that data, or prevent going back to the previous release
+- break a format, signature or encoding that another system reads, such as the agreement terms, the event messages or what an admin request signs
+- stop dipper starting on a config that worked before, unless the PR says so and why
 - hide a failure, such as an error that is dropped or a fallback with no log line, metric or alert
 
 A bug fix without a test that fails when the fix is taken out is Important too, unless the PR says why none is possible. Everything else is a Nit at most, including naming, style, structure, comments and speed that nobody has measured.
 
-Report at most 3 Nits per review, and mention a repeated one once.
+Report at most 3 Nits per review, not counting breaks of the rules under Always check, and mention a repeated one once.
 
 ## Do not report
 
@@ -60,4 +62,4 @@ Report at most 3 Nits per review, and mention a repeated one once.
 
 ## Evidence
 
-Cite the file and line behind each finding, and the input or order of events that causes the failure. Before reporting, check that the caller, a database constraint, the writer fence or a retry doesn't already cover it. If you can't name how it fails, leave it out.
+Cite the file and line behind each finding. One about how the code behaves also names the input or order of events that causes the failure, and is left out if you can't name it. Before reporting it, check that the caller, a database constraint, the writer fence or a retry doesn't already cover it. One about missing documentation, comments, tests or example config only has to name what is missing and where.
