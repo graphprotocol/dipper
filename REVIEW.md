@@ -24,8 +24,11 @@ Report at most 3 Nits per review, and mention a repeated one once.
 - The version changes in release-please's own PRs.
 - `unwrap` and `expect` in tests, which `clippy.toml` allows.
 - Lint exceptions marked "predates this lint; fix when next touched", in code the PR doesn't touch.
+- What dipper intends: admin reads that need no signature, an allowlisted operator creating, resizing or cancelling requests, Studio's Kafka records carrying no signature, no selection made while IISA is down, and operator sessions passing the writer fence. Report a PR that widens one of these.
 
 ## Always check
+
+**Who may ask.** The signed admin request and Studio's Kafka record change a request by the same path, `check_chain` then `apply_set_indexing_target`, and neither may skip a step of it. An admin write also checks that its signer is on the allowlist, that it was signed for this dipper's chain, how old it is, and that it is newer than the last one accepted. A Kafka record's `requested_by` comes from the config, so it never proves who asked.
 
 **Migrations.** A migration already on the base branch must not change, comments included. Dipper compares each file with the copy a database ran and refuses to start if they differ, which a test on a new database can't show. A new migration opens with a comment saying what it does and why, is listed in the `README.md` of its folder, applies over rows already stored, and leaves the previous release able to run.
 
@@ -33,13 +36,17 @@ Report at most 3 Nits per review, and mention a repeated one once.
 
 **Work that runs twice.** A job that outlasts `PROCESS_JOB_TIMEOUT` runs again and a Kafka record can arrive twice, so handling either one again must be safe. A job reads the current state when it runs instead of trusting what was true when it was queued, and the calls it makes fit inside that timeout together. `JobError::Fatal` is for what can never succeed, `Deferred` for what can't run yet, and `Retryable` for the rest, with retries sized from the deadline the work has to meet.
 
-**The chain and the database.** An agreement is marked as cancelling in Postgres before its cancel is sent. A transaction counts as done once it is mined without reverting, not once it is sent.
+**The chain and the database.** An agreement is marked as cancelling in Postgres before its cancel is sent. A transaction counts as done once it is mined without reverting, not once it is sent. The chain listener keeps reading the last `reorg_buffer_blocks` blocks again on every poll, so recording the same change twice must be safe.
 
 **Prices.** A price from IISA is checked before it is signed, and one above a cap, below 0 or not a number is refused.
 
 **Anything indexers control.** Their text is logged through `log_text`, their replies are read with a size limit, and calls to the URLs they register follow `AddressRule`, redirects included.
 
 **Secrets.** A secret setting is typed `Hidden` or `SecretUrl`, and never reaches a log line, an error or a metric label.
+
+**Agreement with the contracts and indexer-rs.** The agreement ID, the agreement's fields, its signing domain and the encoding of its metadata have to match both. A PR that changes a value pinned in the tests of `dipper-rpc/src/indexer.rs` says what changed on the other side, since editing the value alone makes the test pass and the mismatch go live.
+
+**Local-network settings.** `bypass_chain_clock_defenses` and `allow_private_addresses` stay off by default, and no other setting or code path has their effect.
 
 **Config.** A new section refuses unknown keys. A value dipper or the contracts can't use is refused at startup, with an error naming the key. `k8s/configmap-example.yaml` shows new settings.
 
