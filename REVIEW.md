@@ -17,7 +17,7 @@ Report a finding as Important when the change could:
 
 A bug fix without a test that fails when the fix is taken out is Important too, unless the PR says why none is possible. Everything else is a Nit at most, including naming, style, structure, comments and speed that nobody has measured.
 
-Report at most 3 Nits per review, not counting breaks of the rules under Always check, and mention a repeated one once.
+Mention a repeated Nit once.
 
 ## Do not report
 
