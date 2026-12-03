@@ -188,37 +188,67 @@ fn same_value(setting: &str, a: &str, b: &str) -> bool {
 /// wrong server. A file that can't be read is skipped as before, now with a warning.
 fn read_env_file_in(dir: &Path, warnings: &mut Vec<String>) -> (PathBuf, BTreeMap<String, String>) {
     let path = dir.join(ENV_FILE_NAME);
-    let found =
-        match dotenvy::from_path_iter(&path).and_then(|vars| vars.collect::<Result<Vec<_>, _>>()) {
-            Ok(vars) => {
-                tracing::debug!("Loaded envfile '{}'", path.display());
-                settings(vars)
-            }
-            Err(err) if err.not_found() => {
-                tracing::debug!("No envfile at '{}'", path.display());
-                BTreeMap::new()
-            }
-            Err(err) => {
-                warnings.push(format!(
-                    "warning: skipping '{}': {}",
-                    path.display(),
-                    describe(&err)
-                ));
-                BTreeMap::new()
-            }
-        };
+    let found = match read_vars(&path) {
+        Ok(vars) => {
+            tracing::debug!("Loaded envfile '{}'", path.display());
+            settings(vars)
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            tracing::debug!("No envfile at '{}'", path.display());
+            BTreeMap::new()
+        }
+        Err(err) => {
+            warnings.push(format!("warning: skipping '{}': {err}", path.display()));
+            BTreeMap::new()
+        }
+    };
     (path, found)
 }
 
-/// What went wrong reading an env file, leaving out the text of a line that failed to parse,
-/// which may hold a secret.
-fn describe(err: &dotenvy::Error) -> String {
-    match err {
-        dotenvy::Error::LineParse(_, index) => {
-            format!("a line is not in KEY=value form (error at character {index} of it)")
+/// The variables the env file at `path` sets, in order. Values are taken as written: a `$` is
+/// never filled in from the shell or an earlier line, which could copy the signing key into a URL.
+/// An error names the line that is wrong but never repeats it, since it may hold a secret.
+fn read_vars(path: &Path) -> std::io::Result<Vec<(String, String)>> {
+    let mut vars = Vec::new();
+    for (index, line) in std::fs::read_to_string(path)?.lines().enumerate() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
         }
-        err => err.to_string(),
+        let var = parse_var(line).ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("line {} is not in KEY=value form", index + 1),
+            )
+        })?;
+        vars.push(var);
     }
+    Ok(vars)
+}
+
+/// The variable a line sets when it is in `KEY=value` form, optionally after `export`, with the
+/// value bare or in single or double quotes and then an optional `# comment`.
+fn parse_var(line: &str) -> Option<(String, String)> {
+    let line = line
+        .strip_prefix("export")
+        .filter(|rest| rest.starts_with(char::is_whitespace))
+        .unwrap_or(line);
+    let (key, value) = line.split_once('=')?;
+    let key = key.trim();
+    let mut chars = key.chars();
+    let valid_key = chars
+        .next()
+        .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '.');
+    let value = value.trim();
+    let (value, rest) = match value.chars().next() {
+        Some(quote @ ('"' | '\'')) => value[1..].split_once(quote)?,
+        Some('#') | None => ("", ""),
+        Some(_) => value.split_once(char::is_whitespace).unwrap_or((value, "")),
+    };
+    let rest = rest.trim_start();
+    (valid_key && (rest.is_empty() || rest.starts_with('#')))
+        .then(|| (key.to_owned(), value.to_owned()))
 }
 
 /// The `DIPS_` variables among `vars`, keyed by the setting each names (`DIPS_SERVER_URL` sets
@@ -243,15 +273,8 @@ fn settings(vars: impl IntoIterator<Item = (String, String)>) -> BTreeMap<String
 
 /// The `DIPS_` settings in the file at `path`.
 fn read_env_file(path: &Path) -> anyhow::Result<BTreeMap<String, String>> {
-    let vars = dotenvy::from_path_iter(path)
-        .and_then(|vars| vars.collect::<Result<Vec<_>, _>>())
-        .map_err(|err| {
-            anyhow::anyhow!(
-                "Failed to load the envfile '{}': {}",
-                path.display(),
-                describe(&err)
-            )
-        })?;
+    let vars = read_vars(path)
+        .map_err(|err| anyhow::anyhow!("Failed to load the envfile '{}': {err}", path.display()))?;
     tracing::debug!("Loaded envfile '{}'", path.display());
     Ok(settings(vars))
 }
@@ -743,6 +766,66 @@ mod tests {
             named_error.starts_with(&format!("Failed to load the envfile '{}'", named.display())),
             "{named_error}"
         );
+    }
+
+    /// A `$` in a file is kept as written, not filled in from the shell or an earlier line, which
+    /// could copy the signing key into the URL manifests are fetched from. `PATH` stands in for a
+    /// shell variable: every test run has it, and this test must not change the environment.
+    #[test]
+    fn a_variable_named_in_an_env_file_is_not_filled_in() {
+        let folder = Folder::new("no-substitution");
+        let ipfs_url = "http://ipfs.staging.example/${PATH}/$PATH/${DIPS_SIGNING_KEY}";
+        let contents = format!(
+            "DIPS_SERVER_URL=https://staging.example\nDIPS_SIGNING_KEY={KEY}\n\
+             DIPS_IPFS_URL={ipfs_url}\n"
+        );
+        folder.file(ENV_FILE_NAME, &contents);
+        let named = folder.file("named", &contents);
+
+        let from_named = load(&["--env-file", path(&named)], &[], &folder.0);
+        let from_found = load(&[], &[], &folder.0);
+
+        for loaded in [from_named, from_found] {
+            assert_eq!(loaded.conf.ipfs_url, Url::parse(ipfs_url).unwrap());
+        }
+    }
+
+    /// The usual forms of a line are read, including the double quotes `init` writes, and a line
+    /// in none of them is reported by its number alone.
+    #[test]
+    fn the_usual_forms_of_an_env_file_line_are_read() {
+        let folder = Folder::new("forms");
+        let forms = folder.file(
+            "forms",
+            indoc::indoc! {r#"
+                # A comment
+
+                A=1
+                export B = 'two words'
+                C="http://c.example/?a=b" # a comment
+                D=
+                E=e#not-a-comment
+                F=  # a comment
+                export=g
+            "#},
+        );
+        let bad = folder.file("bad", &format!("A=1\nDIPS_SIGNING_KEY={KEY} trailing\n"));
+
+        let read = read_vars(&forms).unwrap();
+        let error = read_vars(&bad).unwrap_err().to_string();
+
+        let expected = [
+            ("A", "1"),
+            ("B", "two words"),
+            ("C", "http://c.example/?a=b"),
+            ("D", ""),
+            ("E", "e#not-a-comment"),
+            ("F", ""),
+            ("export", "g"),
+        ]
+        .map(|(key, value)| (key.to_owned(), value.to_owned()));
+        assert_eq!(read, expected);
+        assert_eq!(error, "line 2 is not in KEY=value form");
     }
 
     /// With no file named, one in the current directory still supplies settings, below the shell

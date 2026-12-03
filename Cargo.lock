@@ -2538,7 +2538,6 @@ dependencies = [
  "custom_debug",
  "dipper-core",
  "dipper-rpc",
- "dotenvy",
  "figment",
  "graph-networks-registry 0.7.0",
  "indoc",
