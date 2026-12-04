@@ -605,10 +605,7 @@ where
         };
         metrics::histogram!(crate::telemetry::JOB_DURATION, "kind" => kind)
             .record(started.elapsed().as_secs_f64());
-        // A deferred job could not run yet, as when another loop holds the reassess lock. Looking
-        // again at once would then only pop and defer the reassessments queued behind it.
-        wait = matches!(result, Err(JobError::Deferred(_)));
-        settle_job(job, result).await;
+        wait = settle_job(job, result).await;
     }
 }
 
@@ -740,8 +737,10 @@ impl FinishedJob for JobGuard<'_, Message> {
     }
 }
 
-/// Removes, retries or defers a job according to how its run went.
-async fn settle_job(job: impl FinishedJob, result: JobResult<()>) {
+/// Removes, retries or defers a job according to how its run went. Returns whether the loop should
+/// wait before it takes another job (see [`waits_after`]).
+#[must_use]
+async fn settle_job(job: impl FinishedJob, result: JobResult<()>) -> bool {
     // A job of a process another one has taken over from fails at its first write, and its
     // settling is refused too, which leaves it queued for the new writer.
     if let Err(JobError::Retryable(err, _) | JobError::Fatal(err)) = &result {
@@ -755,6 +754,14 @@ async fn settle_job(job: impl FinishedJob, result: JobResult<()>) {
         Err(JobError::Fatal(err)) => recorded(drop_job(job, &err).await, "fatal"),
     };
     metrics::counter!(crate::telemetry::JOBS, "kind" => kind, "outcome" => outcome).increment(1);
+    waits_after(outcome)
+}
+
+/// Whether the loop should wait before its next job after one settled as `outcome`. A deferred
+/// job could not run yet, as when another loop holds the reassess lock, and taking the next job at
+/// once would only pop and defer the reassessments queued behind it.
+fn waits_after(outcome: &str) -> bool {
+    outcome == "deferred"
 }
 
 /// The outcome to count a settled job under: `outcome` if the queue recorded it, or
@@ -1973,7 +1980,10 @@ mod tests {
     /// what it logged.
     async fn settle(job: TestJob, result: super::JobResult<()>) -> (Vec<&'static str>, String) {
         let asked = Arc::clone(&job.asked);
-        let logs = logged(settle_job(job, result)).await;
+        let logs = logged(async {
+            let _wait = settle_job(job, result).await;
+        })
+        .await;
         let asked = asked.lock().unwrap().clone();
         (asked, logs)
     }
@@ -2166,6 +2176,49 @@ mod tests {
 
         assert_eq!(asked, ["defer"]);
         assert_eq!(alerts(&logs), Vec::<&str>::new(), "{logs}");
+    }
+
+    /// The loop waits before its next job only after a deferred one; any other job lets it take
+    /// the next at once.
+    #[tokio::test]
+    async fn settling_tells_the_loop_to_wait_only_after_a_deferred_job() {
+        let retryable = || {
+            Err(JobError::Retryable(
+                anyhow::anyhow!("rpc down"),
+                Duration::from_secs(1),
+            ))
+        };
+        let will_retry = TestJob {
+            retry: Some(RetryOutcome::WillRetry),
+            ..TestJob::on_attempt(1)
+        };
+        let last_try = TestJob {
+            retry: Some(RetryOutcome::GaveUp),
+            ..TestJob::on_attempt(3)
+        };
+        let fatal = Err(JobError::Fatal(anyhow::anyhow!("bad job")));
+        let deferred = Err(JobError::Deferred(Duration::from_secs(1)));
+
+        assert!(
+            !settle_job(TestJob::on_attempt(1), Ok(())).await,
+            "a job that ran"
+        );
+        assert!(
+            !settle_job(will_retry, retryable()).await,
+            "a job queued to retry"
+        );
+        assert!(
+            !settle_job(last_try, retryable()).await,
+            "a job out of attempts"
+        );
+        assert!(
+            !settle_job(TestJob::on_attempt(1), fatal).await,
+            "a job dropped"
+        );
+        assert!(
+            settle_job(TestJob::on_attempt(1), deferred).await,
+            "a deferred job"
+        );
     }
 
     /// A job that completes within the timeout passes its result through
