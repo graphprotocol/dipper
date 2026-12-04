@@ -205,9 +205,9 @@ fn read_env_file_in(dir: &Path, warnings: &mut Vec<String>) -> (PathBuf, BTreeMa
     (path, found)
 }
 
-/// The variables the env file at `path` sets, in order. Values are taken as written: a `$` is
-/// never filled in from the shell or an earlier line, which could copy the signing key into a URL.
-/// An error names the line that is wrong but never repeats it, since it may hold a secret.
+/// The variables the env file at `path` sets, in order, each taken as written. A value other
+/// readers would change, such as by filling in a `$` from the shell, is refused. An error names
+/// the line that is wrong but never repeats it, since it may hold a secret.
 fn read_vars(path: &Path) -> std::io::Result<Vec<(String, String)>> {
     let contents = std::fs::read_to_string(path)?;
     // Some editors start a file with a byte order mark, which is not part of its 1st line.
@@ -218,40 +218,69 @@ fn read_vars(path: &Path) -> std::io::Result<Vec<(String, String)>> {
         if line.is_empty() || line.starts_with('#') {
             continue;
         }
-        let var = parse_var(line).ok_or_else(|| {
-            std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                format!("line {} is not in KEY=value form", index + 1),
-            )
+        let var = parse_var(line).map_err(|bad| {
+            let line = index + 1;
+            let message = match bad {
+                BadLine::Form => format!("line {line} is not in KEY=value form"),
+                BadLine::Unquoted => format!(
+                    "line {line} has a $, a backslash or a quote mark outside single quotes: put \
+                     the value in single quotes to use it as written"
+                ),
+            };
+            std::io::Error::new(std::io::ErrorKind::InvalidData, message)
         })?;
         vars.push(var);
     }
     Ok(vars)
 }
 
+/// Why a line of an env file can't be read.
+enum BadLine {
+    /// The line is not in `KEY=value` form.
+    Form,
+    /// The value has a character other readers would act on, such as a `$` they fill in from the
+    /// shell, which could copy the signing key into a URL. Single quotes keep it as written.
+    Unquoted,
+}
+
 /// The variable a line sets when it is in `KEY=value` form, optionally after `export`, with the
 /// value bare or in single or double quotes and then an optional `# comment`.
-fn parse_var(line: &str) -> Option<(String, String)> {
+fn parse_var(line: &str) -> Result<(String, String), BadLine> {
     let line = line
         .strip_prefix("export")
         .filter(|rest| rest.starts_with(char::is_whitespace))
         .unwrap_or(line);
-    let (key, value) = line.split_once('=')?;
+    let (key, value) = line.split_once('=').ok_or(BadLine::Form)?;
     let key = key.trim();
     let mut chars = key.chars();
     let valid_key = chars
         .next()
         .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
         && chars.all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '.');
+    if !valid_key {
+        return Err(BadLine::Form);
+    }
     let value = value.trim();
-    let (value, rest) = match value.chars().next() {
-        Some(quote @ ('"' | '\'')) => value[1..].split_once(quote)?,
-        Some('#') | None => ("", ""),
-        Some(_) => value.split_once(char::is_whitespace).unwrap_or((value, "")),
+    let (value, rest, refused) = match value.chars().next() {
+        Some(quote @ ('"' | '\'')) => {
+            let (value, rest) = value[1..].split_once(quote).ok_or(BadLine::Form)?;
+            (value, rest, if quote == '"' { "$\\" } else { "" })
+        }
+        Some('#') | None => ("", "", ""),
+        Some(_) => {
+            let (value, rest) = value.split_once(char::is_whitespace).unwrap_or((value, ""));
+            (value, rest, "$\\\"'")
+        }
     };
+    if value.contains(|c| refused.contains(c)) {
+        return Err(BadLine::Unquoted);
+    }
     let rest = rest.trim_start();
-    (valid_key && (rest.is_empty() || rest.starts_with('#')))
-        .then(|| (key.to_owned(), value.to_owned()))
+    if rest.is_empty() || rest.starts_with('#') {
+        Ok((key.to_owned(), value.to_owned()))
+    } else {
+        Err(BadLine::Form)
+    }
 }
 
 /// The `DIPS_` variables among `vars`, keyed by the setting each names (`DIPS_SERVER_URL` sets
@@ -771,16 +800,16 @@ mod tests {
         );
     }
 
-    /// A `$` in a file is kept as written, not filled in from the shell or an earlier line, which
-    /// could copy the signing key into the URL manifests are fetched from. `PATH` stands in for a
-    /// shell variable: every test run has it, and this test must not change the environment.
+    /// A `$` in single quotes is kept as written, not filled in from the shell or an earlier line,
+    /// which could copy the signing key into the URL manifests are fetched from. `PATH` stands in
+    /// for a shell variable: every test run has it, and this test must not change the environment.
     #[test]
     fn a_variable_named_in_an_env_file_is_not_filled_in() {
         let folder = Folder::new("no-substitution");
         let ipfs_url = "http://ipfs.staging.example/${PATH}/$PATH/${DIPS_SIGNING_KEY}";
         let contents = format!(
             "DIPS_SERVER_URL=https://staging.example\nDIPS_SIGNING_KEY={KEY}\n\
-             DIPS_IPFS_URL={ipfs_url}\n"
+             DIPS_IPFS_URL='{ipfs_url}'\n"
         );
         folder.file(ENV_FILE_NAME, &contents);
         let named = folder.file("named", &contents);
@@ -842,6 +871,36 @@ mod tests {
         let expected = [("DIPS_SERVER_URL", "https://staging.example")]
             .map(|(key, value)| (key.to_owned(), value.to_owned()));
         assert_eq!(read, expected);
+    }
+
+    /// A value other readers would change, by filling in a variable, reading a backslash as an
+    /// escape or joining quoted parts, is refused rather than read differently, unless it is in
+    /// single quotes, which keep every character as written.
+    #[test]
+    fn a_value_other_readers_would_change_is_refused_unless_single_quoted() {
+        let folder = Folder::new("refused");
+        let single_quoted = folder.file("single", r#"A='$HOME/${HOME}\n"x"' # a comment"#);
+
+        let read = read_vars(&single_quoted).unwrap();
+
+        assert_eq!(read, [("A".to_owned(), r#"$HOME/${HOME}\n"x""#.to_owned())]);
+        for line in [
+            "A=$HOME",
+            r#"A="${HOME}""#,
+            r"A=a\nb",
+            r#"A="a\"b""#,
+            r#"A=abc"def""#,
+            "A=it's",
+        ] {
+            let file = folder.file("refused", &format!("B=1\n{line}\n"));
+            let error = read_vars(&file).unwrap_err().to_string();
+            assert_eq!(
+                error,
+                "line 2 has a $, a backslash or a quote mark outside single quotes: put \
+                 the value in single quotes to use it as written",
+                "{line}"
+            );
+        }
     }
 
     /// With no file named, one in the current directory still supplies settings, below the shell
