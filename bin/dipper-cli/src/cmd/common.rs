@@ -209,8 +209,11 @@ fn read_env_file_in(dir: &Path, warnings: &mut Vec<String>) -> (PathBuf, BTreeMa
 /// never filled in from the shell or an earlier line, which could copy the signing key into a URL.
 /// An error names the line that is wrong but never repeats it, since it may hold a secret.
 fn read_vars(path: &Path) -> std::io::Result<Vec<(String, String)>> {
+    let contents = std::fs::read_to_string(path)?;
+    // Some editors start a file with a byte order mark, which is not part of its 1st line.
+    let text = contents.strip_prefix('\u{feff}').unwrap_or(&contents);
     let mut vars = Vec::new();
-    for (index, line) in std::fs::read_to_string(path)?.lines().enumerate() {
+    for (index, line) in text.lines().enumerate() {
         let line = line.trim();
         if line.is_empty() || line.starts_with('#') {
             continue;
@@ -826,6 +829,19 @@ mod tests {
         .map(|(key, value)| (key.to_owned(), value.to_owned()));
         assert_eq!(read, expected);
         assert_eq!(error, "line 2 is not in KEY=value form");
+    }
+
+    /// A byte order mark at the start of a file is left out of its 1st line.
+    #[test]
+    fn a_byte_order_mark_at_the_start_of_a_file_is_left_out() {
+        let folder = Folder::new("bom");
+        let file = folder.file("bom", "\u{feff}DIPS_SERVER_URL=https://staging.example\n");
+
+        let read = read_vars(&file).unwrap();
+
+        let expected = [("DIPS_SERVER_URL", "https://staging.example")]
+            .map(|(key, value)| (key.to_owned(), value.to_owned()));
+        assert_eq!(read, expected);
     }
 
     /// With no file named, one in the current directory still supplies settings, below the shell
