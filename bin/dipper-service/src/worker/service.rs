@@ -757,11 +757,11 @@ async fn settle_job(job: impl FinishedJob, result: JobResult<()>) -> bool {
     waits_after(outcome)
 }
 
-/// Whether the loop should wait before its next job after one settled as `outcome`. A deferred
-/// job could not run yet, as when another loop holds the reassess lock, and taking the next job at
-/// once would only pop and defer the reassessments queued behind it.
+/// Whether the loop should wait before its next job after one settled as `outcome`. A deferral,
+/// as for a busy reassess lock, would likely meet the jobs behind it too, and a job the queue could
+/// not settle is ready again, so taking the next job at once would rerun it.
 fn waits_after(outcome: &str) -> bool {
-    outcome == "deferred"
+    matches!(outcome, "deferred" | "settle_failed")
 }
 
 /// The outcome to count a settled job under: `outcome` if the queue recorded it, or
@@ -2178,10 +2178,10 @@ mod tests {
         assert_eq!(alerts(&logs), Vec::<&str>::new(), "{logs}");
     }
 
-    /// The loop waits before its next job only after a deferred one; any other job lets it take
-    /// the next at once.
+    /// The loop waits before its next job after a deferred one; any other job the queue recorded
+    /// lets it take the next at once.
     #[tokio::test]
-    async fn settling_tells_the_loop_to_wait_only_after_a_deferred_job() {
+    async fn settling_tells_the_loop_to_wait_after_a_deferred_job_only() {
         let retryable = || {
             Err(JobError::Retryable(
                 anyhow::anyhow!("rpc down"),
@@ -2218,6 +2218,34 @@ mod tests {
         assert!(
             settle_job(TestJob::on_attempt(1), deferred).await,
             "a deferred job"
+        );
+    }
+
+    /// A job whose outcome the queue could not record is ready again at once, so the loop waits
+    /// rather than rerun it straight away.
+    #[tokio::test]
+    async fn settling_a_job_the_queue_could_not_record_tells_the_loop_to_wait() {
+        let removal_fails = || TestJob {
+            remove_fails: true,
+            ..TestJob::on_attempt(1)
+        };
+        let unrecorded_retry = Err(JobError::Retryable(
+            anyhow::anyhow!("rpc down"),
+            Duration::from_secs(1),
+        ));
+        let fatal = Err(JobError::Fatal(anyhow::anyhow!("bad job")));
+
+        assert!(
+            settle_job(removal_fails(), Ok(())).await,
+            "a job that ran but stayed queued"
+        );
+        assert!(
+            settle_job(TestJob::on_attempt(3), unrecorded_retry).await,
+            "a failed attempt the queue did not record"
+        );
+        assert!(
+            settle_job(removal_fails(), fatal).await,
+            "a job to drop that stayed queued"
         );
     }
 
