@@ -574,31 +574,19 @@ where
     T: ChainClient + Clone + Send + Sync + 'static,
 {
     let mut subscription = Subscription::start(&queue).await;
+    let mut wait = false;
     loop {
-        if !subscription
-            .next_tick(&queue, &mut stop_rx, DEFAULT_QUEUE_POLL_PERIOD)
-            .await
-        {
+        let Some(job) = next_job(
+            &mut subscription,
+            &queue,
+            || queue.pop(),
+            &mut stop_rx,
+            &liveness,
+            wait,
+        )
+        .await
+        else {
             return Ok(());
-        }
-
-        // Tick the liveness watermark on every iteration (including idle polls
-        // that find no job) so the health endpoint sees a worker that is still
-        // making its way around the loop rather than one that has wedged.
-        liveness.record_progress();
-
-        // Process the job
-        let job = match queue.pop().await {
-            Ok(Some(job)) => job,
-            Ok(None) => continue,
-            Err(err) => {
-                // An unexpected DB failure (the empty queue is Ok(None) above);
-                // surface it so a DB outage doesn't leave every loop spinning
-                // silently while the worker still looks healthy.
-                crate::writer::note_refusal(&err);
-                tracing::warn!(error=?err, "Failed to get next job from queue");
-                continue;
-            }
         };
 
         let _span = tracing::debug_span!("process_job", job = %job.id());
@@ -617,7 +605,58 @@ where
         };
         metrics::histogram!(crate::telemetry::JOB_DURATION, "kind" => kind)
             .record(started.elapsed().as_secs_f64());
+        // A deferred job could not run yet, as when another loop holds the reassess lock. Looking
+        // again at once would then only pop and defer the reassessments queued behind it.
+        wait = matches!(result, Err(JobError::Deferred(_)));
         settle_job(job, result).await;
+    }
+}
+
+/// Pops the next job, or returns `None` once the worker should stop. It waits for a notification
+/// or the poll period only when `wait` is set or the queue is empty or failing: only an immediate
+/// push notifies, so waiting before every pop would drain a backlog at 1 job per poll period.
+async fn next_job<Q, J, Fut>(
+    subscription: &mut Subscription<Q::Listener>,
+    queue: &Q,
+    pop: impl Fn() -> Fut,
+    stop_rx: &mut watch::Receiver<bool>,
+    liveness: &crate::health::ProgressTicker,
+    mut wait: bool,
+) -> Option<J>
+where
+    Q: Queue<Message>,
+    Fut: Future<Output = anyhow::Result<Option<J>>>,
+{
+    loop {
+        let carry_on = if wait {
+            subscription
+                .next_tick(queue, stop_rx, DEFAULT_QUEUE_POLL_PERIOD)
+                .await
+        } else {
+            // A stop that came while the last job ran ends the loop before it takes another.
+            stop_rx.has_changed().is_ok() && !*stop_rx.borrow()
+        };
+        if !carry_on {
+            return None;
+        }
+
+        // Tick the liveness watermark on every iteration (including idle polls
+        // that find no job) so the health endpoint sees a worker that is still
+        // making its way around the loop rather than one that has wedged.
+        liveness.record_progress();
+
+        match pop().await {
+            Ok(Some(job)) => return Some(job),
+            Ok(None) => {}
+            Err(err) => {
+                // An unexpected DB failure (the empty queue is Ok(None) above);
+                // surface it so a DB outage doesn't leave every loop spinning
+                // silently while the worker still looks healthy.
+                crate::writer::note_refusal(&err);
+                tracing::warn!(error=?err, "Failed to get next job from queue");
+            }
+        }
+        wait = true;
     }
 }
 
@@ -994,11 +1033,12 @@ mod tests {
         AfterFailure, DEFAULT_QUEUE_POLL_PERIOD, FailedJob, FinishedJob, Handle, JOB_FAILED_EVENT,
         JobError, Message, RESUBSCRIBE_BASE_DELAY, RESUBSCRIBE_MAX_DELAY,
         RESUBSCRIBE_STABLE_PERIOD, ResubscribeBackoff, Subscription, Tick, WARN_COOLDOWN,
-        WarnPacer, WorkerQueueHandle, await_next_tick, log_job_failure, run_job_with_timeout,
-        settle_job, should_resubscribe, unless_cut_off,
+        WarnPacer, WorkerQueueHandle, await_next_tick, log_job_failure, next_job,
+        run_job_with_timeout, settle_job, should_resubscribe, unless_cut_off,
     };
     use crate::{
         config::AlertsConfig,
+        health::Liveness,
         test_support::logged,
         worker::queue::{JobGuard, JobId, JobNotifications, JobPriority, Queue, RetryOutcome},
     };
@@ -1262,6 +1302,171 @@ mod tests {
             RESUBSCRIBE_BASE_DELAY * 2,
             "a second failed attempt should double the wait"
         );
+    }
+
+    /// The jobs ready in a queue, none of which sent a notification, as with retries, scheduled
+    /// jobs and jobs queued before the start. Counts every pop, and fails each one when `failing`.
+    struct Backlog {
+        ready: AtomicUsize,
+        pops: AtomicUsize,
+        failing: bool,
+    }
+
+    impl Backlog {
+        fn of(jobs: usize) -> Self {
+            Self {
+                ready: AtomicUsize::new(jobs),
+                pops: AtomicUsize::new(0),
+                failing: false,
+            }
+        }
+
+        fn failing() -> Self {
+            Self {
+                failing: true,
+                ..Self::of(0)
+            }
+        }
+
+        fn pops(&self) -> usize {
+            self.pops.load(Ordering::SeqCst)
+        }
+
+        async fn pop(&self) -> anyhow::Result<Option<usize>> {
+            self.pops.fetch_add(1, Ordering::SeqCst);
+            if self.failing {
+                anyhow::bail!("simulated database outage");
+            }
+            Ok(self
+                .ready
+                .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+                .ok())
+        }
+    }
+
+    /// Jobs that sent no notification are taken one after another, not 1 per poll period.
+    #[tokio::test(start_paused = true)]
+    async fn a_backlog_is_taken_without_waiting_between_jobs() {
+        let queue = MockQueue::failing_first(0);
+        let (_tx, mut rx) = watch::channel(false);
+        let liveness = Liveness::new().register();
+        let mut subscription = Subscription::start(&queue).await;
+        let backlog = Backlog::of(5);
+        let started = tokio::time::Instant::now();
+
+        for _ in 0..5 {
+            let job = next_job(
+                &mut subscription,
+                &queue,
+                || backlog.pop(),
+                &mut rx,
+                &liveness,
+                false,
+            )
+            .await;
+            assert!(
+                job.is_some(),
+                "every job in the backlog should be handed out"
+            );
+        }
+
+        assert_eq!(
+            started.elapsed(),
+            Duration::ZERO,
+            "a ready job should not wait for a notification or the poll period"
+        );
+        assert_eq!(backlog.pops(), 5);
+    }
+
+    /// After a deferred job the loop waits a poll period before it looks again.
+    #[tokio::test(start_paused = true)]
+    async fn a_loop_told_to_wait_takes_a_ready_job_only_after_the_poll_period() {
+        let queue = MockQueue::failing_first(0);
+        let (_tx, mut rx) = watch::channel(false);
+        let liveness = Liveness::new().register();
+        let mut subscription = Subscription::start(&queue).await;
+        let backlog = Backlog::of(1);
+        let started = tokio::time::Instant::now();
+
+        let job = next_job(
+            &mut subscription,
+            &queue,
+            || backlog.pop(),
+            &mut rx,
+            &liveness,
+            true,
+        )
+        .await;
+
+        assert!(job.is_some());
+        assert_eq!(started.elapsed(), DEFAULT_QUEUE_POLL_PERIOD);
+    }
+
+    /// An empty queue, or one that keeps failing, is asked once per poll period, never in a
+    /// tight loop.
+    #[tokio::test(start_paused = true)]
+    async fn an_empty_or_failing_queue_is_asked_once_per_poll_period() {
+        let queue = MockQueue::failing_first(0);
+        let (_tx, mut rx) = watch::channel(false);
+        let liveness = Liveness::new().register();
+        let mut subscription = Subscription::start(&queue).await;
+        let window = DEFAULT_QUEUE_POLL_PERIOD * 5 / 2;
+
+        for backlog in [Backlog::of(0), Backlog::failing()] {
+            let job = tokio::time::timeout(
+                window,
+                next_job(
+                    &mut subscription,
+                    &queue,
+                    || backlog.pop(),
+                    &mut rx,
+                    &liveness,
+                    false,
+                ),
+            )
+            .await;
+            assert!(job.is_err(), "there is no job to hand out");
+            assert_eq!(
+                backlog.pops(),
+                3,
+                "the queue should be asked at once, then after each of 2 poll periods"
+            );
+        }
+    }
+
+    /// A stop that comes while a job runs ends the loop before it takes another job.
+    #[tokio::test(start_paused = true)]
+    async fn a_stop_between_jobs_ends_the_loop_before_the_next_pop() {
+        let queue = MockQueue::failing_first(0);
+        let (tx, mut rx) = watch::channel(false);
+        let liveness = Liveness::new().register();
+        let mut subscription = Subscription::start(&queue).await;
+        let backlog = Backlog::of(5);
+
+        let first = next_job(
+            &mut subscription,
+            &queue,
+            || backlog.pop(),
+            &mut rx,
+            &liveness,
+            false,
+        )
+        .await;
+        assert!(first.is_some());
+
+        tx.send(true).unwrap();
+        let next = next_job(
+            &mut subscription,
+            &queue,
+            || backlog.pop(),
+            &mut rx,
+            &liveness,
+            false,
+        )
+        .await;
+
+        assert!(next.is_none(), "the stop should end the loop");
+        assert_eq!(backlog.pops(), 1, "no job should be taken after the stop");
     }
 
     /// A listener stub that never notifies (its future stays pending).
