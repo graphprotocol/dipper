@@ -248,7 +248,7 @@ enum BadLine {
 fn parse_var(line: &str) -> Result<(String, String), BadLine> {
     let line = line
         .strip_prefix("export")
-        .filter(|rest| rest.starts_with(char::is_whitespace))
+        .filter(|rest| rest.starts_with(char::is_whitespace) && !rest.trim_start().starts_with('='))
         .unwrap_or(line);
     let (key, value) = line.split_once('=').ok_or(BadLine::Form)?;
     let key = key.trim();
@@ -839,6 +839,7 @@ mod tests {
                 E=e#not-a-comment
                 F=  # a comment
                 export=g
+                export = h
             "#},
         );
         let bad = folder.file("bad", &format!("A=1\nDIPS_SIGNING_KEY={KEY} trailing\n"));
@@ -854,6 +855,7 @@ mod tests {
             ("E", "e#not-a-comment"),
             ("F", ""),
             ("export", "g"),
+            ("export", "h"),
         ]
         .map(|(key, value)| (key.to_owned(), value.to_owned()));
         assert_eq!(read, expected);
