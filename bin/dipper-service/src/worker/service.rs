@@ -609,31 +609,28 @@ where
     }
 }
 
-/// Pops the next job, or returns `None` once the worker should stop. It waits for a notification
-/// or the poll period only when `wait` is set or the queue is empty or failing: only an immediate
-/// push notifies, so waiting before every pop would drain a backlog at 1 job per poll period.
+/// Pops the next job, or returns `None` once the worker should stop. It sleeps out the poll period
+/// first when `wait` is set, and otherwise waits for a notification or the poll period only once
+/// the queue is empty or failing: only an immediate push notifies.
 async fn next_job<Q, J, Fut>(
     subscription: &mut Subscription<Q::Listener>,
     queue: &Q,
     pop: impl Fn() -> Fut,
     stop_rx: &mut watch::Receiver<bool>,
     liveness: &crate::health::ProgressTicker,
-    mut wait: bool,
+    wait: bool,
 ) -> Option<J>
 where
     Q: Queue<Message>,
     Fut: Future<Output = anyhow::Result<Option<J>>>,
 {
+    // Not `next_tick`: a notification left unread while the loop took jobs would end it at once.
+    if wait && !sleep_unless_stopped(stop_rx, DEFAULT_QUEUE_POLL_PERIOD).await {
+        return None;
+    }
     loop {
-        let carry_on = if wait {
-            subscription
-                .next_tick(queue, stop_rx, DEFAULT_QUEUE_POLL_PERIOD)
-                .await
-        } else {
-            // A stop that came while the last job ran ends the loop before it takes another.
-            stop_rx.has_changed().is_ok() && !*stop_rx.borrow()
-        };
-        if !carry_on {
+        // A stop that came while the last job ran ends the loop before it takes another.
+        if stop_rx.has_changed().is_err() || *stop_rx.borrow() {
             return None;
         }
 
@@ -653,7 +650,20 @@ where
                 tracing::warn!(error=?err, "Failed to get next job from queue");
             }
         }
-        wait = true;
+        if !subscription
+            .next_tick(queue, stop_rx, DEFAULT_QUEUE_POLL_PERIOD)
+            .await
+        {
+            return None;
+        }
+    }
+}
+
+/// Sleeps for `period`, or returns `false` as soon as the worker is told to stop.
+async fn sleep_unless_stopped(stop_rx: &mut watch::Receiver<bool>, period: Duration) -> bool {
+    tokio::select! {
+        _ = stop_rx.wait_for(|stop| *stop) => false,
+        () = tokio::time::sleep(period) => true,
     }
 }
 
@@ -1127,16 +1137,21 @@ mod tests {
         }
     }
 
-    /// A listener stub that records being consulted, then never notifies, so a
-    /// test can tell whether the loop actually used the subscription it opened.
+    /// A listener stub that records being consulted, hands out its `stored` notifications at
+    /// once, then never notifies, so a test can tell whether the loop used its subscription.
     struct RecordingNotifier {
         waits: Arc<AtomicUsize>,
+        stored: usize,
     }
 
     #[async_trait]
     impl JobNotifications for RecordingNotifier {
         async fn wait_for_notification(&mut self) -> anyhow::Result<()> {
             self.waits.fetch_add(1, Ordering::SeqCst);
+            if self.stored > 0 {
+                self.stored -= 1;
+                return Ok(());
+            }
             future::pending().await
         }
     }
@@ -1199,6 +1214,7 @@ mod tests {
             }
             Ok(RecordingNotifier {
                 waits: self.listener_waits.clone(),
+                stored: 0,
             })
         }
     }
@@ -1385,13 +1401,21 @@ mod tests {
         assert_eq!(backlog.pops(), 5);
     }
 
-    /// After a deferred job the loop waits a poll period before it looks again.
+    /// After a deferred job the loop waits the whole poll period before it looks again, even with
+    /// notifications stored up from the jobs it took back to back.
     #[tokio::test(start_paused = true)]
-    async fn a_loop_told_to_wait_takes_a_ready_job_only_after_the_poll_period() {
+    async fn the_wait_after_a_deferred_job_lasts_the_poll_period() {
         let queue = MockQueue::failing_first(0);
         let (_tx, mut rx) = watch::channel(false);
         let liveness = Liveness::new().register();
-        let mut subscription = Subscription::start(&queue).await;
+        let mut subscription = Subscription {
+            listener: Some(RecordingNotifier {
+                waits: Arc::default(),
+                stored: 3,
+            }),
+            warn_pacer: WarnPacer::default(),
+            backoff: ResubscribeBackoff::default(),
+        };
         let backlog = Backlog::of(1);
         let started = tokio::time::Instant::now();
 
@@ -1407,6 +1431,36 @@ mod tests {
 
         assert!(job.is_some());
         assert_eq!(started.elapsed(), DEFAULT_QUEUE_POLL_PERIOD);
+    }
+
+    /// A stop ends the wait after a deferred job there and then.
+    #[tokio::test(start_paused = true)]
+    async fn a_stop_ends_the_wait_after_a_deferred_job_at_once() {
+        let queue = MockQueue::failing_first(0);
+        let (tx, mut rx) = watch::channel(false);
+        let liveness = Liveness::new().register();
+        let mut subscription = Subscription::start(&queue).await;
+        let backlog = Backlog::of(1);
+        let stop_at = DEFAULT_QUEUE_POLL_PERIOD / 4;
+        let started = tokio::time::Instant::now();
+        tokio::spawn(async move {
+            tokio::time::sleep(stop_at).await;
+            tx.send(true).unwrap();
+        });
+
+        let job = next_job(
+            &mut subscription,
+            &queue,
+            || backlog.pop(),
+            &mut rx,
+            &liveness,
+            true,
+        )
+        .await;
+
+        assert!(job.is_none(), "the stop should end the loop");
+        assert_eq!(started.elapsed(), stop_at);
+        assert_eq!(backlog.pops(), 0, "no job should be taken after the stop");
     }
 
     /// An empty queue, or one that keeps failing, is asked once per poll period, never in a
