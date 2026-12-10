@@ -285,6 +285,8 @@ where
     context.max_grt_per_30_days = ceilings.max_grt_per_30_days;
     context.max_grt_per_billion_entities_per_30_days =
         ceilings.max_grt_per_billion_entities_per_30_days;
+    context.max_agreement_grt_per_30_days =
+        Some(ctx.agreement_conf.max_agreement_grt_per_30_days());
 
     // Select the target group of indexers via IISA. If IISA is unreachable or
     // refuses the request, the job is retried, by default twice, 1 and then 2
@@ -1703,7 +1705,7 @@ mod lifecycle_event_tests {
     // ---- Scenario 0: price ceilings reach IISA ------------------------------
 
     #[tokio::test]
-    async fn sends_per_entity_price_ceiling_to_iisa() {
+    async fn sends_the_per_entity_ceiling_and_agreement_cap_to_iisa() {
         let iisa = MockIisa::default();
         let contexts = Arc::clone(&iisa.contexts);
         let ctx = build_ctx(
@@ -1723,6 +1725,7 @@ mod lifecycle_event_tests {
             contexts[0].max_grt_per_billion_entities_per_30_days,
             Some(2000.0)
         );
+        assert_eq!(contexts[0].max_agreement_grt_per_30_days, Some(1000.0));
     }
 
     #[tokio::test]
