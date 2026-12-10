@@ -31,6 +31,7 @@ const MIN_WITHHELD_FOR_DIPPER_FAULT: usize = 2;
 /// - Which indexers have recently declined agreements (within lookback windows)
 /// - Which indexers have stopped accepting offers, and get none until their test offer is due
 /// - Which indexers are benched on every subgraph for not trusting dipper's signing key
+/// - Which indexers are benched on every subgraph for being too busy to take offers
 /// - Which indexers are on the denylist and should be excluded entirely
 /// - Optimistic DIPs fees from accepted agreement vouchers, enriched with
 ///   entity counts from the shared cache when available
@@ -118,22 +119,31 @@ where
     }
 
     // Trust covers the whole indexer, so a refusal of dipper's key on any subgraph benches it here.
-    let untrusting: Vec<IndexerId> = registry
+    let untrusting = registry
         .get_indexers_benched_for_not_trusting_dipper()
         .await
-        .map_err(|err| JobError::Fatal(err.into()))?
-        .into_iter()
-        .filter(|id| !already_denied.contains(id))
-        .collect();
-    if !untrusting.is_empty() {
-        tracing::debug!(
-            deployment_id = %deployment_id,
-            untrusting = untrusting.len(),
-            indexers = ?untrusting,
-            "withholding new offers from indexers benched for not trusting dipper's key"
-        );
-        add_declined(&mut declined_indexers, *deployment_id, &untrusting);
-    }
+        .map_err(|err| JobError::Fatal(err.into()))?;
+    hold_back_new_offers(
+        &mut declined_indexers,
+        *deployment_id,
+        &already_denied,
+        untrusting,
+        "benched for not trusting dipper's key",
+    );
+
+    // The request limit covers the indexer's whole DIPs server, so being too busy for an offer on
+    // any subgraph benches it here.
+    let busy = registry
+        .get_indexers_benched_for_being_busy()
+        .await
+        .map_err(|err| JobError::Fatal(err.into()))?;
+    hold_back_new_offers(
+        &mut declined_indexers,
+        *deployment_id,
+        &already_denied,
+        busy,
+        "benched for being too busy to take them",
+    );
 
     // Compute optimistic DIPs fees from active agreements, enriched with
     // entity counts from the shared cache when available.
@@ -253,6 +263,30 @@ pub(crate) fn withheld_unless_dipper_fault(withheld: WithheldIndexers) -> Vec<In
         return Vec::new();
     }
     withheld.indexers
+}
+
+/// Decline `indexers` on the deployment, apart from those already denylisted, so they get no new
+/// offer there.
+fn hold_back_new_offers(
+    declined: &mut HashMap<DeploymentId, Vec<IndexerId>>,
+    deployment_id: DeploymentId,
+    already_denied: &HashSet<IndexerId>,
+    indexers: Vec<IndexerId>,
+    why: &str,
+) {
+    let indexers: Vec<IndexerId> = indexers
+        .into_iter()
+        .filter(|id| !already_denied.contains(id))
+        .collect();
+    if !indexers.is_empty() {
+        tracing::debug!(
+            deployment_id = %deployment_id,
+            held_back = indexers.len(),
+            indexers = ?indexers,
+            "withholding new offers from indexers {why}"
+        );
+        add_declined(declined, deployment_id, &indexers);
+    }
 }
 
 /// Add `indexers` to the deployment's declined list, each once, adding no entry for none.

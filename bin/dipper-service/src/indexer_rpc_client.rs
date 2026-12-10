@@ -49,6 +49,11 @@ pub enum DipsError {
     #[error("Error sending the request to the indexer: {0}")]
     RequestError(Box<dyn std::error::Error + Send + Sync>),
 
+    /// The indexer's DIPs server answered RESOURCE_EXHAUSTED, at its request limit, and every
+    /// attempt failed with an error worth retrying. It may have room later.
+    #[error("The indexer is too busy to take the request: {0}")]
+    Busy(Box<tonic::Status>),
+
     #[error("Error signing the agreement: {0}")]
     SigningError(Box<dyn std::error::Error + Send + Sync>),
 
@@ -233,6 +238,8 @@ where
     Fut: std::future::Future<Output = Result<T, tonic::Status>>,
 {
     let mut last_error = None;
+    let mut last_busy = None;
+    let mut busy_retried = false;
     for attempt in 0..=max_retries {
         let client = get_client()?;
         match make_request(client).await {
@@ -242,7 +249,17 @@ where
                 if let Some(refused) = Refused::behind(&status) {
                     return Err(DipsError::NotPublicAddress(refused.clone()));
                 }
-                if attempt < max_retries && is_retryable_status(&status) {
+                let busy = status.code() == tonic::Code::ResourceExhausted;
+                if busy {
+                    last_busy = Some(status.clone());
+                }
+                // A busy indexer is asked again only once: it earns its own bench, and more
+                // retries would only add to its load.
+                let retry = attempt < max_retries
+                    && is_retryable_status(&status)
+                    && !(busy && busy_retried);
+                if retry {
+                    busy_retried |= busy;
                     let delay = calculate_retry_delay(attempt);
                     tracing::warn!(
                         indexer = %indexer,
@@ -257,17 +274,25 @@ where
                     tokio::time::sleep(delay).await;
                     last_error = Some(status);
                 } else {
-                    return Err(DipsError::RequestError(status.into()));
+                    return Err(gave_up_on(status, last_busy));
                 }
             }
         }
     }
 
-    Err(DipsError::RequestError(
-        last_error
-            .expect("last_error must be set after retry loop")
-            .into(),
+    Err(gave_up_on(
+        last_error.expect("last_error must be set after retry loop"),
+        last_busy,
     ))
+}
+
+/// The error for the last attempt `with_retry` makes, given the latest RESOURCE_EXHAUSTED before
+/// it, if any. Busy only if every attempt failed with an error worth retrying.
+fn gave_up_on(status: tonic::Status, last_busy: Option<tonic::Status>) -> DipsError {
+    match last_busy {
+        Some(busy) if is_retryable_status(&status) => DipsError::Busy(Box::new(busy)),
+        _ => DipsError::RequestError(status.into()),
+    }
 }
 
 #[async_trait]
@@ -860,6 +885,103 @@ mod tests {
             .expect("the handshake should give up within 10s")
             .expect_err("nothing answered");
         assert_eq!(status.code(), tonic::Code::Unavailable, "{status:?}");
+    }
+
+    /// Answers each attempt `with_retry` makes with the next of `answers`, the last for any beyond
+    /// them, and counts the attempts.
+    async fn given_up_on_after(max_retries: u32, answers: &[tonic::Status]) -> (DipsError, usize) {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let attempts = AtomicUsize::new(0);
+        let err = with_retry(
+            max_retries,
+            &Url::parse("https://indexer.example.com/").unwrap(),
+            IndexingAgreementId::from_bytes(rand::random()),
+            "test",
+            || Ok(()),
+            |()| {
+                let attempt = attempts.fetch_add(1, Ordering::SeqCst);
+                let status = answers[attempt.min(answers.len() - 1)].clone();
+                async move { Err::<(), _>(status) }
+            },
+        )
+        .await
+        .unwrap_err();
+        (err, attempts.load(Ordering::SeqCst))
+    }
+
+    /// A busy indexer earns its own bench, so asking it again more than once only adds to its load.
+    #[tokio::test(start_paused = true)]
+    async fn an_indexer_too_busy_for_every_attempt_is_busy_after_1_retry() {
+        //* Act
+        let (err, attempts) =
+            given_up_on_after(3, &[tonic::Status::resource_exhausted("at the limit")]).await;
+
+        //* Assert
+        assert!(matches!(err, DipsError::Busy(_)), "{err:?}");
+        assert_eq!(attempts, 2, "1 attempt and 1 retry, of the 3 allowed");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_indexer_too_busy_after_another_error_is_asked_again_only_once() {
+        //* Act
+        let (err, attempts) = given_up_on_after(
+            3,
+            &[
+                tonic::Status::unavailable("down"),
+                tonic::Status::resource_exhausted("at the limit"),
+            ],
+        )
+        .await;
+
+        //* Assert
+        assert!(matches!(err, DipsError::Busy(_)), "{err:?}");
+        assert_eq!(attempts, 3, "unavailable, then busy twice");
+    }
+
+    /// The busy answer still says why no attempt got through when the retries fail another way.
+    #[tokio::test(start_paused = true)]
+    async fn an_indexer_too_busy_and_then_unavailable_is_busy() {
+        //* Act
+        let (err, attempts) = given_up_on_after(
+            2,
+            &[
+                tonic::Status::resource_exhausted("at the limit"),
+                tonic::Status::unavailable("down"),
+            ],
+        )
+        .await;
+
+        //* Assert
+        assert!(matches!(err, DipsError::Busy(_)), "{err:?}");
+        assert_eq!(attempts, 3, "1 attempt and 2 retries");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_indexer_too_busy_and_then_refusing_the_request_is_a_request_error() {
+        //* Act
+        let (err, attempts) = given_up_on_after(
+            2,
+            &[
+                tonic::Status::resource_exhausted("at the limit"),
+                tonic::Status::invalid_argument("bad request"),
+            ],
+        )
+        .await;
+
+        //* Assert
+        assert!(matches!(err, DipsError::RequestError(_)), "{err:?}");
+        assert_eq!(attempts, 2, "a refusal is not retried");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_indexer_unavailable_for_every_attempt_is_a_request_error() {
+        //* Act
+        let (err, attempts) = given_up_on_after(2, &[tonic::Status::unavailable("down")]).await;
+
+        //* Assert
+        assert!(matches!(err, DipsError::RequestError(_)), "{err:?}");
+        assert_eq!(attempts, 3, "1 attempt and 2 retries");
     }
 
     #[tokio::test]

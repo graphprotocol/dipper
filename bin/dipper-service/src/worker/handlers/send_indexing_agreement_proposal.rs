@@ -7,7 +7,7 @@ use url::Url;
 
 use crate::{
     config::DEFAULT_MAX_CANDIDATES,
-    indexer_rpc_client::{DIPS_GRPC_PORT, IndexerClient},
+    indexer_rpc_client::{DIPS_GRPC_PORT, DipsError, IndexerClient},
     registry::{
         AgreementRegistry, IndexingAgreementStatus, IndexingRequestRegistry,
         PendingCancellationRegistry,
@@ -229,6 +229,28 @@ where
                 .await?;
             }
         },
+        // Recorded as a refusal, not as no reply: the indexer answered, but is at its request limit
+        // for now. A busy indexer is benched on every subgraph for a time that grows if it stays busy.
+        Err(DipsError::Busy(status)) => {
+            tracing::info!(
+                agreement_id = %agreement_id,
+                indexing_request_id = %indexing_request_id,
+                old_status = %IndexingAgreementStatus::Created,
+                new_status = %IndexingAgreementStatus::Rejected,
+                reason = %format_args!("rejected_{}", rejection_reason::INDEXER_BUSY),
+                detail = %crate::log_text::untrusted(status.message()),
+                "agreement state transition"
+            );
+            mark_rejected_and_reassess(
+                &ctx,
+                agreement_id,
+                indexing_request_id,
+                deployment_id,
+                deployment_chain_id,
+                Some(rejection_reason::INDEXER_BUSY),
+            )
+            .await?;
+        }
         Err(err) => {
             tracing::info!(
                 agreement_id = %agreement_id,
@@ -774,6 +796,8 @@ mod tests {
         RejectCapacityExceeded,
         RejectWithDetail(String),
         Fail,
+        Busy,
+        Unavailable,
     }
 
     struct MockIndexerClient {
@@ -826,6 +850,18 @@ mod tests {
         fn failing() -> Self {
             Self {
                 response: MockResponse::Fail,
+            }
+        }
+
+        fn busy() -> Self {
+            Self {
+                response: MockResponse::Busy,
+            }
+        }
+
+        fn unavailable() -> Self {
+            Self {
+                response: MockResponse::Unavailable,
             }
         }
 
@@ -889,6 +925,12 @@ mod tests {
                 }),
                 MockResponse::Fail => Err(DipsError::ConnectionError(
                     "connection failed".to_string().into(),
+                )),
+                MockResponse::Busy => Err(DipsError::Busy(Box::new(
+                    tonic::Status::resource_exhausted("at the limit"),
+                ))),
+                MockResponse::Unavailable => Err(DipsError::RequestError(
+                    tonic::Status::unavailable("down").into(),
                 )),
             }
         }
@@ -1365,6 +1407,97 @@ mod tests {
             registry: MockRegistry::new(registry_state.clone()),
             queue: MockQueue::new(queue_state.clone()),
             indexer_client: MockIndexerClient::failing(),
+        };
+
+        let message = Message {
+            indexer_url: "https://indexer.example.com".parse().unwrap(),
+            agreement_id,
+            indexing_request_id: request_id,
+            deployment_id: deployment_id!("QmUzRg2HHMpbgf6Q4VHKNDbtBEJnyp5JWCh2gUX9AV6jXv"),
+            deployment_chain_id: 1,
+        };
+
+        let result = handle(ctx, &message).await;
+
+        assert!(result.is_ok());
+        // Should mark as failed (not rejected)
+        let state = registry_state.lock().unwrap();
+        assert!(state.marked_rejected.is_empty());
+        assert_eq!(state.marked_failed.len(), 1);
+        assert_eq!(state.marked_failed[0], agreement_id);
+        drop(state);
+        // Should queue reassessment
+        let qstate = queue_state.lock().unwrap();
+        assert_eq!(qstate.reassess_calls.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn an_indexer_too_busy_after_every_retry_is_rejected_as_busy() {
+        let agreement_id = IndexingAgreementId::from_bytes(rand::random());
+        let request_id = IndexingRequestId::new();
+
+        let registry_state = Arc::new(Mutex::new(MockRegistryState {
+            agreement: Some(make_test_agreement(
+                agreement_id,
+                IndexingAgreementStatus::Created,
+            )),
+            request: Some(make_test_request(request_id)),
+            ..Default::default()
+        }));
+        let queue_state = Arc::new(Mutex::new(MockQueueState::default()));
+
+        let ctx = Ctx {
+            registry: MockRegistry::new(registry_state.clone()),
+            queue: MockQueue::new(queue_state.clone()),
+            indexer_client: MockIndexerClient::busy(),
+        };
+
+        let message = Message {
+            indexer_url: "https://indexer.example.com".parse().unwrap(),
+            agreement_id,
+            indexing_request_id: request_id,
+            deployment_id: deployment_id!("QmUzRg2HHMpbgf6Q4VHKNDbtBEJnyp5JWCh2gUX9AV6jXv"),
+            deployment_chain_id: 1,
+        };
+
+        let result = handle(ctx, &message).await;
+
+        assert!(result.is_ok());
+        // Rejected as busy, so the busy bench applies, not marked unresponsive.
+        let state = registry_state.lock().unwrap();
+        assert_eq!(
+            state.marked_rejected,
+            vec![(
+                agreement_id,
+                Some(rejection_reason::INDEXER_BUSY.to_string())
+            )]
+        );
+        assert!(state.marked_failed.is_empty());
+        drop(state);
+        // Should queue reassessment
+        let qstate = queue_state.lock().unwrap();
+        assert_eq!(qstate.reassess_calls.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn an_indexer_unavailable_after_every_retry_is_marked_unresponsive() {
+        let agreement_id = IndexingAgreementId::from_bytes(rand::random());
+        let request_id = IndexingRequestId::new();
+
+        let registry_state = Arc::new(Mutex::new(MockRegistryState {
+            agreement: Some(make_test_agreement(
+                agreement_id,
+                IndexingAgreementStatus::Created,
+            )),
+            request: Some(make_test_request(request_id)),
+            ..Default::default()
+        }));
+        let queue_state = Arc::new(Mutex::new(MockQueueState::default()));
+
+        let ctx = Ctx {
+            registry: MockRegistry::new(registry_state.clone()),
+            queue: MockQueue::new(queue_state.clone()),
+            indexer_client: MockIndexerClient::unavailable(),
         };
 
         let message = Message {
