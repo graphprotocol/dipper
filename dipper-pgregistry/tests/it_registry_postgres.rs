@@ -4543,6 +4543,42 @@ async fn a_refusal_of_a_new_key_benches_the_indexer_for_5_minutes_on_every_subgr
     assert!(declined_somewhere.is_empty(), "{declined_somewhere:?}");
 }
 
+/// An answer on an offer sent after the refusal ends the bench only if it shows the indexer trusts
+/// dipper's key, as a refusal on price does.
+#[tokio::test]
+async fn a_new_key_bench_ends_only_on_an_answer_showing_trust() {
+    //* Given
+    let (db, _temp_db) = registry_with_retired_fixture().await;
+    record_not_yet_trusted(&db, UNTRUSTING, SUBGRAPHS[0], 3).await;
+    record_answer(
+        &db,
+        UNTRUSTING,
+        SUBGRAPHS[1],
+        IndexingAgreementStatus::Rejected,
+        Some("INDEXER_UNAVAILABLE"),
+        false,
+        2,
+    )
+    .await;
+    record_not_yet_trusted(&db, OTHER_UNTRUSTING, SUBGRAPHS[0], 3).await;
+    record_answer(
+        &db,
+        OTHER_UNTRUSTING,
+        SUBGRAPHS[1],
+        IndexingAgreementStatus::Rejected,
+        Some("PRICE_TOO_LOW"),
+        false,
+        2,
+    )
+    .await;
+
+    //* When
+    let benched = benched_for_not_trusting(&db).await;
+
+    //* Then
+    assert_eq!(benched, vec![UNTRUSTING]);
+}
+
 #[tokio::test]
 async fn refusals_of_a_new_key_in_a_row_do_not_lengthen_the_bench() {
     //* Given

@@ -344,9 +344,15 @@ const NEW_KEY_BENCH_MINUTES: i32 = 5;
 
 const NEW_KEY_BENCH: RefusalBench = RefusalBench {
     reason: rejection_reason::SENDER_NOT_YET_TRUSTED,
-    // With 1 step, the attempts in a row never change the bench, so nothing need end them.
-    leave_running: &[],
-    no_reason_ends: true,
+    // As for UNTRUSTED_BENCH: these say nothing about trust, and the full bench covers the last.
+    leave_running: &[
+        rejection_reason::INVALID_SIGNATURE,
+        rejection_reason::INDEXER_UNAVAILABLE,
+        rejection_reason::UNSPECIFIED,
+        rejection_reason::INDEXER_BUSY,
+        rejection_reason::SENDER_NOT_TRUSTED,
+    ],
+    no_reason_ends: false,
     ladder_minutes: &[NEW_KEY_BENCH_MINUTES],
 };
 
