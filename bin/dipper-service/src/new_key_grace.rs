@@ -57,8 +57,8 @@ impl NewKeyGrace {
 }
 
 /// The grace for dipper's key `signer`: [`NEW_KEY_GRACE`] from its latest grant of `role` in the
-/// subgraph at `endpoint`, or from `now` when that can't be read. Dipper checks at startup that its
-/// key holds the role, so `now` is never before the grant and a new key is never taken for old.
+/// subgraph at `endpoint`, or from `now` when that can't be read. Whenever dipper can send
+/// transactions it first checks that its key holds the role, so `now` then comes after the grant.
 pub async fn read(
     endpoint: Option<&Url>,
     api_key: Option<&str>,
