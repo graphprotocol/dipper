@@ -2797,14 +2797,11 @@ impl PgRegistry {
     // Optimistic DIPs fees
     // =========================================================================
 
-    /// Returns (agreement_id, indexer_id, deployment_id, base_rate_wei,
-    /// entity_rate_wei) per active agreement for optimistic fee estimation.
-    ///
-    /// Queries all `Created`, `AcceptedOnChain` or `Cancelling` agreements, the last
-    /// still paid until their cancel lands, and extracts both rate fields from the terms.
+    /// The agreement, indexer, deployment, base rate, entity rate and cap of every `Created`,
+    /// `AcceptedOnChain` or `Cancelling` agreement, the last still paid until its cancel lands.
     pub async fn get_agreement_fee_rates(
         &self,
-    ) -> Result<Vec<(IndexingAgreementId, IndexerId, DeploymentId, f64, f64)>, Error> {
+    ) -> Result<Vec<(IndexingAgreementId, IndexerId, DeploymentId, f64, f64, f64)>, Error> {
         let rows: Vec<(
             IndexingAgreementId,
             PgIndexerId,
@@ -2825,13 +2822,14 @@ impl PgRegistry {
         let rates = rows
             .into_iter()
             .map(|(agreement_id, pg_indexer_id, terms_json)| {
-                let meta = &terms_json.0.metadata;
+                let (deployment_id, base_rate, entity_rate, cap) = fee_rates_of(&terms_json.0);
                 (
                     agreement_id,
                     pg_indexer_id.0,
-                    meta.subgraph_deployment_id,
-                    meta.tokens_per_second.to::<u128>() as f64,
-                    meta.tokens_per_entity_per_second.to::<u128>() as f64,
+                    deployment_id,
+                    base_rate,
+                    entity_rate,
+                    cap,
                 )
             })
             .collect();
@@ -3380,9 +3378,70 @@ async fn update_status_from(
     .is_empty())
 }
 
+/// An agreement's deployment, base rate, per-entity rate and cap, the rates in wei per second.
+/// Converted straight to `f64`, since a conversion to `u128` panics on a larger value.
+fn fee_rates_of(terms: &super::indexing_agreement::Terms) -> (DeploymentId, f64, f64, f64) {
+    let meta = &terms.metadata;
+    (
+        meta.subgraph_deployment_id,
+        f64::from(meta.tokens_per_second),
+        f64::from(meta.tokens_per_entity_per_second),
+        f64::from(terms.max_ongoing_tokens_per_second),
+    )
+}
+
 #[cfg(test)]
 mod tests {
+    use thegraph_core::alloy::primitives::U256;
+
     use super::*;
+    use crate::indexing_agreement::{Terms, TermsMetadata};
+
+    fn terms(tokens_per_second: U256, tokens_per_entity_per_second: U256, cap: U256) -> Terms {
+        Terms {
+            payer: Address::ZERO,
+            service_provider: Address::ZERO,
+            data_service: Address::ZERO,
+            deadline: 0,
+            ends_at: 0,
+            max_initial_tokens: U256::ZERO,
+            max_ongoing_tokens_per_second: cap,
+            min_seconds_per_collection: 0,
+            max_seconds_per_collection: 0,
+            conditions: 0,
+            metadata: TermsMetadata {
+                tokens_per_second,
+                tokens_per_entity_per_second,
+                subgraph_deployment_id: "QmTXzATwNfgGVukV1fX2T6xw9f6LAYRVWpsdXyRWzUR2H9"
+                    .parse()
+                    .unwrap(),
+                protocol_network: 42161,
+                chain_id: 1,
+                proposed_at: 0,
+            },
+        }
+    }
+
+    #[test]
+    fn fee_rates_too_big_for_u128_are_read_without_panicking() {
+        let (_, base_rate, entity_rate, cap) =
+            fee_rates_of(&terms(U256::MAX, U256::MAX, U256::MAX));
+
+        assert!(base_rate > u128::MAX as f64, "{base_rate}");
+        assert!(entity_rate > u128::MAX as f64, "{entity_rate}");
+        assert!(cap > u128::MAX as f64, "{cap}");
+    }
+
+    #[test]
+    fn fee_rates_keep_the_stored_wei_per_second() {
+        let (_, base_rate, entity_rate, cap) = fee_rates_of(&terms(
+            U256::from(10u64),
+            U256::from(2u64),
+            U256::from(500u64),
+        ));
+
+        assert_eq!((base_rate, entity_rate, cap), (10.0, 2.0, 500.0));
+    }
 
     #[test]
     fn an_end_counts_as_corrected_only_when_its_announcement_was_cleared() {
