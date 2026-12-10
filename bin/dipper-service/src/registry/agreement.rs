@@ -483,8 +483,8 @@ pub trait AgreementRegistry {
     /// `CREATED` state, this method returns a [`NoRecordUpdated`](Error::NoRecordsUpdated) error.
     ///
     /// The `rejection_reason` sets the exclusion window: `PRICE_TOO_LOW` and `UNSPECIFIED` retry
-    /// within a day, `SENDER_NOT_TRUSTED` benches the indexer on every subgraph for 1 hour, growing
-    /// to a day if refused again; `None` (also expired/canceled agreements) waits the 30-day default.
+    /// within a day, `SENDER_NOT_TRUSTED` benches the indexer on every subgraph for 1 hour, then 6
+    /// hours, then 1 day per attempt refused in a row; `None` (also expired/canceled) waits 30 days.
     async fn mark_indexing_agreement_as_rejected(
         &self,
         id: &IndexingAgreementId,

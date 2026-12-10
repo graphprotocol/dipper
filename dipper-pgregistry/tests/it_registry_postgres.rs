@@ -4095,7 +4095,7 @@ async fn get_declined_indexers_leaves_out_a_fresh_sender_not_trusted_rejection()
 }
 
 #[tokio::test]
-async fn get_declined_indexers_sender_not_trusted_excluded_after_1_day() {
+async fn get_declined_indexers_leaves_out_an_old_sender_not_trusted_rejection() {
     //* Given
     let (db, _temp_db) = temp_registry_db().await;
     run_fixture(
