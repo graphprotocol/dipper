@@ -993,9 +993,9 @@ pub struct IndexerClientConfig {
     #[serde_as(as = "serde_with::DurationSeconds")]
     pub connect_timeout: Duration,
 
-    /// Retries after a transient gRPC error: UNAVAILABLE, RESOURCE_EXHAUSTED, ABORTED or
-    /// DEADLINE_EXCEEDED (default: 3, so up to 4 attempts, 1s, 2s, 4s and so on apart). If they
-    /// all fail with these, 1 at least with RESOURCE_EXHAUSTED, the offer is `INDEXER_BUSY`.
+    /// Retries after UNAVAILABLE, ABORTED, DEADLINE_EXCEEDED or RESOURCE_EXHAUSTED (default: 3,
+    /// 1s, 2s, 4s and so on apart), but after RESOURCE_EXHAUSTED only once. If every attempt fails
+    /// with these, 1 at least with RESOURCE_EXHAUSTED, the offer is recorded as `INDEXER_BUSY`.
     #[serde(default = "default_indexer_max_retries")]
     pub max_retries: u32,
 }

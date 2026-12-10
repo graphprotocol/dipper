@@ -239,6 +239,7 @@ where
 {
     let mut last_error = None;
     let mut last_busy = None;
+    let mut busy_retried = false;
     for attempt in 0..=max_retries {
         let client = get_client()?;
         match make_request(client).await {
@@ -248,10 +249,17 @@ where
                 if let Some(refused) = Refused::behind(&status) {
                     return Err(DipsError::NotPublicAddress(refused.clone()));
                 }
-                if status.code() == tonic::Code::ResourceExhausted {
+                let busy = status.code() == tonic::Code::ResourceExhausted;
+                if busy {
                     last_busy = Some(status.clone());
                 }
-                if attempt < max_retries && is_retryable_status(&status) {
+                // A busy indexer is asked again only once: it earns its own bench, and more
+                // retries would only add to its load.
+                let retry = attempt < max_retries
+                    && is_retryable_status(&status)
+                    && !(busy && busy_retried);
+                if retry {
+                    busy_retried |= busy;
                     let delay = calculate_retry_delay(attempt);
                     tracing::warn!(
                         indexer = %indexer,
@@ -902,15 +910,33 @@ mod tests {
         (err, attempts.load(Ordering::SeqCst))
     }
 
+    /// A busy indexer earns its own bench, so asking it again more than once only adds to its load.
     #[tokio::test(start_paused = true)]
-    async fn an_indexer_too_busy_for_every_attempt_is_busy() {
+    async fn an_indexer_too_busy_for_every_attempt_is_busy_after_1_retry() {
         //* Act
         let (err, attempts) =
-            given_up_on_after(2, &[tonic::Status::resource_exhausted("at the limit")]).await;
+            given_up_on_after(3, &[tonic::Status::resource_exhausted("at the limit")]).await;
 
         //* Assert
         assert!(matches!(err, DipsError::Busy(_)), "{err:?}");
-        assert_eq!(attempts, 3, "1 attempt and 2 retries");
+        assert_eq!(attempts, 2, "1 attempt and 1 retry, of the 3 allowed");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_indexer_too_busy_after_another_error_is_asked_again_only_once() {
+        //* Act
+        let (err, attempts) = given_up_on_after(
+            3,
+            &[
+                tonic::Status::unavailable("down"),
+                tonic::Status::resource_exhausted("at the limit"),
+            ],
+        )
+        .await;
+
+        //* Assert
+        assert!(matches!(err, DipsError::Busy(_)), "{err:?}");
+        assert_eq!(attempts, 3, "unavailable, then busy twice");
     }
 
     /// The busy answer still says why no attempt got through when the retries fail another way.
