@@ -949,9 +949,10 @@ impl PgRegistry {
                 (rejection_reason IN ($8, $9, $10, $11, $12, $13, $14, $15, $16)
                  AND updated_at >= timezone('UTC', now()) - make_interval(mins => $7))
                 OR
-                -- Uncertain reasons (sender not trusted, unspecified/unknown):
-                -- may clear within about a day, so a 1-day lookback
-                (rejection_reason IN ($18, $19)
+                -- An unspecified or unknown reason: may clear within about a day, so a 1-day
+                -- lookback. SENDER_NOT_TRUSTED is left out here and below, since it benches the
+                -- indexer on every subgraph instead; see get_indexers_benched_for_not_trusting_dipper.
+                (rejection_reason = $19
                  AND updated_at >= timezone('UTC', now()) - make_interval(days => $17))
                 OR
                 -- An expiry with no offer transaction and no rejection reason means we never

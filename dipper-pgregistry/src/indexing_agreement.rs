@@ -51,8 +51,9 @@ pub mod rejection_reason {
     /// a long freeze would empty the candidate pool after dipper is fixed).
     pub const INVALID_SIGNATURE: &str = "INVALID_SIGNATURE";
 
-    /// The signer is not an authorised agreement manager for this indexer.
-    /// Lookback: 1 day (the indexer may add the payer to its trusted set).
+    /// The signer is not an authorised agreement manager for this indexer. Benches the indexer on
+    /// every deployment: 1 hour, then 6 hours, then 1 day for refusals in a row (an indexer can take
+    /// a few minutes to trust a newly authorised signer).
     pub const SENDER_NOT_TRUSTED: &str = "SENDER_NOT_TRUSTED";
 
     /// The indexer is at its DIPs capacity and may have room later.

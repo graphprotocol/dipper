@@ -4050,7 +4050,7 @@ async fn get_declined_indexers_replay_detected_excluded_after_5_minutes() {
 }
 
 #[tokio::test]
-async fn get_declined_indexers_sender_not_trusted_included_within_1_day() {
+async fn get_declined_indexers_leaves_out_a_fresh_sender_not_trusted_rejection() {
     //* Given
     let (db, _temp_db) = temp_registry_db().await;
     run_fixture(
@@ -4060,13 +4060,14 @@ async fn get_declined_indexers_sender_not_trusted_included_within_1_day() {
     .await
     .expect("Failed to run fixture");
 
-    // SENDER_NOT_TRUSTED 12 hours ago: inside the 1-day uncertain window.
+    // SENDER_NOT_TRUSTED 10 minutes ago. It benches the indexer on every subgraph instead, through
+    // get_indexers_benched_for_not_trusting_dipper, so no per-subgraph window covers it.
     let agreement_id =
         IndexingAgreementId::from_bytes([0xaa, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]);
     sqlx::query(
         r#"
         UPDATE dipper_reg_indexing_agreements
-        SET status = 7, rejection_reason = 'SENDER_NOT_TRUSTED', updated_at = timezone('UTC', now()) - interval '12 hours'
+        SET status = 7, rejection_reason = 'SENDER_NOT_TRUSTED', updated_at = timezone('UTC', now()) - interval '10 minutes'
         WHERE id = $1
         "#,
     )
@@ -4087,15 +4088,9 @@ async fn get_declined_indexers_sender_not_trusted_included_within_1_day() {
     let deployment_1a: DeploymentId = "QmAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA1a"
         .parse()
         .unwrap();
-    let indexer_a = indexer_id!("1111111111111111111111111111111111111111");
     assert!(
-        result.contains_key(&deployment_1a),
-        "12-hour-old SENDER_NOT_TRUSTED rejection should be in declined list (within 1-day window)"
-    );
-    let declined = result.get(&deployment_1a).expect("Deployment not found");
-    assert!(
-        declined.contains(&indexer_a),
-        "Indexer A should be in declined list for deployment 1a"
+        !result.contains_key(&deployment_1a),
+        "a 10-minute-old SENDER_NOT_TRUSTED rejection should not be in the declined list"
     );
 }
 
@@ -4110,8 +4105,8 @@ async fn get_declined_indexers_sender_not_trusted_excluded_after_1_day() {
     .await
     .expect("Failed to run fixture");
 
-    // SENDER_NOT_TRUSTED 2 days ago: outside the 1-day window. A 30-day window
-    // would still include it, so this proves the shorter uncertain tier applies.
+    // SENDER_NOT_TRUSTED 2 days ago. The 30-day catch-all would include it, so this proves the
+    // catch-all leaves it out too.
     let agreement_id =
         IndexingAgreementId::from_bytes([0xaa, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]);
     sqlx::query(
@@ -4140,7 +4135,7 @@ async fn get_declined_indexers_sender_not_trusted_excluded_after_1_day() {
         .unwrap();
     assert!(
         !result.contains_key(&deployment_1a),
-        "2-day-old SENDER_NOT_TRUSTED rejection should not be in declined list (outside 1-day window)"
+        "2-day-old SENDER_NOT_TRUSTED rejection should not be in declined list (not in the 30-day catch-all)"
     );
 }
 
@@ -4443,6 +4438,32 @@ async fn an_offer_awaiting_an_answer_or_never_answered_leaves_the_untrusted_stre
 
     //* Then
     assert_eq!(benched, vec![UNTRUSTING, OTHER_UNTRUSTING]);
+}
+
+/// Trust covers the whole indexer, so a refusal on 1 subgraph benches it on every subgraph: the
+/// bench names the indexer alone, and the per-subgraph declines leave the refusal to it.
+#[tokio::test]
+async fn an_untrusted_refusal_on_1_subgraph_benches_the_indexer_on_every_subgraph() {
+    //* Given
+    let (db, _temp_db) = registry_with_retired_fixture().await;
+    record_untrusted(&db, UNTRUSTING, SUBGRAPHS[0], 10).await;
+    let registry = PgRegistry::new(db.clone());
+
+    //* When
+    let benched = benched_for_not_trusting(&db).await;
+    let declined = registry
+        .get_declined_indexers_by_deployment(30, 1, 5, 1)
+        .await
+        .expect("Failed to get declined indexers");
+
+    //* Then
+    assert_eq!(benched, vec![UNTRUSTING]);
+    let declined_somewhere: Vec<_> = declined
+        .iter()
+        .filter(|(_, indexers)| indexers.contains(&UNTRUSTING))
+        .map(|(deployment, _)| *deployment)
+        .collect();
+    assert!(declined_somewhere.is_empty(), "{declined_somewhere:?}");
 }
 
 #[tokio::test]

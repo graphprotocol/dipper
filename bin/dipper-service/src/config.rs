@@ -1868,9 +1868,9 @@ pub struct DipsAgreementConfig {
     )]
     pub transient_rejection_lookback_minutes: i32,
 
-    /// Days to look back for uncertain rejections that may clear within a day but
-    /// aren't a quick transient blip: the indexer not yet trusting the payer
-    /// (SENDER_NOT_TRUSTED), or an unspecified/unknown/missing reason. Default: 1 day.
+    /// Days to look back for rejections with an unspecified, unknown or missing reason, which may
+    /// clear within a day but aren't a quick transient blip. Default: 1 day. `SENDER_NOT_TRUSTED`
+    /// has a bench of its own, on every deployment, that this does not set.
     #[serde(default = "default_uncertain_rejection_lookback_days")]
     pub uncertain_rejection_lookback_days: i32,
 
@@ -2332,7 +2332,7 @@ pub struct IndexingAgreementConfig {
     pub price_rejection_lookback_days: i32,
     /// Number of minutes to look back for transient rejections.
     pub transient_rejection_lookback_minutes: i32,
-    /// Number of days to look back for uncertain rejections (sender-not-trusted, unspecified).
+    /// Number of days to look back for rejections with an unspecified, unknown or missing reason.
     pub uncertain_rejection_lookback_days: i32,
     /// Number of days to skip an unresponsive indexer on every deployment of the chain.
     pub unresponsive_indexer_lookback_days: i32,
