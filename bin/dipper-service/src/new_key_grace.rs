@@ -13,8 +13,11 @@ use url::Url;
 /// indexer-rs's defaults can take, with room for one that re-reads less often.
 pub const NEW_KEY_GRACE: time::Duration = time::Duration::hours(1);
 
-/// How long the startup read of the grant may take.
+/// How long 1 read of the grant may take.
 const QUERY_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// How long dipper keeps retrying the read at startup before it counts its key as new.
+pub const READ_WAIT: Duration = Duration::from_secs(30);
 
 /// The role assignment of 1 account, whose id is the role id followed by the account's address.
 const GRANT_QUERY: &str = r#"
@@ -52,8 +55,9 @@ pub async fn read(
     role: B256,
     signer: Address,
     now: OffsetDateTime,
+    wait: Duration,
 ) -> NewKeyGrace {
-    let granted_at = granted_at(endpoint, api_key, role, signer).await;
+    let granted_at = granted_at(endpoint, api_key, role, signer, wait).await;
     let grace = NewKeyGrace::until(granted_at.unwrap_or(now) + NEW_KEY_GRACE);
     tracing::info!(
         %signer,
@@ -64,22 +68,41 @@ pub async fn read(
     grace
 }
 
-/// When `signer` was last granted `role`, or `None`, with a warning, when that can't be read.
+/// When `signer` was last granted `role`, or `None`, with a warning, when that can't be read
+/// within `wait`.
 async fn granted_at(
     endpoint: Option<&Url>,
     api_key: Option<&str>,
     role: B256,
     signer: Address,
+    wait: Duration,
 ) -> Option<OffsetDateTime> {
     let why = match endpoint {
         None => "no indexing-payments subgraph is configured".to_string(),
-        Some(endpoint) => match fetch_granted_at(endpoint, api_key, role, signer).await {
-            Ok(Some(granted_at)) => return Some(granted_at),
-            Ok(None) => {
-                "the subgraph shows no active agreement-manager role for it yet".to_string()
+        Some(endpoint) => {
+            let read = crate::startup::retry_within(
+                "indexing-payments subgraph, for when dipper's key was granted",
+                wait,
+                |_| true,
+                |remaining| {
+                    fetch_granted_at(
+                        endpoint,
+                        api_key,
+                        role,
+                        signer,
+                        remaining.min(QUERY_TIMEOUT),
+                    )
+                },
+            )
+            .await;
+            match read {
+                Ok(Some(granted_at)) => return Some(granted_at),
+                Ok(None) => {
+                    "the subgraph shows no active agreement-manager role for it yet".to_string()
+                }
+                Err(gave_up) => format!("{:#}", gave_up.error),
             }
-            Err(err) => format!("{err:#}"),
-        },
+        }
     };
     tracing::warn!(
         %signer,
@@ -116,6 +139,7 @@ async fn fetch_granted_at(
     api_key: Option<&str>,
     role: B256,
     signer: Address,
+    timeout: Duration,
 ) -> anyhow::Result<Option<OffsetDateTime>> {
     let id = format!("0x{}{}", hex::encode(role), hex::encode(signer));
     let body = serde_json::json!({ "query": GRANT_QUERY, "variables": { "id": id } });
@@ -127,7 +151,7 @@ async fn fetch_granted_at(
         )
     };
     let client = reqwest::Client::builder()
-        .timeout(QUERY_TIMEOUT)
+        .timeout(timeout)
         .build()
         .map_err(|err| failed("failed to build the subgraph client", err))?;
     let mut request = client.post(endpoint.as_str()).json(&body);
@@ -185,6 +209,8 @@ mod tests {
     const ASSIGNMENT_ID: &str = "0xeb1b3455811b30c0dd237887f6349f22cc96ee5963709d7fe356d9b0cefa6d22\
                                  f39fd6e51aad88f6f4ce6ab8827279cfffb92266";
     const GRANTED_AT: i64 = 1_765_000_000;
+    /// Long enough for 1 read, too short to retry one that fails.
+    const TEST_WAIT: Duration = Duration::from_secs(1);
 
     fn startup() -> OffsetDateTime {
         OffsetDateTime::from_unix_timestamp(GRANTED_AT + 10 * 24 * 60 * 60).unwrap()
@@ -207,7 +233,7 @@ mod tests {
 
     async fn read_from(server: &MockServer) -> NewKeyGrace {
         let endpoint: Url = server.uri().parse().unwrap();
-        read(Some(&endpoint), None, ROLE, SIGNER, startup()).await
+        read(Some(&endpoint), None, ROLE, SIGNER, startup(), TEST_WAIT).await
     }
 
     fn at(seconds: i64) -> OffsetDateTime {
@@ -241,7 +267,15 @@ mod tests {
         let endpoint: Url = server.uri().parse().unwrap();
 
         //* When
-        let grace = read(Some(&endpoint), Some("test-key"), ROLE, SIGNER, startup()).await;
+        let grace = read(
+            Some(&endpoint),
+            Some("test-key"),
+            ROLE,
+            SIGNER,
+            startup(),
+            TEST_WAIT,
+        )
+        .await;
 
         //* Then
         assert_runs_1_hour_from(grace, at(GRANTED_AT));
@@ -293,10 +327,36 @@ mod tests {
         }
     }
 
+    /// A subgraph that is briefly away at startup is asked again before the key counts as new.
+    #[tokio::test]
+    async fn a_read_that_fails_at_first_is_tried_again() {
+        //* Given
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(503))
+            .up_to_n_times(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(assignment(true, &GRANTED_AT.to_string())),
+            )
+            .mount(&server)
+            .await;
+        let endpoint: Url = server.uri().parse().unwrap();
+        let wait = Duration::from_secs(5);
+
+        //* When
+        let grace = read(Some(&endpoint), None, ROLE, SIGNER, startup(), wait).await;
+
+        //* Then
+        assert_runs_1_hour_from(grace, at(GRANTED_AT));
+    }
+
     #[tokio::test]
     async fn with_no_subgraph_the_key_is_new_for_1_hour_from_startup() {
         //* When
-        let grace = read(None, None, ROLE, SIGNER, startup()).await;
+        let grace = read(None, None, ROLE, SIGNER, startup(), TEST_WAIT).await;
 
         //* Then
         assert_runs_1_hour_from(grace, startup());

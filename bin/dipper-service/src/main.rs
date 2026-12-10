@@ -557,6 +557,7 @@ pub async fn main() -> anyhow::Result<()> {
             chain_client::agreement_manager_role(),
             wallet_signer.address(),
             time::OffsetDateTime::now_utc(),
+            new_key_grace::READ_WAIT,
         )
         .await
     };
