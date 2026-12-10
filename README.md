@@ -110,7 +110,7 @@ Indexers trust the keys that hold `AGREEMENT_MANAGER_ROLE` on the RecurringAgree
 3. Set `signer.secret_key` to the new key and restart dipper.
 4. Revoke the old key's role once the last offers it signed are past their deadline, 10 minutes by default.
 
-If dipper starts on a key granted less than an hour earlier, an indexer that refuses it sits out 5 minutes per refusal rather than starting the bench above. Dipper reads when its key was granted from the indexing-payments subgraph at startup. If it can't, it logs a warning and counts the key as new for the first hour after startup.
+If dipper starts on a key granted less than an hour earlier, an indexer that refuses it sits out 5 minutes per refusal rather than starting the bench above. Dipper reads when its key was granted from the indexing-payments subgraph at startup. If it can't, or its copy of the subgraph is more than 5 minutes behind the chain, it logs a warning and counts the key as new for the first hour after startup.
 
 ---
 

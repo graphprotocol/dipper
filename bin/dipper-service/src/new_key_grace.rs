@@ -19,9 +19,19 @@ const QUERY_TIMEOUT: Duration = Duration::from_secs(10);
 /// How long dipper keeps retrying the read at startup before it counts its key as new.
 pub const READ_WAIT: Duration = Duration::from_secs(30);
 
-/// The role assignment of 1 account, whose id is the role id followed by the account's address.
+/// How far behind the chain the subgraph may be for its grant time to count. A revoke and a fresh
+/// grant newer than the block it has read up to would not show in it yet.
+const MAX_SUBGRAPH_LAG: time::Duration = time::Duration::minutes(5);
+
+/// The role assignment of 1 account, whose id is the role id followed by the account's address,
+/// and the time of the latest block the subgraph has read.
 const GRANT_QUERY: &str = r#"
 query RoleGrant($id: ID!) {
+    _meta {
+        block {
+            timestamp
+        }
+    }
     roleAssignment(id: $id) {
         active
         grantedAtTimestamp
@@ -57,7 +67,7 @@ pub async fn read(
     now: OffsetDateTime,
     wait: Duration,
 ) -> NewKeyGrace {
-    let granted_at = granted_at(endpoint, api_key, role, signer, wait).await;
+    let granted_at = granted_at(endpoint, api_key, role, signer, now, wait).await;
     let grace = NewKeyGrace::until(granted_at.unwrap_or(now) + NEW_KEY_GRACE);
     tracing::info!(
         %signer,
@@ -69,12 +79,13 @@ pub async fn read(
 }
 
 /// When `signer` was last granted `role`, or `None`, with a warning, when that can't be read
-/// within `wait`.
+/// within `wait` from a subgraph close enough to the chain at `now`.
 async fn granted_at(
     endpoint: Option<&Url>,
     api_key: Option<&str>,
     role: B256,
     signer: Address,
+    now: OffsetDateTime,
     wait: Duration,
 ) -> Option<OffsetDateTime> {
     let why = match endpoint {
@@ -85,7 +96,7 @@ async fn granted_at(
                 wait,
                 |_| true,
                 |remaining| {
-                    fetch_granted_at(
+                    fetch_grant(
                         endpoint,
                         api_key,
                         role,
@@ -96,10 +107,18 @@ async fn granted_at(
             )
             .await;
             match read {
-                Ok(Some(granted_at)) => return Some(granted_at),
-                Ok(None) => {
-                    "the subgraph shows no active agreement-manager role for it yet".to_string()
-                }
+                Ok(Grant {
+                    granted_at: Some(granted_at),
+                    head: Some(head),
+                }) if now - head <= MAX_SUBGRAPH_LAG => return Some(granted_at),
+                Ok(Grant {
+                    granted_at: Some(_),
+                    ..
+                }) => "the subgraph is over 5 minutes behind the chain, so may miss a newer grant"
+                    .to_string(),
+                Ok(Grant {
+                    granted_at: None, ..
+                }) => "the subgraph shows no active agreement-manager role for it yet".to_string(),
                 Err(gave_up) => format!("{:#}", gave_up.error),
             }
         }
@@ -121,8 +140,20 @@ struct GrantResponse {
 
 #[derive(Deserialize)]
 struct GrantData {
+    #[serde(rename = "_meta")]
+    meta: Option<Meta>,
     #[serde(rename = "roleAssignment")]
     role_assignment: Option<RoleAssignment>,
+}
+
+#[derive(Deserialize)]
+struct Meta {
+    block: MetaBlock,
+}
+
+#[derive(Deserialize)]
+struct MetaBlock {
+    timestamp: Option<i64>,
 }
 
 #[derive(Deserialize)]
@@ -133,14 +164,22 @@ struct RoleAssignment {
     granted_at_timestamp: String,
 }
 
-/// When `signer` was last granted `role`, or `None` if the subgraph shows it without the role.
-async fn fetch_granted_at(
+/// What the subgraph shows of a role assignment.
+struct Grant {
+    /// The latest grant, if the account holds the role.
+    granted_at: Option<OffsetDateTime>,
+    /// The time of the latest block the subgraph has read, if it says.
+    head: Option<OffsetDateTime>,
+}
+
+/// What the subgraph shows of `signer`'s assignment of `role`.
+async fn fetch_grant(
     endpoint: &Url,
     api_key: Option<&str>,
     role: B256,
     signer: Address,
     timeout: Duration,
-) -> anyhow::Result<Option<OffsetDateTime>> {
+) -> anyhow::Result<Grant> {
     let id = format!("0x{}{}", hex::encode(role), hex::encode(signer));
     let body = serde_json::json!({ "query": GRANT_QUERY, "variables": { "id": id } });
     // The address is left out of each error, since it may hold a secret.
@@ -176,8 +215,15 @@ async fn fetch_granted_at(
             response.errors
         );
     };
+    let head = data
+        .meta
+        .and_then(|meta| meta.block.timestamp)
+        .and_then(|seconds| OffsetDateTime::from_unix_timestamp(seconds).ok());
     let Some(assignment) = data.role_assignment.filter(|assignment| assignment.active) else {
-        return Ok(None);
+        return Ok(Grant {
+            granted_at: None,
+            head,
+        });
     };
     let seconds: i64 = assignment.granted_at_timestamp.parse().map_err(|err| {
         anyhow::anyhow!(
@@ -186,10 +232,12 @@ async fn fetch_granted_at(
         )
     })?;
     // The subgraph records 0 for an account it has never seen granted the role.
-    if seconds <= 0 {
-        return Ok(None);
-    }
-    Ok(Some(OffsetDateTime::from_unix_timestamp(seconds)?))
+    let granted_at = if seconds > 0 {
+        Some(OffsetDateTime::from_unix_timestamp(seconds)?)
+    } else {
+        None
+    };
+    Ok(Grant { granted_at, head })
 }
 
 #[cfg(test)]
@@ -225,9 +273,25 @@ mod tests {
         server
     }
 
+    /// An answer from a subgraph that has read up to 30 seconds before startup.
     fn assignment(active: bool, granted_at: &str) -> serde_json::Value {
+        assignment_read_to(
+            active,
+            granted_at,
+            serde_json::json!(startup().unix_timestamp() - 30),
+        )
+    }
+
+    fn assignment_read_to(
+        active: bool,
+        granted_at: &str,
+        head: serde_json::Value,
+    ) -> serde_json::Value {
         serde_json::json!({
-            "data": { "roleAssignment": { "active": active, "grantedAtTimestamp": granted_at } }
+            "data": {
+                "_meta": { "block": { "timestamp": head } },
+                "roleAssignment": { "active": active, "grantedAtTimestamp": granted_at }
+            }
         })
     }
 
@@ -321,6 +385,27 @@ mod tests {
         for server in [&errors, &unreadable, &failing] {
             //* When
             let grace = read_from(server).await;
+
+            //* Then
+            assert_runs_1_hour_from(grace, startup());
+        }
+    }
+
+    /// A subgraph well behind the chain may not show a revoke and a fresh grant yet.
+    #[tokio::test]
+    async fn a_grant_from_a_subgraph_behind_the_chain_counts_the_key_as_new_from_startup() {
+        let behind = startup().unix_timestamp() - 20 * 60;
+        for head in [serde_json::json!(behind), serde_json::Value::Null] {
+            //* Given
+            let server = subgraph_answering(assignment_read_to(
+                true,
+                &GRANTED_AT.to_string(),
+                head.clone(),
+            ))
+            .await;
+
+            //* When
+            let grace = read_from(&server).await;
 
             //* Then
             assert_runs_1_hour_from(grace, startup());
