@@ -6,10 +6,10 @@ use dipper_iisa::SelectionContext;
 use thegraph_core::{DeploymentId, IndexerId, alloy::primitives::ChainId};
 
 use crate::{
-    network::service::entity_count_cache::EntityCountCache,
+    network::service::entity_count_cache::{Claims, EntityCountCache},
     registry::{
-        AgreementRegistry, IndexerDenylistRegistry, IndexingAgreement, IndexingAgreementStatus,
-        WithheldIndexers,
+        AgreementFeeRate, AgreementRegistry, IndexerDenylistRegistry, IndexingAgreement,
+        IndexingAgreementStatus, WithheldIndexers,
     },
     worker::result::{JobError, JobResult},
 };
@@ -23,16 +23,9 @@ const WEI_PER_GRT: f64 = 1e18;
 /// Fewest indexers held back at once that can point at a fault on dipper's side.
 const MIN_WITHHELD_FOR_DIPPER_FAULT: usize = 2;
 
-/// Gather load balancing context for IISA selection.
-///
-/// This function queries the registry to build context about:
-/// - Which indexers already have active agreements for this deployment
-/// - What pending agreements exist across all deployments
-/// - Which indexers have recently declined agreements (within lookback windows)
-/// - Which indexers have stopped accepting offers, and get none until their test offer is due
-/// - Which indexers are on the denylist and should be excluded entirely
-/// - Optimistic DIPs fees from accepted agreement vouchers, enriched with
-///   entity counts from the shared cache when available
+/// Gather the context IISA selects with: the indexers holding this deployment, pending, declined,
+/// held back from offers or denylisted (unresponsive ones returned apart), each indexer's estimated
+/// DIPs fees and the entities last claimed on the deployment.
 #[allow(clippy::too_many_arguments)]
 pub async fn gather_selection_context<R>(
     registry: &R,
@@ -116,9 +109,8 @@ where
         add_declined(&mut declined_indexers, *deployment_id, &withheld);
     }
 
-    // Compute optimistic DIPs fees from active agreements, enriched with
-    // entity counts from the shared cache when available.
-    let optimistic_dips_fees = compute_optimistic_dips_fees(registry, entity_count_cache).await?;
+    let (optimistic_dips_fees, latest_entity_count) =
+        fees_and_latest_entity_count(registry, entity_count_cache, *deployment_id).await?;
 
     Ok((
         SelectionContext {
@@ -127,24 +119,21 @@ where
             declined_indexers,
             indexer_denylist,
             optimistic_dips_fees,
+            latest_entity_count,
             ..Default::default()
         },
         unresponsive_indexers,
     ))
 }
 
-/// Compute optimistic DIPs fees per indexer in GRT per 28 days.
-///
-/// For each active agreement, computes the expected fee rate:
-/// - If entity counts are available in the cache:
-///   `fee_rate = base_rate + entity_rate * entities`
-/// - Otherwise: `fee_rate = base_rate` (base rate only)
-///
-/// Sums per indexer and converts wei/second to GRT/28d.
-async fn compute_optimistic_dips_fees<R>(
+/// Optimistic DIPs fees per indexer in GRT per 28 days, as [`sum_fee_rates`] computes them, and
+/// the entities in the newest claim on the deployment. Both come from 1 read of the claims, so a
+/// cache refresh can't leave them priced from different claims.
+async fn fees_and_latest_entity_count<R>(
     registry: &R,
     entity_count_cache: &EntityCountCache,
-) -> JobResult<HashMap<IndexerId, f64>>
+    deployment_id: DeploymentId,
+) -> JobResult<(HashMap<IndexerId, f64>, Option<u64>)>
 where
     R: AgreementRegistry,
 {
@@ -153,49 +142,78 @@ where
         .await
         .map_err(|err| JobError::Fatal(err.into()))?;
 
-    let cache = entity_count_cache.read().await;
-    let optimistic_dips_fees = sum_fee_rates(&rates, &cache);
-    let enriched = rates
-        .iter()
-        .filter(|r| cache.contains_key(&(r.indexer_id, r.deployment_id)))
-        .count();
-    drop(cache);
+    let claims = entity_count_cache.read().await;
+    let (optimistic_dips_fees, priced) = sum_fee_rates(&rates, &claims);
+    let latest_entity_count = claims.newest_on(deployment_id).map(|claim| claim.entities);
+    drop(claims);
 
     if !optimistic_dips_fees.is_empty() {
         tracing::debug!(
             indexer_count = optimistic_dips_fees.len(),
             agreement_count = rates.len(),
-            enriched_with_entities = enriched,
+            priced_from_own_claim = priced.own_claim,
+            priced_from_borrowed_claim = priced.borrowed_claim,
+            priced_at_base_rate_only = priced.base_rate_only,
+            held_to_cap = priced.held_to_cap,
+            zero_cap = priced.zero_cap,
             "computed optimistic DIPs fees for IISA"
         );
     }
 
-    Ok(optimistic_dips_fees)
+    Ok((optimistic_dips_fees, latest_entity_count))
 }
 
-/// Sum fee rates per indexer and convert to GRT per 28 days.
-///
-/// When the cache has entity counts for an (indexer, deployment) pair,
-/// includes the entity component:
-/// `fee_rate = base_rate + entity_rate * claimed_entities`.
-/// Otherwise uses base rate only.
+/// How many agreements [`sum_fee_rates`] priced each way.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct PricedAgreements {
+    own_claim: usize,
+    borrowed_claim: usize,
+    base_rate_only: usize,
+    held_to_cap: usize,
+    /// Agreements whose cap is 0, which the contract pays nothing on, so they count as 0.
+    zero_cap: usize,
+}
+
+/// Sum each indexer's agreement fee rates, converted to GRT per 28 days. An agreement's entities
+/// come from its indexer's last claim on the deployment, else the newest claim any indexer made
+/// there; with no claim at all only its base rate counts. Every rate is held to the agreement's cap.
 fn sum_fee_rates(
-    rates: &[crate::registry::AgreementFeeRate],
-    entity_counts: &HashMap<(IndexerId, DeploymentId), u64>,
-) -> HashMap<IndexerId, f64> {
+    rates: &[AgreementFeeRate],
+    claims: &Claims,
+) -> (HashMap<IndexerId, f64>, PricedAgreements) {
     let mut fees: HashMap<IndexerId, f64> = HashMap::new();
+    let mut priced = PricedAgreements::default();
     for rate in rates {
-        let fee_rate =
-            if let Some(&entities) = entity_counts.get(&(rate.indexer_id, rate.deployment_id)) {
-                rate.tokens_per_second + rate.tokens_per_entity_per_second * entities as f64
-            } else {
-                rate.tokens_per_second
-            };
+        let cap = rate.max_tokens_per_second;
+        if cap == 0.0 {
+            priced.zero_cap += 1;
+        }
+        let claim = if let Some(own) = claims.of(rate.indexer_id, rate.deployment_id) {
+            priced.own_claim += 1;
+            Some(own)
+        } else if let Some(borrowed) = claims.newest_on(rate.deployment_id) {
+            priced.borrowed_claim += 1;
+            Some(borrowed)
+        } else {
+            priced.base_rate_only += 1;
+            None
+        };
+        let estimate = claim.map_or(rate.tokens_per_second, |claim| {
+            rate.tokens_per_second + rate.tokens_per_entity_per_second * claim.entities as f64
+        });
+        let fee_rate = if estimate > cap {
+            priced.held_to_cap += 1;
+            cap
+        } else {
+            estimate
+        };
         *fees.entry(rate.indexer_id).or_default() += fee_rate;
     }
-    fees.into_iter()
+    let fees = fees
+        .into_iter()
         .map(|(id, wei_per_sec)| (id, wei_per_second_to_grt_per_28d(wei_per_sec)))
-        .collect()
+        .collect();
+    (fees, priced)
 }
 
 /// Convert wei/second to GRT per 28 days.
@@ -291,7 +309,7 @@ pub(crate) fn offerable_indexers(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{cancel_dispatch::tests::agreement, registry::AgreementFeeRate};
+    use crate::{cancel_dispatch::tests::agreement, network::service::entity_count_cache::Claim};
 
     fn indexer(hex_digit: char) -> IndexerId {
         format!("0x{}", hex_digit.to_string().repeat(40))
@@ -425,78 +443,309 @@ mod tests {
         assert_eq!(wei_per_second_to_grt_per_28d(0.0), 0.0);
     }
 
+    fn deployment(n: u8) -> DeploymentId {
+        format!("0x{n:064x}").parse().unwrap()
+    }
+
+    fn fee_rate(
+        indexer_id: IndexerId,
+        deployment_id: DeploymentId,
+        base: f64,
+        per_entity: f64,
+        cap: f64,
+    ) -> AgreementFeeRate {
+        AgreementFeeRate {
+            indexer_id,
+            deployment_id,
+            tokens_per_second: base,
+            tokens_per_entity_per_second: per_entity,
+            max_tokens_per_second: cap,
+        }
+    }
+
+    /// Claims of `(indexer, deployment, entities, block timestamp)`.
+    fn claims(entries: &[(IndexerId, DeploymentId, u64, u64)]) -> Claims {
+        Claims::new(
+            entries
+                .iter()
+                .map(|&(indexer, deployment, entities, block_timestamp)| {
+                    let claim = Claim {
+                        entities,
+                        block_timestamp,
+                        block_number: block_timestamp,
+                    };
+                    ((indexer, deployment), claim)
+                })
+                .collect(),
+        )
+    }
+
+    fn assert_grt(actual: f64, expected: f64) {
+        assert!(
+            (actual - expected).abs() < 1.0,
+            "{actual} GRT, expected {expected}"
+        );
+    }
+
+    /// 1 GRT per second, over 28 days.
+    const GRT_PER_28D: f64 = 2_419_200.0;
+
     #[test]
-    fn test_sum_fee_rates_base_only() {
-        let indexer_a: IndexerId = "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
-            .parse()
-            .unwrap();
-        let indexer_b: IndexerId = "0xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
-            .parse()
-            .unwrap();
-        let deployment: DeploymentId =
-            "0x0000000000000000000000000000000000000000000000000000000000000001"
-                .parse()
-                .unwrap();
-
+    fn test_sum_fee_rates_adds_up_each_indexers_agreements() {
         let rates = vec![
-            AgreementFeeRate {
-                indexer_id: indexer_a,
-                deployment_id: deployment,
-                tokens_per_second: 1e18,
-                tokens_per_entity_per_second: 5e14,
-            },
-            AgreementFeeRate {
-                indexer_id: indexer_a,
-                deployment_id: deployment,
-                tokens_per_second: 2e18,
-                tokens_per_entity_per_second: 0.0,
-            },
-            AgreementFeeRate {
-                indexer_id: indexer_b,
-                deployment_id: deployment,
-                tokens_per_second: 0.5e18,
-                tokens_per_entity_per_second: 1e15,
-            },
+            fee_rate(indexer('a'), deployment(1), 1e18, 5e14, 1e19),
+            fee_rate(indexer('a'), deployment(2), 2e18, 0.0, 1e19),
+            fee_rate(indexer('b'), deployment(1), 0.5e18, 1e15, 1e19),
         ];
+        let claims = claims(&[
+            (indexer('a'), deployment(1), 0, 100),
+            (indexer('a'), deployment(2), 0, 100),
+            (indexer('b'), deployment(1), 0, 100),
+        ]);
 
-        let fees = sum_fee_rates(&rates, &HashMap::new());
+        let (fees, priced) = sum_fee_rates(&rates, &claims);
 
-        // indexer_a: (1 + 2) GRT/sec * 2,419,200 = 7,257,600 GRT/28d
-        assert!((fees[&indexer_a] - 7_257_600.0).abs() < 1.0);
-        // indexer_b: 0.5 GRT/sec * 2,419,200 = 1,209,600 GRT/28d
-        assert!((fees[&indexer_b] - 1_209_600.0).abs() < 1.0);
+        assert_grt(fees[&indexer('a')], 3.0 * GRT_PER_28D);
+        assert_grt(fees[&indexer('b')], 0.5 * GRT_PER_28D);
+        assert_eq!(
+            priced,
+            PricedAgreements {
+                own_claim: 3,
+                ..Default::default()
+            }
+        );
     }
 
     #[test]
-    fn test_sum_fee_rates_with_entity_counts() {
-        let indexer_a: IndexerId = "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
-            .parse()
-            .unwrap();
-        let deployment: DeploymentId =
-            "0x0000000000000000000000000000000000000000000000000000000000000001"
-                .parse()
-                .unwrap();
+    fn test_sum_fee_rates_counts_the_agreements_own_claim() {
+        let rates = vec![fee_rate(indexer('a'), deployment(1), 1e18, 1e15, 1e19)];
+        let claims = claims(&[(indexer('a'), deployment(1), 1000, 100)]);
 
-        let rates = vec![AgreementFeeRate {
-            indexer_id: indexer_a,
-            deployment_id: deployment,
-            tokens_per_second: 1e18,
-            tokens_per_entity_per_second: 1e15,
-        }];
+        let (fees, priced) = sum_fee_rates(&rates, &claims);
 
-        let mut entity_counts = HashMap::new();
-        entity_counts.insert((indexer_a, deployment), 1000u64);
+        // 1e18 + 1e15 * 1,000 = 2e18 wei per second
+        assert_grt(fees[&indexer('a')], 2.0 * GRT_PER_28D);
+        assert_eq!(priced.own_claim, 1);
+    }
 
-        let fees = sum_fee_rates(&rates, &entity_counts);
+    #[test]
+    fn test_sum_fee_rates_prefers_its_own_claim_to_a_newer_one_from_another_indexer() {
+        let rates = vec![fee_rate(indexer('a'), deployment(1), 1e18, 1e15, 1e19)];
+        let claims = claims(&[
+            (indexer('a'), deployment(1), 1000, 100),
+            (indexer('b'), deployment(1), 5000, 200),
+        ]);
 
-        // fee_rate = 1e18 + 1e15 * 1000 = 2e18
-        // 2 GRT/sec * 2,419,200 = 4,838,400 GRT/28d
-        assert!((fees[&indexer_a] - 4_838_400.0).abs() < 1.0);
+        let (fees, priced) = sum_fee_rates(&rates, &claims);
+
+        assert_grt(fees[&indexer('a')], 2.0 * GRT_PER_28D);
+        assert_eq!(
+            priced,
+            PricedAgreements {
+                own_claim: 1,
+                ..Default::default()
+            }
+        );
+    }
+
+    #[test]
+    fn test_sum_fee_rates_borrows_the_newest_claim_on_the_deployment_when_it_has_none() {
+        let rates = vec![fee_rate(indexer('a'), deployment(1), 1e18, 1e15, 1e19)];
+        let claims = claims(&[
+            (indexer('b'), deployment(1), 1000, 100),
+            (indexer('c'), deployment(1), 3000, 200),
+            (indexer('a'), deployment(2), 9000, 300),
+        ]);
+
+        let (fees, priced) = sum_fee_rates(&rates, &claims);
+
+        // 1e18 + 1e15 * 3,000 = 4e18 wei per second, from indexer c's newer claim
+        assert_grt(fees[&indexer('a')], 4.0 * GRT_PER_28D);
+        assert_eq!(
+            priced,
+            PricedAgreements {
+                borrowed_claim: 1,
+                ..Default::default()
+            }
+        );
+    }
+
+    #[test]
+    fn test_sum_fee_rates_counts_only_the_base_rate_when_no_one_has_claimed() {
+        let rates = vec![
+            fee_rate(indexer('a'), deployment(1), 1e18, 1e15, 5e18),
+            fee_rate(indexer('b'), deployment(3), 2e18, 1e15, 1.5e18),
+        ];
+        let claims = claims(&[(indexer('c'), deployment(2), 1000, 100)]);
+
+        let (fees, priced) = sum_fee_rates(&rates, &claims);
+
+        assert_grt(fees[&indexer('a')], GRT_PER_28D);
+        assert_grt(fees[&indexer('b')], 1.5 * GRT_PER_28D);
+        assert_eq!(
+            priced,
+            PricedAgreements {
+                base_rate_only: 2,
+                held_to_cap: 1,
+                ..Default::default()
+            }
+        );
+    }
+
+    #[test]
+    fn test_sum_fee_rates_holds_each_rate_to_its_cap() {
+        let rates = vec![
+            fee_rate(indexer('a'), deployment(1), 1e18, 1e15, 3e18),
+            fee_rate(indexer('a'), deployment(2), 1e18, 1e15, 3e18),
+            fee_rate(indexer('b'), deployment(1), 1e18, 1e15, 3e18),
+        ];
+        let claims = claims(&[
+            (indexer('a'), deployment(1), 1_000_000, 100),
+            (indexer('c'), deployment(2), 1_000_000, 100),
+            (indexer('b'), deployment(1), 1000, 100),
+        ]);
+
+        let (fees, priced) = sum_fee_rates(&rates, &claims);
+
+        // Indexer a's own and borrowed claims would each come to 1,001e18 wei per second.
+        assert_grt(fees[&indexer('a')], 6.0 * GRT_PER_28D);
+        assert_grt(fees[&indexer('b')], 2.0 * GRT_PER_28D);
+        assert_eq!(
+            priced,
+            PricedAgreements {
+                own_claim: 2,
+                borrowed_claim: 1,
+                base_rate_only: 0,
+                held_to_cap: 2,
+                zero_cap: 0,
+            }
+        );
+    }
+
+    #[test]
+    fn test_sum_fee_rates_counts_an_agreement_with_a_cap_of_0_as_0() {
+        let rates = vec![
+            fee_rate(indexer('a'), deployment(1), 1e18, 1e15, 0.0),
+            fee_rate(indexer('a'), deployment(2), 1e18, 1e15, 0.0),
+            fee_rate(indexer('b'), deployment(1), 1e18, 1e15, 1e19),
+        ];
+        let claims = claims(&[(indexer('a'), deployment(1), 1000, 100)]);
+
+        let (fees, priced) = sum_fee_rates(&rates, &claims);
+
+        assert_eq!(fees[&indexer('a')], 0.0);
+        assert_grt(fees[&indexer('b')], 2.0 * GRT_PER_28D);
+        assert_eq!(
+            priced,
+            PricedAgreements {
+                own_claim: 1,
+                borrowed_claim: 1,
+                base_rate_only: 1,
+                held_to_cap: 2,
+                zero_cap: 2,
+            }
+        );
     }
 
     #[test]
     fn test_sum_fee_rates_empty() {
-        let fees = sum_fee_rates(&[], &HashMap::new());
+        let (fees, priced) = sum_fee_rates(&[], &Claims::default());
         assert!(fees.is_empty());
+        assert_eq!(priced, PricedAgreements::default());
+    }
+
+    /// A registry holding nothing but agreement fee rates.
+    struct FeeRatesOnly(Vec<AgreementFeeRate>);
+
+    #[async_trait::async_trait]
+    impl crate::registry::StubAgreementRegistry for FeeRatesOnly {
+        async fn get_indexing_agreements_by_deployment_id(
+            &self,
+            _deployment_id: &DeploymentId,
+        ) -> crate::registry::Result<Vec<IndexingAgreement>> {
+            Ok(Vec::new())
+        }
+        async fn get_pending_agreement_indexers_by_deployment(
+            &self,
+            _indexer_ids: &[IndexerId],
+        ) -> crate::registry::Result<HashMap<DeploymentId, Vec<IndexerId>>> {
+            Ok(HashMap::new())
+        }
+        async fn get_declined_indexers_by_deployment(
+            &self,
+            _default_lookback_days: i32,
+            _price_lookback_days: i32,
+            _transient_lookback_minutes: i32,
+            _uncertain_lookback_days: i32,
+        ) -> crate::registry::Result<HashMap<DeploymentId, Vec<IndexerId>>> {
+            Ok(HashMap::new())
+        }
+        async fn get_unresponsive_indexers(
+            &self,
+            _lookback_days: i32,
+            _chain_id: ChainId,
+        ) -> crate::registry::Result<Vec<IndexerId>> {
+            Ok(Vec::new())
+        }
+        async fn get_agreement_fee_rates(&self) -> crate::registry::Result<Vec<AgreementFeeRate>> {
+            Ok(self.0.clone())
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl IndexerDenylistRegistry for FeeRatesOnly {
+        async fn get_indexer_denylist(&self) -> crate::registry::Result<Vec<IndexerId>> {
+            Ok(Vec::new())
+        }
+    }
+
+    /// The context gathered for `deployment_id` while the cache holds `entries`, as in [`claims`],
+    /// with indexer a holding an agreement there.
+    async fn gathered(
+        deployment_id: DeploymentId,
+        entries: &[(IndexerId, DeploymentId, u64, u64)],
+    ) -> SelectionContext {
+        let registry = FeeRatesOnly(vec![fee_rate(
+            indexer('a'),
+            deployment_id,
+            1e18,
+            1e15,
+            1e19,
+        )]);
+        let cache = crate::network::service::entity_count_cache::new_cache();
+        *cache.write().await = claims(entries);
+        let (context, _) =
+            gather_selection_context(&registry, &deployment_id, 0, 0, 0, 0, 0, 0, 1, &cache)
+                .await
+                .expect("context gathered");
+        context
+    }
+
+    #[tokio::test]
+    async fn the_context_carries_the_entities_of_the_newest_claim_on_the_deployment() {
+        let context = gathered(
+            deployment(1),
+            &[
+                (indexer('b'), deployment(1), 1000, 100),
+                (indexer('c'), deployment(1), 3000, 200),
+                (indexer('d'), deployment(2), 9000, 300),
+            ],
+        )
+        .await;
+
+        assert_eq!(context.latest_entity_count, Some(3000));
+        // The fees read the same claims: 1e18 + 1e15 * 3,000 = 4e18 wei per second.
+        assert_grt(
+            context.optimistic_dips_fees[&indexer('a')],
+            4.0 * GRT_PER_28D,
+        );
+    }
+
+    #[tokio::test]
+    async fn the_context_carries_no_entity_count_for_a_deployment_no_one_has_been_paid_on() {
+        let context = gathered(deployment(1), &[(indexer('d'), deployment(2), 9000, 300)]).await;
+
+        assert_eq!(context.latest_entity_count, None);
+        assert_grt(context.optimistic_dips_fees[&indexer('a')], GRT_PER_28D);
     }
 }
