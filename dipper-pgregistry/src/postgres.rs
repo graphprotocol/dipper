@@ -29,6 +29,7 @@ use super::{
         IndexingRequest, SetTargetOutcome as IndexingRequestSetTargetOutcome,
         Status as IndexingRequestStatus,
     },
+    rejection_reason,
     result::Error,
 };
 
@@ -300,12 +301,46 @@ const FIRST_UNTRUSTED_BENCH_HOURS: i32 = 1;
 const SECOND_UNTRUSTED_BENCH_HOURS: i32 = 6;
 const LATER_UNTRUSTED_BENCH_HOURS: i32 = 24;
 
-/// How far back `SENDER_NOT_TRUSTED` refusals count towards that bench.
-const UNTRUSTED_LOOKBACK_DAYS: i32 = 7;
-
 /// A `SENDER_NOT_TRUSTED` refusal this soon after the indexer's previous one is part of the same
 /// attempt: 1 round of offers can reach an indexer for many subgraphs at once, and it refuses each.
 const UNTRUSTED_ATTEMPT_MINUTES: i32 = 30;
+
+/// How far back refusals count towards a bench that grows with the attempts refused in a row.
+const REFUSAL_STREAK_LOOKBACK_DAYS: i32 = 7;
+
+/// A bench on every subgraph of an indexer that grows with its attempts refused in a row for 1
+/// reason; [`PgRegistry::get_indexers_benched_for_refusing`] reads it.
+struct RefusalBench {
+    /// The rejection reason that marks a refusal.
+    reason: &'static str,
+    /// Other rejection reasons that leave a streak running. Any other answer ends it.
+    leave_running: &'static [&'static str],
+    /// Whether a rejection with no reason ends a streak.
+    no_reason_ends: bool,
+    /// A refusal at most this many minutes after the one before it is the same attempt.
+    attempt_minutes: i32,
+    /// The bench in minutes after the 1st attempt in a row, the 2nd and so on. The last step holds
+    /// for every later attempt.
+    ladder_minutes: &'static [i32],
+}
+
+const UNTRUSTED_BENCH: RefusalBench = RefusalBench {
+    reason: rejection_reason::SENDER_NOT_TRUSTED,
+    // A refusal for one of these may come before or from the indexer's check of dipper's key, so
+    // it says nothing about whether the indexer trusts the key. So does one with no reason.
+    leave_running: &[
+        rejection_reason::INVALID_SIGNATURE,
+        rejection_reason::INDEXER_UNAVAILABLE,
+        rejection_reason::UNSPECIFIED,
+    ],
+    no_reason_ends: false,
+    attempt_minutes: UNTRUSTED_ATTEMPT_MINUTES,
+    ladder_minutes: &[
+        FIRST_UNTRUSTED_BENCH_HOURS * 60,
+        SECOND_UNTRUSTED_BENCH_HOURS * 60,
+        LATER_UNTRUSTED_BENCH_HOURS * 60,
+    ],
+};
 
 /// Statuses an on-chain cancel by dipper ends.
 const CANCEL_BY_REQUESTER_FROM: &[IndexingAgreementStatus] = &[
@@ -1142,6 +1177,16 @@ impl PgRegistry {
     pub async fn get_indexers_benched_for_not_trusting_dipper(
         &self,
     ) -> Result<Vec<IndexerId>, Error> {
+        self.get_indexers_benched_for_refusing(&UNTRUSTED_BENCH)
+            .await
+    }
+
+    /// Indexers `bench` benches on every subgraph and chain, from their latest refusal for its
+    /// reason, for the step of its ladder their attempts refused in a row reach.
+    async fn get_indexers_benched_for_refusing(
+        &self,
+        bench: &RefusalBench,
+    ) -> Result<Vec<IndexerId>, Error> {
         let rows: Vec<(PgIndexerId,)> = sqlx::query_as(
             r#"
             -- The refusals of the last 7 days. A row's updated_at is when its refusal was recorded,
@@ -1153,11 +1198,10 @@ impl PgRegistry {
                   AND rejection_reason = $2
                   AND updated_at >= timezone('UTC', now()) - make_interval(days => $3)
             ),
-            -- Each indexer's latest offer in the window whose answer shows it trusts dipper's key,
-            -- which ends its streak. Dipper puts an offer on chain only once the indexer accepts it,
-            -- so an offer transaction marks an acceptance as surely as an on-chain one does. A
-            -- refusal counts only for a reason given after the key passed the indexer's check:
-            -- not a bad signature, an unavailable indexer (its check may have failed), or no reason.
+            -- Each indexer's latest offer in the window whose answer ends its streak. Dipper puts an
+            -- offer on chain only once the indexer accepts it, so an offer transaction marks an
+            -- acceptance as surely as an on-chain one does. A refusal ends it unless its reason is
+            -- the bench's own or 1 that leaves a streak running ($6), or it has none and $7 is false.
             answered_otherwise AS (
                 SELECT a.indexer_id, max(a.created_at) AS created_at
                 FROM dipper_reg_indexing_agreements a
@@ -1165,7 +1209,10 @@ impl PgRegistry {
                   AND a.created_at >= timezone('UTC', now()) - make_interval(days => $3)
                   AND (a.offer_tx_hash IS NOT NULL
                        OR a.accepted_at IS NOT NULL
-                       OR (a.status = $1 AND a.rejection_reason NOT IN ($2, $8, $9, $10)))
+                       OR (a.status = $1
+                           AND CASE WHEN a.rejection_reason IS NULL THEN $7
+                                    ELSE a.rejection_reason <> $2
+                                         AND a.rejection_reason <> ALL($6) END))
                 GROUP BY a.indexer_id
             ),
             -- The refusals of offers made since then, each beside the refusal before it.
@@ -1179,7 +1226,7 @@ impl PgRegistry {
                 WHERE o.created_at IS NULL OR r.created_at > o.created_at
             ),
             -- 1 round of offers can reach an indexer for many subgraphs at once, and it refuses each,
-            -- so only a refusal over 30 minutes after the one before it starts a new attempt.
+            -- so only a refusal over $4 minutes after the one before it starts a new attempt.
             attempts AS (
                 SELECT indexer_id, max(refused_at) AS last_refused_at,
                        count(*) FILTER (
@@ -1192,20 +1239,17 @@ impl PgRegistry {
             SELECT indexer_id
             FROM attempts
             WHERE last_refused_at >= timezone('UTC', now()) - make_interval(
-                hours => CASE attempt_count WHEN 1 THEN $5 WHEN 2 THEN $6 ELSE $7 END
+                mins => ($5::int4[])[LEAST(attempt_count, cardinality($5::int4[]))::int4]
             )
             "#,
         )
-        .bind(IndexingAgreementStatus::Rejected)
-        .bind(crate::rejection_reason::SENDER_NOT_TRUSTED)
-        .bind(UNTRUSTED_LOOKBACK_DAYS)
-        .bind(UNTRUSTED_ATTEMPT_MINUTES)
-        .bind(FIRST_UNTRUSTED_BENCH_HOURS)
-        .bind(SECOND_UNTRUSTED_BENCH_HOURS)
-        .bind(LATER_UNTRUSTED_BENCH_HOURS)
-        .bind(crate::rejection_reason::INVALID_SIGNATURE)
-        .bind(crate::rejection_reason::INDEXER_UNAVAILABLE)
-        .bind(crate::rejection_reason::UNSPECIFIED)
+        .bind(IndexingAgreementStatus::Rejected) // $1
+        .bind(bench.reason) // $2
+        .bind(REFUSAL_STREAK_LOOKBACK_DAYS) // $3
+        .bind(bench.attempt_minutes) // $4
+        .bind(bench.ladder_minutes) // $5
+        .bind(bench.leave_running) // $6
+        .bind(bench.no_reason_ends) // $7
         .fetch_all(&self.pool)
         .await?;
 
