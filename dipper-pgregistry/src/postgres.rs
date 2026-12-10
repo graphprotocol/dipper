@@ -1153,20 +1153,19 @@ impl PgRegistry {
                   AND rejection_reason = $2
                   AND updated_at >= timezone('UTC', now()) - make_interval(days => $3)
             ),
-            -- Each indexer's latest offer that got another answer, which ends its streak. Any other
-            -- rejection reason, or a rejection with none, is a refusal for another reason. Dipper
-            -- puts an offer on chain only once the indexer accepts it, so an offer transaction
-            -- marks an acceptance as surely as an on-chain one does. An offer still awaiting an
-            -- answer, or one the indexer never answered, is neither.
+            -- Each indexer's latest offer in the window whose answer shows it trusts dipper's key,
+            -- which ends its streak. Dipper puts an offer on chain only once the indexer accepts it,
+            -- so an offer transaction marks an acceptance as surely as an on-chain one does. A
+            -- refusal counts only for a reason given after the key passed the indexer's check:
+            -- not a bad signature, an unavailable indexer (its check may have failed), or no reason.
             answered_otherwise AS (
                 SELECT a.indexer_id, max(a.created_at) AS created_at
                 FROM dipper_reg_indexing_agreements a
                 WHERE a.indexer_id IN (SELECT indexer_id FROM refused)
-                  AND COALESCE(a.rejection_reason, '') <> $2
-                  AND (a.rejection_reason IS NOT NULL
-                       OR a.status = $1
-                       OR a.offer_tx_hash IS NOT NULL
-                       OR a.accepted_at IS NOT NULL)
+                  AND a.created_at >= timezone('UTC', now()) - make_interval(days => $3)
+                  AND (a.offer_tx_hash IS NOT NULL
+                       OR a.accepted_at IS NOT NULL
+                       OR (a.status = $1 AND a.rejection_reason NOT IN ($2, $8, $9, $10)))
                 GROUP BY a.indexer_id
             ),
             -- The refusals of offers made since then, each beside the refusal before it.
@@ -1204,6 +1203,9 @@ impl PgRegistry {
         .bind(FIRST_UNTRUSTED_BENCH_HOURS)
         .bind(SECOND_UNTRUSTED_BENCH_HOURS)
         .bind(LATER_UNTRUSTED_BENCH_HOURS)
+        .bind(crate::rejection_reason::INVALID_SIGNATURE)
+        .bind(crate::rejection_reason::INDEXER_UNAVAILABLE)
+        .bind(crate::rejection_reason::UNSPECIFIED)
         .fetch_all(&self.pool)
         .await?;
 

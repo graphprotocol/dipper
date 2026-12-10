@@ -4410,6 +4410,36 @@ async fn a_refusal_for_another_reason_ends_the_untrusted_streak() {
     assert!(benched.is_empty(), "{benched:?}");
 }
 
+/// A refusal for a bad signature, or because the indexer was unavailable, may have come before or
+/// from its check of dipper's key, so it says nothing about whether it trusts the key.
+#[tokio::test]
+async fn a_refusal_that_does_not_show_trust_leaves_the_untrusted_streak() {
+    //* Given
+    let (db, _temp_db) = registry_with_retired_fixture().await;
+    record_streak_around(
+        &db,
+        UNTRUSTING,
+        IndexingAgreementStatus::Rejected,
+        Some("INDEXER_UNAVAILABLE"),
+        false,
+    )
+    .await;
+    record_streak_around(
+        &db,
+        OTHER_UNTRUSTING,
+        IndexingAgreementStatus::Rejected,
+        Some("INVALID_SIGNATURE"),
+        false,
+    )
+    .await;
+
+    //* When
+    let benched = benched_for_not_trusting(&db).await;
+
+    //* Then
+    assert_eq!(benched, vec![UNTRUSTING, OTHER_UNTRUSTING]);
+}
+
 /// An offer still awaiting an answer, or one the indexer never answered, says nothing about
 /// whether it trusts dipper's key.
 #[tokio::test]
