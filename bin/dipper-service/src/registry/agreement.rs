@@ -208,9 +208,9 @@ pub trait AgreementRegistry {
         test_interval_minutes: i32,
     ) -> RegistryResult<WithheldIndexers>;
 
-    /// Get the indexers benched on every subgraph and chain for refusing offers as
-    /// `SENDER_NOT_TRUSTED`: from the latest refusal, 1 hour after the 1st attempt refused in a
-    /// row, 6 hours after the 2nd, 1 day after each later one.
+    /// Get the indexers benched on every subgraph and chain for refusing dipper's key: for
+    /// `SENDER_NOT_TRUSTED`, 1 hour after the 1st attempt refused in a row, 6 hours after the 2nd,
+    /// 1 day after each later one; for `SENDER_NOT_YET_TRUSTED`, 5 minutes.
     async fn get_indexers_benched_for_not_trusting_dipper(&self) -> RegistryResult<Vec<IndexerId>>;
 
     /// Get the indexers benched on every subgraph and chain because their DIPs server was too busy
@@ -488,8 +488,8 @@ pub trait AgreementRegistry {
     /// `CREATED` state, this method returns a [`NoRecordUpdated`](Error::NoRecordsUpdated) error.
     ///
     /// The `rejection_reason` sets the exclusion window: `PRICE_TOO_LOW` and `UNSPECIFIED` retry
-    /// within a day, `SENDER_NOT_TRUSTED` and `INDEXER_BUSY` bench the indexer on every subgraph for
-    /// longer per attempt refused in a row; `None` (also expired/canceled) waits 30 days.
+    /// within a day; `SENDER_NOT_TRUSTED`, `SENDER_NOT_YET_TRUSTED` and `INDEXER_BUSY` bench the
+    /// indexer on every subgraph; `None` (also expired/canceled) waits 30 days.
     async fn mark_indexing_agreement_as_rejected(
         &self,
         id: &IndexingAgreementId,

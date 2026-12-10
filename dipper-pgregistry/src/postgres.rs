@@ -295,8 +295,8 @@ const FIRST_MISS_BENCH_DAYS: i32 = 1;
 const SECOND_MISS_BENCH_DAYS: i32 = 7;
 
 /// How long an indexer that refused an offer as `SENDER_NOT_TRUSTED` is benched on every subgraph,
-/// after its 1st attempt refused in a row, its 2nd, and its 3rd or later. An indexer can take a few
-/// minutes to trust a key dipper has just started signing with, so the 1st bench is short.
+/// after its 1st attempt refused in a row, its 2nd, and its 3rd or later. A refusal within an hour
+/// of the key's grant earns [`NEW_KEY_BENCH`] instead.
 const FIRST_UNTRUSTED_BENCH_HOURS: i32 = 1;
 const SECOND_UNTRUSTED_BENCH_HOURS: i32 = 6;
 const LATER_UNTRUSTED_BENCH_HOURS: i32 = 24;
@@ -327,6 +327,8 @@ const UNTRUSTED_BENCH: RefusalBench = RefusalBench {
         rejection_reason::INDEXER_UNAVAILABLE,
         rejection_reason::UNSPECIFIED,
         rejection_reason::INDEXER_BUSY,
+        // A refusal of a key too new for the indexer to know yet is benched on its own.
+        rejection_reason::SENDER_NOT_YET_TRUSTED,
     ],
     no_reason_ends: false,
     ladder_minutes: &[
@@ -334,6 +336,18 @@ const UNTRUSTED_BENCH: RefusalBench = RefusalBench {
         SECOND_UNTRUSTED_BENCH_HOURS * 60,
         LATER_UNTRUSTED_BENCH_HOURS * 60,
     ],
+};
+
+/// How long an indexer that refused dipper's key while it was new is benched on every subgraph:
+/// about as often as an indexer with indexer-rs's defaults re-reads who holds the role.
+const NEW_KEY_BENCH_MINUTES: i32 = 5;
+
+const NEW_KEY_BENCH: RefusalBench = RefusalBench {
+    reason: rejection_reason::SENDER_NOT_YET_TRUSTED,
+    // With 1 step, the attempts in a row never change the bench, so nothing need end them.
+    leave_running: &[],
+    no_reason_ends: true,
+    ladder_minutes: &[NEW_KEY_BENCH_MINUTES],
 };
 
 /// How long an indexer whose DIPs server was too busy to take an offer is benched on every
@@ -992,8 +1006,9 @@ impl PgRegistry {
                  AND updated_at >= timezone('UTC', now()) - make_interval(mins => $7))
                 OR
                 -- An unspecified or unknown reason: may clear within about a day, so a 1-day
-                -- lookback. SENDER_NOT_TRUSTED ($18) and INDEXER_BUSY ($23) are left out here and
-                -- below: each benches the indexer on every subgraph instead, by its own query.
+                -- lookback. SENDER_NOT_TRUSTED ($18), INDEXER_BUSY ($23) and SENDER_NOT_YET_TRUSTED
+                -- ($24) are left out here and below: each benches the indexer on every subgraph
+                -- instead, by its own query.
                 (rejection_reason = $19
                  AND updated_at >= timezone('UTC', now()) - make_interval(days => $17))
                 OR
@@ -1011,7 +1026,7 @@ impl PgRegistry {
                 OR
                 -- All other rejections/expirations/cancellations: standard lookback. A missed
                 -- offer, an expiry with no reason, is benched by benched_for_missing instead.
-                (COALESCE(rejection_reason, '') NOT IN ($6, $8, $9, $10, $11, $12, $13, $14, $15, $16, $18, $19, $23)
+                (COALESCE(rejection_reason, '') NOT IN ($6, $8, $9, $10, $11, $12, $13, $14, $15, $16, $18, $19, $23, $24)
                  AND NOT (status = $2 AND rejection_reason IS NULL)
                  AND updated_at >= timezone('UTC', now()) - make_interval(days => $5))
               )
@@ -1046,8 +1061,8 @@ impl PgRegistry {
         use crate::rejection_reason::{
             AGREEMENT_EXPIRED, CAPACITY_EXCEEDED, DEADLINE_EXPIRED, INDEXER_BUSY,
             INDEXER_UNAVAILABLE, INVALID_SIGNATURE, PRICE_TOO_LOW, REPLAY_DETECTED,
-            SENDER_NOT_TRUSTED, SUBGRAPH_MANIFEST_UNAVAILABLE, UNEXPECTED_SERVICE_PROVIDER,
-            UNSPECIFIED, UNSUPPORTED_METADATA_VERSION,
+            SENDER_NOT_TRUSTED, SENDER_NOT_YET_TRUSTED, SUBGRAPH_MANIFEST_UNAVAILABLE,
+            UNEXPECTED_SERVICE_PROVIDER, UNSPECIFIED, UNSUPPORTED_METADATA_VERSION,
         };
 
         let rows: Vec<(PgDeploymentId, Vec<PgIndexerId>)> =
@@ -1075,6 +1090,7 @@ impl PgRegistry {
                 .bind(FIRST_MISS_BENCH_DAYS) // $21
                 .bind(SECOND_MISS_BENCH_DAYS) // $22
                 .bind(INDEXER_BUSY) // $23
+                .bind(SENDER_NOT_YET_TRUSTED) // $24
                 .fetch_all(&self.pool)
                 .await?;
 
@@ -1179,14 +1195,24 @@ impl PgRegistry {
         })
     }
 
-    /// Indexers benched on every subgraph and chain for refusing offers as `SENDER_NOT_TRUSTED`, as
-    /// trust covers the whole indexer: from its latest such refusal, 1 hour after its 1st attempt
-    /// refused in a row, 6 after its 2nd, 1 day after each later one. The query says what counts.
+    /// Indexers benched on every subgraph and chain for refusing dipper's key, as trust covers the
+    /// whole indexer: for `SENDER_NOT_TRUSTED`, 1 hour after its 1st attempt refused in a row, 6
+    /// after its 2nd, 1 day after each later one; for `SENDER_NOT_YET_TRUSTED`, 5 minutes.
     pub async fn get_indexers_benched_for_not_trusting_dipper(
         &self,
     ) -> Result<Vec<IndexerId>, Error> {
-        self.get_indexers_benched_for_refusing(&UNTRUSTED_BENCH)
-            .await
+        let mut benched = self
+            .get_indexers_benched_for_refusing(&UNTRUSTED_BENCH)
+            .await?;
+        for indexer in self
+            .get_indexers_benched_for_refusing(&NEW_KEY_BENCH)
+            .await?
+        {
+            if !benched.contains(&indexer) {
+                benched.push(indexer);
+            }
+        }
+        Ok(benched)
     }
 
     /// Indexers benched on every subgraph and chain because their DIPs server was too busy to take

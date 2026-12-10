@@ -4217,6 +4217,25 @@ async fn record_untrusted(db: &Pool<Postgres>, indexer: IndexerId, subgraph: &st
     .await;
 }
 
+/// Record `indexer` refusing an offer on `subgraph` as `SENDER_NOT_YET_TRUSTED` `mins_ago`.
+async fn record_not_yet_trusted(
+    db: &Pool<Postgres>,
+    indexer: IndexerId,
+    subgraph: &str,
+    mins_ago: i32,
+) {
+    record_answer(
+        db,
+        indexer,
+        subgraph,
+        IndexingAgreementStatus::Rejected,
+        Some("SENDER_NOT_YET_TRUSTED"),
+        false,
+        mins_ago,
+    )
+    .await;
+}
+
 /// The indexers benched for not trusting dipper's key, in address order.
 #[expect(
     clippy::expect_used,
@@ -4488,6 +4507,93 @@ async fn an_untrusted_refusal_on_1_subgraph_benches_the_indexer_on_every_subgrap
 
     //* Then
     assert_eq!(benched, vec![UNTRUSTING]);
+    let declined_somewhere: Vec<_> = declined
+        .iter()
+        .filter(|(_, indexers)| indexers.contains(&UNTRUSTING))
+        .map(|(deployment, _)| *deployment)
+        .collect();
+    assert!(declined_somewhere.is_empty(), "{declined_somewhere:?}");
+}
+
+/// An indexer that refuses dipper's key while it is new may only not have read its grant yet.
+#[tokio::test]
+async fn a_refusal_of_a_new_key_benches_the_indexer_for_5_minutes_on_every_subgraph() {
+    //* Given
+    let (db, _temp_db) = registry_with_retired_fixture().await;
+    record_not_yet_trusted(&db, UNTRUSTING, SUBGRAPHS[0], 4).await;
+    record_not_yet_trusted(&db, OTHER_UNTRUSTING, SUBGRAPHS[0], 6).await;
+    let registry = PgRegistry::new(db.clone());
+
+    //* When
+    let benched = benched_for_not_trusting(&db).await;
+    let declined = registry
+        .get_declined_indexers_by_deployment(30, 1, 5, 1)
+        .await
+        .expect("Failed to get declined indexers");
+
+    //* Then
+    assert_eq!(benched, vec![UNTRUSTING], "benched at 4 minutes, not at 6");
+    let declined_somewhere: Vec<_> = declined
+        .iter()
+        .filter(|(_, indexers)| {
+            indexers.contains(&UNTRUSTING) || indexers.contains(&OTHER_UNTRUSTING)
+        })
+        .map(|(deployment, _)| *deployment)
+        .collect();
+    assert!(declined_somewhere.is_empty(), "{declined_somewhere:?}");
+}
+
+#[tokio::test]
+async fn refusals_of_a_new_key_in_a_row_do_not_lengthen_the_bench() {
+    //* Given
+    let (db, _temp_db) = registry_with_retired_fixture().await;
+    for (subgraph, mins_ago) in SUBGRAPHS.into_iter().zip([40, 25, 7]) {
+        record_not_yet_trusted(&db, UNTRUSTING, subgraph, mins_ago).await;
+    }
+
+    //* When
+    let benched = benched_for_not_trusting(&db).await;
+
+    //* Then
+    assert!(benched.is_empty(), "{benched:?}");
+}
+
+/// The indexer refused dipper's key before, and again once dipper's next key was known to it.
+#[tokio::test]
+async fn a_refusal_of_a_new_key_leaves_the_untrusted_streak() {
+    //* Given
+    let (db, _temp_db) = registry_with_retired_fixture().await;
+    record_streak_around(
+        &db,
+        UNTRUSTING,
+        IndexingAgreementStatus::Rejected,
+        Some("SENDER_NOT_YET_TRUSTED"),
+        false,
+    )
+    .await;
+
+    //* When
+    let benched = benched_for_not_trusting(&db).await;
+
+    //* Then
+    assert_eq!(benched, vec![UNTRUSTING]);
+}
+
+#[tokio::test]
+async fn get_declined_indexers_leaves_out_an_old_sender_not_yet_trusted_rejection() {
+    //* Given
+    let (db, _temp_db) = registry_with_retired_fixture().await;
+    // 2 days ago: the 30-day catch-all would include it if it did not leave this reason out.
+    record_not_yet_trusted(&db, UNTRUSTING, SUBGRAPHS[0], 2 * 24 * 60).await;
+    let registry = PgRegistry::new(db);
+
+    //* When
+    let declined = registry
+        .get_declined_indexers_by_deployment(30, 1, 5, 1)
+        .await
+        .expect("Failed to get declined indexers");
+
+    //* Then
     let declined_somewhere: Vec<_> = declined
         .iter()
         .filter(|(_, indexers)| indexers.contains(&UNTRUSTING))
