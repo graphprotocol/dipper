@@ -69,9 +69,8 @@ pub struct IndexingAgreement {
     pub deadline: u64,
     /// When the agreement expires (unix timestamp).
     pub ends_at: u64,
-    /// Reason the agreement was rejected (only set when status is Rejected).
-    ///
-    /// Values: "PRICE_TOO_LOW", "OTHER", or None.
+    /// Reason the agreement was rejected (only set when status is Rejected), 1 of
+    /// `dipper_pgregistry::rejection_reason`, such as "PRICE_TOO_LOW" or "INDEXER_BUSY".
     #[serde(skip_serializing_if = "Option::is_none")]
     pub rejection_reason: Option<String>,
 }

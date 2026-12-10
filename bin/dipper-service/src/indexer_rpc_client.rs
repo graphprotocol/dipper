@@ -49,6 +49,11 @@ pub enum DipsError {
     #[error("Error sending the request to the indexer: {0}")]
     RequestError(Box<dyn std::error::Error + Send + Sync>),
 
+    /// The indexer's DIPs server answered every attempt with RESOURCE_EXHAUSTED: it is at its
+    /// request limit and may have room later.
+    #[error("The indexer is too busy to take the request: {0}")]
+    Busy(Box<tonic::Status>),
+
     #[error("Error signing the agreement: {0}")]
     SigningError(Box<dyn std::error::Error + Send + Sync>),
 
@@ -257,17 +262,24 @@ where
                     tokio::time::sleep(delay).await;
                     last_error = Some(status);
                 } else {
-                    return Err(DipsError::RequestError(status.into()));
+                    return Err(gave_up_on(status));
                 }
             }
         }
     }
 
-    Err(DipsError::RequestError(
-        last_error
-            .expect("last_error must be set after retry loop")
-            .into(),
+    Err(gave_up_on(
+        last_error.expect("last_error must be set after retry loop"),
     ))
+}
+
+/// The error for the status of the last attempt `with_retry` makes.
+fn gave_up_on(status: tonic::Status) -> DipsError {
+    if status.code() == tonic::Code::ResourceExhausted {
+        DipsError::Busy(Box::new(status))
+    } else {
+        DipsError::RequestError(status.into())
+    }
 }
 
 #[async_trait]
@@ -860,6 +872,51 @@ mod tests {
             .expect("the handshake should give up within 10s")
             .expect_err("nothing answered");
         assert_eq!(status.code(), tonic::Code::Unavailable, "{status:?}");
+    }
+
+    /// Answers each of the 3 attempts `with_retry` makes with `status`, and counts them.
+    async fn given_up_on_after_every_attempt(status: tonic::Status) -> (DipsError, usize) {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let attempts = AtomicUsize::new(0);
+        let err = with_retry(
+            2,
+            &Url::parse("https://indexer.example.com/").unwrap(),
+            IndexingAgreementId::from_bytes(rand::random()),
+            "test",
+            || Ok(()),
+            |()| {
+                attempts.fetch_add(1, Ordering::SeqCst);
+                let status = status.clone();
+                async move { Err::<(), _>(status) }
+            },
+        )
+        .await
+        .unwrap_err();
+        (err, attempts.load(Ordering::SeqCst))
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_indexer_too_busy_for_every_attempt_is_busy() {
+        //* Act
+        let (err, attempts) =
+            given_up_on_after_every_attempt(tonic::Status::resource_exhausted("at the limit"))
+                .await;
+
+        //* Assert
+        assert!(matches!(err, DipsError::Busy(_)), "{err:?}");
+        assert_eq!(attempts, 3, "1 attempt and 2 retries");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_indexer_unavailable_for_every_attempt_is_a_request_error() {
+        //* Act
+        let (err, attempts) =
+            given_up_on_after_every_attempt(tonic::Status::unavailable("down")).await;
+
+        //* Assert
+        assert!(matches!(err, DipsError::RequestError(_)), "{err:?}");
+        assert_eq!(attempts, 3, "1 attempt and 2 retries");
     }
 
     #[tokio::test]
