@@ -90,7 +90,7 @@ When an offer fails, dipper temporarily stops offering that indexer new work. Ho
 |---|---|
 | You declined: unsupported network, manifest too large, insufficient escrow, or you cancelled | 30 days |
 | Your price was too high for the deployment | 1 day |
-| You refused the key dipper signs with (`SENDER_NOT_TRUSTED`) | On every deployment: 1 hour, 6 hours after a 2nd refusal in a row, 1 day after each from the 3rd. A refusal while you sit out counts as part of the same attempt and restarts its time, and accepting an offer or declining one for another reason starts the count again |
+| You refused the key dipper signs with (`SENDER_NOT_TRUSTED`) | On every deployment: 1 hour, 6 hours after a 2nd refusal in a row, 1 day after each from the 3rd. A refusal while you sit out counts as part of the same attempt and restarts its time, and accepting an offer or declining one for another reason starts the count again. In the first hour after dipper's key was granted, a refusal costs 5 minutes instead and leaves the count as it was, since your indexer may not have read the grant yet |
 | Your DIPs server was too busy to take the offer: it answered `RESOURCE_EXHAUSTED`, and every retry failed with a temporary error too | On every deployment: 5 minutes, 30 minutes after a 2nd busy attempt in a row, 2 hours after a 3rd, 1 day after each from the 4th. A busy answer while you sit out counts as part of the same attempt and restarts its time, and any other answer starts the count again |
 | You never replied to the offer | 1 day, on every deployment on that chain |
 | You let an offer that reached the chain expire | On that deployment: 1 day, lifted early if you accept any offer after it; 7 days for a 2nd miss in a row there; 30 days from the 3rd |
@@ -100,6 +100,17 @@ When an offer fails, dipper temporarily stops offering that indexer new work. Ho
 | Only where the operator turns on the `/dips/info` watcher, which is off by default: your `/dips/info` gave no readable answer for 48 hours while you held an agreement | Until it answers readably again, and agreements you hold are cancelled |
 
 Three safeguards keep this honest. If more than 50% of the DIPs-accepting indexers on a chain stop replying at once, dipper assumes the fault is on its side and suspends that chain's exclusion until the situation recovers. If at least 2 indexers, and at least half of those offered to in the last 24 hours, would have their offers held back at once, dipper again assumes the fault is its own and holds back none of them. And a liveness checker (disabled by default) watches accepted agreements for indexers that stop making progress; an abandoned agreement is cancelled on-chain and reassigned.
+
+### Changing the key dipper signs with
+
+Indexers trust the keys that hold `AGREEMENT_MANAGER_ROLE` on the RecurringAgreementManager, and they re-read that list from the indexing-payments subgraph on a timer. With indexer-rs's default settings, an indexer can take up to 35 minutes to trust a newly granted key: it re-reads every 5 minutes, from a copy of the subgraph that may be 30 minutes behind the chain. Changing keys in this order gives every indexer on default settings time to trust the new key before dipper signs with it:
+
+1. Grant `AGREEMENT_MANAGER_ROLE` to the new key, and send it ETH for gas, while dipper keeps signing with the old key. The role's admin is `OPERATOR_ROLE`.
+2. Wait at least 1 hour after the grant.
+3. Set `signer.secret_key` to the new key and restart dipper.
+4. Revoke the old key's role once the last offers it signed are past their deadline, 10 minutes by default.
+
+If dipper starts on a key granted less than an hour earlier, an indexer that refuses it sits out 5 minutes per refusal rather than starting the bench above. Dipper reads when its key was granted from the indexing-payments subgraph at startup. If it can't, it logs a warning and counts the key as new for the first hour after startup.
 
 ---
 
