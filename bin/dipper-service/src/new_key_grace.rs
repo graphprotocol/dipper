@@ -88,40 +88,45 @@ async fn granted_at(
     now: OffsetDateTime,
     wait: Duration,
 ) -> Option<OffsetDateTime> {
-    let why = match endpoint {
-        None => "no indexing-payments subgraph is configured".to_string(),
-        Some(endpoint) => {
-            let read = crate::startup::retry_within(
-                "indexing-payments subgraph, for when dipper's key was granted",
-                wait,
-                |_| true,
-                |remaining| {
-                    fetch_grant(
-                        endpoint,
-                        api_key,
-                        role,
-                        signer,
-                        remaining.min(QUERY_TIMEOUT),
-                    )
-                },
+    // An optional setting left out, not a failure.
+    let Some(endpoint) = endpoint else {
+        tracing::info!(
+            %signer,
+            "no indexing-payments subgraph is configured, so dipper counts its key as new for 1 \
+             hour from startup"
+        );
+        return None;
+    };
+    let read = crate::startup::retry_within(
+        "indexing-payments subgraph, for when dipper's key was granted",
+        wait,
+        |_| true,
+        |remaining| {
+            fetch_grant(
+                endpoint,
+                api_key,
+                role,
+                signer,
+                remaining.min(QUERY_TIMEOUT),
             )
-            .await;
-            match read {
-                Ok(Grant {
-                    granted_at: Some(granted_at),
-                    head: Some(head),
-                }) if now - head <= MAX_SUBGRAPH_LAG => return Some(granted_at),
-                Ok(Grant {
-                    granted_at: Some(_),
-                    ..
-                }) => "the subgraph is over 5 minutes behind the chain, so may miss a newer grant"
-                    .to_string(),
-                Ok(Grant {
-                    granted_at: None, ..
-                }) => "the subgraph shows no active agreement-manager role for it yet".to_string(),
-                Err(gave_up) => format!("{:#}", gave_up.error),
-            }
+        },
+    )
+    .await;
+    let why = match read {
+        Ok(Grant {
+            granted_at: Some(granted_at),
+            head: Some(head),
+        }) if now - head <= MAX_SUBGRAPH_LAG => return Some(granted_at),
+        Ok(Grant {
+            granted_at: Some(_),
+            ..
+        }) => {
+            "the subgraph is over 5 minutes behind the chain, so may miss a newer grant".to_string()
         }
+        Ok(Grant {
+            granted_at: None, ..
+        }) => "the subgraph shows no active agreement-manager role for it yet".to_string(),
+        Err(gave_up) => format!("{:#}", gave_up.error),
     };
     tracing::warn!(
         %signer,
