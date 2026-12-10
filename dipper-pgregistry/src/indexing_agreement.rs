@@ -77,9 +77,9 @@ pub mod rejection_reason {
     /// Lookback: 5 minutes (transient, not the indexer's lasting state).
     pub const INDEXER_UNAVAILABLE: &str = "INDEXER_UNAVAILABLE";
 
-    /// Set by dipper, not sent by the indexer: its DIPs server answered every attempt with gRPC
-    /// RESOURCE_EXHAUSTED, being at its request limit. Benches the indexer on every deployment: 5
-    /// minutes, then 30, then 2 hours, then 1 day for busy attempts in a row.
+    /// Set by dipper: the DIPs server answered gRPC RESOURCE_EXHAUSTED, at its request limit, and
+    /// every retry failed too. Benches the indexer on every deployment: 5 minutes, then 30, then 2
+    /// hours, then 1 day for busy attempts in a row.
     pub const INDEXER_BUSY: &str = "INDEXER_BUSY";
 
     /// The rejection reason was not specified, recognised, or mapped to a more
