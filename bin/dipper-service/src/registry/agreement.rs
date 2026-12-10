@@ -571,10 +571,8 @@ pub trait AgreementRegistry {
 
     /// Get per-agreement rate fields from active agreements.
     ///
-    /// Returns base rate, entity rate, and deployment ID for each active
-    /// agreement. The caller uses these to compute optimistic DIPs fees
-    /// (optionally enriched with entity counts from the subgraph) and
-    /// sends the result to IISA for `stake_to_fees` differentiation.
+    /// Returns the deployment, base rate, entity rate and cap of each active agreement, from
+    /// which the caller estimates the DIPs fees it sends IISA for `stake_to_fees`.
     async fn get_agreement_fee_rates(&self) -> RegistryResult<Vec<AgreementFeeRate>>;
 }
 
@@ -587,6 +585,9 @@ pub struct AgreementFeeRate {
     pub tokens_per_second: f64,
     /// Entity rate in wei GRT per entity per second.
     pub tokens_per_entity_per_second: f64,
+    /// The agreement's `max_ongoing_tokens_per_second`, in wei GRT per second: the most a
+    /// payment pays per second, base and entity parts together.
+    pub max_tokens_per_second: f64,
 }
 
 /// An agreement dipper is still cancelling on-chain.
