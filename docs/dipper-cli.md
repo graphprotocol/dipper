@@ -73,6 +73,8 @@ You can use a `.env` file to store the configuration of the `indexings` and `agr
 dipper-cli indexings --env-file /path/to/.env <subcommand>
 ```
 
+Each line of the file is `KEY=value`, optionally with `export` in front, and the value can be bare or in single or double quotes. Blank lines and lines starting with `#` are skipped. Values are used as written, and nothing in them is filled in from your shell or from earlier lines. A `$` or a backslash outside single quotes is refused, as is a quote mark inside a bare value, so put such a value in single quotes.
+
 Don't keep your only copy of a signing key in a `.env` at the root of this repository. Older branches and tags track a file of that name, so switching to one replaces yours without asking, and switching back deletes it.
 
 Each setting comes from the first of these that sets it: a command-line flag, a variable already set in your shell, then the file. The CLI prints a warning, naming the setting but never its value, whenever a flag or a shell variable overrides a setting in the file, whether you named it with `--env-file` or the CLI found it in the current directory. It also warns when the server URL and the signing key come from different places, naming both, so a variable left exported in your shell cannot quietly send a command to a different server. A flag or variable that repeats the file's value, even written differently, such as a URL without its trailing slash, raises no warning.

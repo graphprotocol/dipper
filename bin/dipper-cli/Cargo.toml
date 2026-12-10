@@ -9,7 +9,6 @@ clap = { workspace = true, features = ["cargo", "env"] }
 custom_debug = "0.6.1"
 dipper-core = { version = "0.1.0", path = "../../dipper-core", features = ["manifest"] }
 dipper-rpc = { version = "0.1.0", path = "../../dipper-rpc", features = ["admin-rpc"] }
-dotenvy = "0.15.7"
 figment = { version = "0.10.19", features = ["env"] }
 # Without its fetch feature: that pulls in OpenSSL, which the CLI image does not ship.
 graph-networks-registry = { version = "0.7", default-features = false }
