@@ -208,6 +208,11 @@ pub trait AgreementRegistry {
         test_interval_minutes: i32,
     ) -> RegistryResult<WithheldIndexers>;
 
+    /// Get the indexers benched on every subgraph and chain for refusing offers as
+    /// `SENDER_NOT_TRUSTED`: from the latest refusal, 1 hour after the 1st attempt refused in a
+    /// row, 6 hours after the 2nd, 1 day after each later one.
+    async fn get_indexers_benched_for_not_trusting_dipper(&self) -> RegistryResult<Vec<IndexerId>>;
+
     /// Get all agreements by associated indexing request ID.
     async fn get_indexing_agreements_by_indexing_request_id(
         &self,

@@ -90,6 +90,10 @@ pub trait StubAgreementRegistry: Send + Sync {
         Ok(WithheldIndexers::default())
     }
 
+    async fn get_indexers_benched_for_not_trusting_dipper(&self) -> Result<Vec<IndexerId>> {
+        unimplemented!("get_indexers_benched_for_not_trusting_dipper")
+    }
+
     async fn get_indexing_agreements_by_indexing_request_id(
         &self,
         _request_id: &IndexingRequestId,
@@ -437,6 +441,10 @@ impl<T: StubAgreementRegistry> AgreementRegistry for T {
     ) -> Result<WithheldIndexers> {
         StubAgreementRegistry::get_indexers_to_withhold_offers_from(self, test_interval_minutes)
             .await
+    }
+
+    async fn get_indexers_benched_for_not_trusting_dipper(&self) -> Result<Vec<IndexerId>> {
+        StubAgreementRegistry::get_indexers_benched_for_not_trusting_dipper(self).await
     }
 
     async fn get_indexing_agreements_by_indexing_request_id(

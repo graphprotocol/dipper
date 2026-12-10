@@ -30,6 +30,7 @@ const MIN_WITHHELD_FOR_DIPPER_FAULT: usize = 2;
 /// - What pending agreements exist across all deployments
 /// - Which indexers have recently declined agreements (within lookback windows)
 /// - Which indexers have stopped accepting offers, and get none until their test offer is due
+/// - Which indexers are benched on every subgraph for not trusting dipper's signing key
 /// - Which indexers are on the denylist and should be excluded entirely
 /// - Optimistic DIPs fees from accepted agreement vouchers, enriched with
 ///   entity counts from the shared cache when available
@@ -114,6 +115,24 @@ where
             "withholding new offers from indexers that have stopped accepting them"
         );
         add_declined(&mut declined_indexers, *deployment_id, &withheld);
+    }
+
+    // Trust covers the whole indexer, so a refusal of dipper's key on any subgraph benches it here.
+    let untrusting: Vec<IndexerId> = registry
+        .get_indexers_benched_for_not_trusting_dipper()
+        .await
+        .map_err(|err| JobError::Fatal(err.into()))?
+        .into_iter()
+        .filter(|id| !already_denied.contains(id))
+        .collect();
+    if !untrusting.is_empty() {
+        tracing::debug!(
+            deployment_id = %deployment_id,
+            untrusting = untrusting.len(),
+            indexers = ?untrusting,
+            "withholding new offers from indexers benched for not trusting dipper's key"
+        );
+        add_declined(&mut declined_indexers, *deployment_id, &untrusting);
     }
 
     // Compute optimistic DIPs fees from active agreements, enriched with
