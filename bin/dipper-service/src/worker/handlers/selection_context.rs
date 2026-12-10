@@ -24,8 +24,8 @@ const WEI_PER_GRT: f64 = 1e18;
 const MIN_WITHHELD_FOR_DIPPER_FAULT: usize = 2;
 
 /// Gather the context IISA selects with: the indexers holding this deployment, pending, declined,
-/// held back from offers or denylisted (unresponsive ones returned apart), and each indexer's
-/// estimated DIPs fees.
+/// held back from offers or denylisted (unresponsive ones returned apart), each indexer's estimated
+/// DIPs fees and the entities last claimed on the deployment.
 #[allow(clippy::too_many_arguments)]
 pub async fn gather_selection_context<R>(
     registry: &R,
@@ -109,7 +109,8 @@ where
         add_declined(&mut declined_indexers, *deployment_id, &withheld);
     }
 
-    let optimistic_dips_fees = compute_optimistic_dips_fees(registry, entity_count_cache).await?;
+    let (optimistic_dips_fees, latest_entity_count) =
+        fees_and_latest_entity_count(registry, entity_count_cache, *deployment_id).await?;
 
     Ok((
         SelectionContext {
@@ -118,17 +119,21 @@ where
             declined_indexers,
             indexer_denylist,
             optimistic_dips_fees,
+            latest_entity_count,
             ..Default::default()
         },
         unresponsive_indexers,
     ))
 }
 
-/// Compute optimistic DIPs fees per indexer in GRT per 28 days, as [`sum_fee_rates`] does.
-async fn compute_optimistic_dips_fees<R>(
+/// Optimistic DIPs fees per indexer in GRT per 28 days, as [`sum_fee_rates`] computes them, and
+/// the entities in the newest claim on the deployment. Both come from 1 read of the claims, so a
+/// cache refresh can't leave them priced from different claims.
+async fn fees_and_latest_entity_count<R>(
     registry: &R,
     entity_count_cache: &EntityCountCache,
-) -> JobResult<HashMap<IndexerId, f64>>
+    deployment_id: DeploymentId,
+) -> JobResult<(HashMap<IndexerId, f64>, Option<u64>)>
 where
     R: AgreementRegistry,
 {
@@ -139,6 +144,7 @@ where
 
     let claims = entity_count_cache.read().await;
     let (optimistic_dips_fees, priced) = sum_fee_rates(&rates, &claims);
+    let latest_entity_count = claims.newest_on(deployment_id).map(|claim| claim.entities);
     drop(claims);
 
     if !optimistic_dips_fees.is_empty() {
@@ -154,7 +160,7 @@ where
         );
     }
 
-    Ok(optimistic_dips_fees)
+    Ok((optimistic_dips_fees, latest_entity_count))
 }
 
 /// How many agreements [`sum_fee_rates`] priced each way.
@@ -646,5 +652,100 @@ mod tests {
         let (fees, priced) = sum_fee_rates(&[], &Claims::default());
         assert!(fees.is_empty());
         assert_eq!(priced, PricedAgreements::default());
+    }
+
+    /// A registry holding nothing but agreement fee rates.
+    struct FeeRatesOnly(Vec<AgreementFeeRate>);
+
+    #[async_trait::async_trait]
+    impl crate::registry::StubAgreementRegistry for FeeRatesOnly {
+        async fn get_indexing_agreements_by_deployment_id(
+            &self,
+            _deployment_id: &DeploymentId,
+        ) -> crate::registry::Result<Vec<IndexingAgreement>> {
+            Ok(Vec::new())
+        }
+        async fn get_pending_agreement_indexers_by_deployment(
+            &self,
+            _indexer_ids: &[IndexerId],
+        ) -> crate::registry::Result<HashMap<DeploymentId, Vec<IndexerId>>> {
+            Ok(HashMap::new())
+        }
+        async fn get_declined_indexers_by_deployment(
+            &self,
+            _default_lookback_days: i32,
+            _price_lookback_days: i32,
+            _transient_lookback_minutes: i32,
+            _uncertain_lookback_days: i32,
+        ) -> crate::registry::Result<HashMap<DeploymentId, Vec<IndexerId>>> {
+            Ok(HashMap::new())
+        }
+        async fn get_unresponsive_indexers(
+            &self,
+            _lookback_days: i32,
+            _chain_id: ChainId,
+        ) -> crate::registry::Result<Vec<IndexerId>> {
+            Ok(Vec::new())
+        }
+        async fn get_agreement_fee_rates(&self) -> crate::registry::Result<Vec<AgreementFeeRate>> {
+            Ok(self.0.clone())
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl IndexerDenylistRegistry for FeeRatesOnly {
+        async fn get_indexer_denylist(&self) -> crate::registry::Result<Vec<IndexerId>> {
+            Ok(Vec::new())
+        }
+    }
+
+    /// The context gathered for `deployment_id` while the cache holds `entries`, as in [`claims`],
+    /// with indexer a holding an agreement there.
+    async fn gathered(
+        deployment_id: DeploymentId,
+        entries: &[(IndexerId, DeploymentId, u64, u64)],
+    ) -> SelectionContext {
+        let registry = FeeRatesOnly(vec![fee_rate(
+            indexer('a'),
+            deployment_id,
+            1e18,
+            1e15,
+            1e19,
+        )]);
+        let cache = crate::network::service::entity_count_cache::new_cache();
+        *cache.write().await = claims(entries);
+        let (context, _) =
+            gather_selection_context(&registry, &deployment_id, 0, 0, 0, 0, 0, 0, 1, &cache)
+                .await
+                .expect("context gathered");
+        context
+    }
+
+    #[tokio::test]
+    async fn the_context_carries_the_entities_of_the_newest_claim_on_the_deployment() {
+        let context = gathered(
+            deployment(1),
+            &[
+                (indexer('b'), deployment(1), 1000, 100),
+                (indexer('c'), deployment(1), 3000, 200),
+                (indexer('d'), deployment(2), 9000, 300),
+            ],
+        )
+        .await;
+
+        assert_eq!(context.latest_entity_count, Some(3000));
+        // The fees read the same claims: 1e18 + 1e15 * 3,000 = 4e18 wei per second.
+        assert_grt(
+            context.optimistic_dips_fees[&indexer('a')],
+            4.0 * GRT_PER_28D,
+        );
+    }
+
+    #[tokio::test]
+    async fn the_context_carries_no_entity_count_for_a_deployment_no_one_has_been_paid_on() {
+        let context = gathered(deployment(1), &[(indexer('d'), deployment(2), 9000, 300)]).await;
+
+        assert_eq!(context.latest_entity_count, None);
+        assert_grt(context.optimistic_dips_fees[&indexer('a')], GRT_PER_28D);
     }
 }
