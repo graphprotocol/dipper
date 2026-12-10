@@ -104,13 +104,19 @@ where
         .get_indexers_to_withhold_offers_from(non_accepting_test_interval_minutes)
         .await
         .map_err(|err| JobError::Fatal(err.into()))?;
-    hold_back_new_offers(
-        &mut declined_indexers,
-        *deployment_id,
-        &already_denied,
-        withheld_unless_dipper_fault(withheld),
-        "that have stopped accepting them",
-    );
+    let withheld: Vec<IndexerId> = withheld_unless_dipper_fault(withheld)
+        .into_iter()
+        .filter(|id| !already_denied.contains(id))
+        .collect();
+    if !withheld.is_empty() {
+        tracing::debug!(
+            deployment_id = %deployment_id,
+            withheld = withheld.len(),
+            indexers = ?withheld,
+            "withholding new offers from indexers that have stopped accepting them"
+        );
+        add_declined(&mut declined_indexers, *deployment_id, &withheld);
+    }
 
     // Trust covers the whole indexer, so a refusal of dipper's key on any subgraph benches it here.
     let untrusting = registry
