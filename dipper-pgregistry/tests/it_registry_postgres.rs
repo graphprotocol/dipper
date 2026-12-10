@@ -4496,6 +4496,297 @@ async fn an_untrusted_refusal_on_1_subgraph_benches_the_indexer_on_every_subgrap
     assert!(declined_somewhere.is_empty(), "{declined_somewhere:?}");
 }
 
+// =============================================================================
+// get_indexers_benched_for_being_busy tests
+// =============================================================================
+
+/// The indexers whose answers these tests record. Fixture 0003 has no agreement for either.
+const BUSY: IndexerId = indexer_id!("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
+const OTHER_BUSY: IndexerId = indexer_id!("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb");
+
+/// Record `indexer`'s DIPs server being too busy to take an offer on `subgraph` `mins_ago`.
+async fn record_busy(db: &Pool<Postgres>, indexer: IndexerId, subgraph: &str, mins_ago: i32) {
+    record_answer(
+        db,
+        indexer,
+        subgraph,
+        IndexingAgreementStatus::Rejected,
+        Some("INDEXER_BUSY"),
+        false,
+        mins_ago,
+    )
+    .await;
+}
+
+/// Record `indexer` busy in 1 attempt for each of `mins_ago`, each on the next subgraph.
+async fn record_busy_attempts(db: &Pool<Postgres>, indexer: IndexerId, mins_ago: &[i32]) {
+    for (subgraph, mins_ago) in SUBGRAPHS.into_iter().cycle().zip(mins_ago) {
+        record_busy(db, indexer, subgraph, *mins_ago).await;
+    }
+}
+
+/// The indexers benched for being too busy, in address order.
+#[expect(
+    clippy::expect_used,
+    reason = "test helper; a failure should stop the test"
+)]
+async fn benched_for_being_busy(db: &Pool<Postgres>) -> Vec<IndexerId> {
+    let mut benched = PgRegistry::new(db.clone())
+        .get_indexers_benched_for_being_busy()
+        .await
+        .expect("Failed to get the indexers benched for being busy");
+    benched.sort();
+    benched
+}
+
+#[tokio::test]
+async fn a_1st_busy_attempt_benches_the_indexer_for_5_minutes() {
+    //* Given
+    let (db, _temp_db) = registry_with_retired_fixture().await;
+    record_busy_attempts(&db, BUSY, &[4]).await;
+    record_busy_attempts(&db, OTHER_BUSY, &[6]).await;
+
+    //* When
+    let benched = benched_for_being_busy(&db).await;
+
+    //* Then
+    assert_eq!(benched, vec![BUSY], "benched at 4 minutes, not at 6");
+}
+
+#[tokio::test]
+async fn a_2nd_busy_attempt_benches_the_indexer_for_30_minutes() {
+    //* Given
+    let (db, _temp_db) = registry_with_retired_fixture().await;
+    // 25 minutes after the 2nd attempt.
+    record_busy_attempts(&db, BUSY, &[40, 25]).await;
+    // 35 minutes after the 2nd attempt.
+    record_busy_attempts(&db, OTHER_BUSY, &[45, 35]).await;
+
+    //* When
+    let benched = benched_for_being_busy(&db).await;
+
+    //* Then
+    assert_eq!(benched, vec![BUSY]);
+}
+
+#[tokio::test]
+async fn a_3rd_busy_attempt_benches_the_indexer_for_2_hours() {
+    //* Given
+    let (db, _temp_db) = registry_with_retired_fixture().await;
+    // 100 minutes after the 3rd attempt.
+    record_busy_attempts(&db, BUSY, &[200, 150, 100]).await;
+    // 130 minutes after the 3rd attempt.
+    record_busy_attempts(&db, OTHER_BUSY, &[250, 200, 130]).await;
+
+    //* When
+    let benched = benched_for_being_busy(&db).await;
+
+    //* Then
+    assert_eq!(benched, vec![BUSY]);
+}
+
+#[tokio::test]
+async fn a_4th_busy_attempt_benches_the_indexer_for_1_day_and_no_longer() {
+    //* Given
+    let (db, _temp_db) = registry_with_retired_fixture().await;
+    // 23 hours after the 4th attempt.
+    record_busy_attempts(&db, BUSY, &[2_000, 1_800, 1_600, 1_380]).await;
+    // 25 hours after the 5th attempt.
+    record_busy_attempts(&db, OTHER_BUSY, &[2_400, 2_200, 2_000, 1_800, 1_500]).await;
+
+    //* When
+    let benched = benched_for_being_busy(&db).await;
+
+    //* Then
+    assert_eq!(benched, vec![BUSY]);
+}
+
+/// 1 round of offers reaches an indexer for many subgraphs at once, and it can be too busy for
+/// each. A busy answer within 2 minutes of the one before it is the same attempt.
+#[tokio::test]
+async fn busy_answers_within_2_minutes_of_each_other_are_1_attempt() {
+    //* Given
+    let (db, _temp_db) = registry_with_retired_fixture().await;
+    // 1 attempt spread over 3 minutes, so its 5-minute bench is over.
+    record_busy_attempts(&db, BUSY, &[12, 11, 10, 9]).await;
+    // 2 attempts 3 minutes apart, so still benched for the 2nd.
+    record_busy_attempts(&db, OTHER_BUSY, &[12, 9]).await;
+
+    //* When
+    let benched = benched_for_being_busy(&db).await;
+
+    //* Then
+    assert_eq!(benched, vec![OTHER_BUSY]);
+}
+
+/// Each indexer is busy in 4 attempts, gives another answer, and is busy once more 10 minutes ago:
+/// benched for a day as a 5th attempt, or not at all as a 1st.
+async fn record_busy_streak_around(
+    db: &Pool<Postgres>,
+    indexer: IndexerId,
+    status: IndexingAgreementStatus,
+    reason: Option<&str>,
+    offered_on_chain: bool,
+) {
+    record_busy_attempts(db, indexer, &[2_000, 1_800, 1_600, 600]).await;
+    record_answer(
+        db,
+        indexer,
+        SUBGRAPHS[0],
+        status,
+        reason,
+        offered_on_chain,
+        500,
+    )
+    .await;
+    record_busy(db, indexer, SUBGRAPHS[1], 10).await;
+}
+
+#[tokio::test]
+async fn an_acceptance_ends_the_busy_streak() {
+    //* Given
+    let (db, _temp_db) = registry_with_retired_fixture().await;
+    // Accepted off-chain, so dipper put the offer on chain, where it is still open.
+    record_busy_streak_around(&db, BUSY, IndexingAgreementStatus::Created, None, true).await;
+    // Accepted on-chain, with no offer transaction on record.
+    record_busy_streak_around(
+        &db,
+        OTHER_BUSY,
+        IndexingAgreementStatus::AcceptedOnChain,
+        None,
+        false,
+    )
+    .await;
+    sqlx::query(
+        "UPDATE dipper_reg_indexing_agreements \
+         SET accepted_at = EXTRACT(EPOCH FROM now())::bigint - 500 * 60 \
+         WHERE indexer_id = $1 AND status = $2",
+    )
+    .bind(OTHER_BUSY.as_slice())
+    .bind(IndexingAgreementStatus::AcceptedOnChain)
+    .execute(&db)
+    .await
+    .expect("Failed to record the acceptance");
+
+    //* When
+    let benched = benched_for_being_busy(&db).await;
+
+    //* Then
+    assert!(benched.is_empty(), "{benched:?}");
+}
+
+/// Any refusal other than a busy one shows the indexer had room to answer, even one with no
+/// reason, or one refusing dipper's key.
+#[tokio::test]
+async fn a_refusal_for_another_reason_or_none_ends_the_busy_streak() {
+    //* Given
+    let (db, _temp_db) = registry_with_retired_fixture().await;
+    record_busy_streak_around(&db, BUSY, IndexingAgreementStatus::Rejected, None, false).await;
+    record_busy_streak_around(
+        &db,
+        OTHER_BUSY,
+        IndexingAgreementStatus::Rejected,
+        Some("SENDER_NOT_TRUSTED"),
+        false,
+    )
+    .await;
+
+    //* When
+    let benched = benched_for_being_busy(&db).await;
+
+    //* Then
+    assert!(benched.is_empty(), "{benched:?}");
+}
+
+#[tokio::test]
+async fn an_offer_awaiting_an_answer_or_never_answered_leaves_the_busy_streak() {
+    //* Given
+    let (db, _temp_db) = registry_with_retired_fixture().await;
+    record_busy_streak_around(&db, BUSY, IndexingAgreementStatus::Created, None, false).await;
+    record_busy_streak_around(
+        &db,
+        OTHER_BUSY,
+        IndexingAgreementStatus::Unresponsive,
+        None,
+        false,
+    )
+    .await;
+
+    //* When
+    let benched = benched_for_being_busy(&db).await;
+
+    //* Then
+    assert_eq!(benched, vec![BUSY, OTHER_BUSY]);
+}
+
+#[tokio::test]
+async fn busy_answers_over_7_days_ago_do_not_count() {
+    //* Given
+    let (db, _temp_db) = registry_with_retired_fixture().await;
+    // Only the last counts, so it earns the 5-minute bench, which is over.
+    record_busy_attempts(
+        &db,
+        BUSY,
+        &[8 * 24 * 60, 7 * 24 * 60 + 60, 7 * 24 * 60 + 30, 10],
+    )
+    .await;
+
+    //* When
+    let benched = benched_for_being_busy(&db).await;
+
+    //* Then
+    assert!(benched.is_empty(), "{benched:?}");
+}
+
+/// The request limit covers the indexer's whole DIPs server, so a busy answer on 1 subgraph
+/// benches it on every subgraph: the bench names the indexer alone, and the per-subgraph declines
+/// leave the busy answer to it.
+#[tokio::test]
+async fn a_busy_answer_on_1_subgraph_benches_the_indexer_on_every_subgraph() {
+    //* Given
+    let (db, _temp_db) = registry_with_retired_fixture().await;
+    record_busy(&db, BUSY, SUBGRAPHS[0], 1).await;
+    let registry = PgRegistry::new(db.clone());
+
+    //* When
+    let benched = benched_for_being_busy(&db).await;
+    let declined = registry
+        .get_declined_indexers_by_deployment(30, 1, 5, 1)
+        .await
+        .expect("Failed to get declined indexers");
+
+    //* Then
+    assert_eq!(benched, vec![BUSY]);
+    let declined_somewhere: Vec<_> = declined
+        .iter()
+        .filter(|(_, indexers)| indexers.contains(&BUSY))
+        .map(|(deployment, _)| *deployment)
+        .collect();
+    assert!(declined_somewhere.is_empty(), "{declined_somewhere:?}");
+}
+
+/// A busy answer comes from the indexer's limit on requests, before it checks dipper's key, so it
+/// says nothing about whether the indexer trusts the key.
+#[tokio::test]
+async fn a_busy_answer_leaves_the_untrusted_streak() {
+    //* Given
+    let (db, _temp_db) = registry_with_retired_fixture().await;
+    record_streak_around(
+        &db,
+        UNTRUSTING,
+        IndexingAgreementStatus::Rejected,
+        Some("INDEXER_BUSY"),
+        false,
+    )
+    .await;
+
+    //* When
+    let benched = benched_for_not_trusting(&db).await;
+
+    //* Then
+    assert_eq!(benched, vec![UNTRUSTING]);
+}
+
 #[tokio::test]
 async fn get_declined_indexers_unspecified_included_within_1_day() {
     //* Given

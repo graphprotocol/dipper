@@ -332,6 +332,7 @@ const UNTRUSTED_BENCH: RefusalBench = RefusalBench {
         rejection_reason::INVALID_SIGNATURE,
         rejection_reason::INDEXER_UNAVAILABLE,
         rejection_reason::UNSPECIFIED,
+        rejection_reason::INDEXER_BUSY,
     ],
     no_reason_ends: false,
     attempt_minutes: UNTRUSTED_ATTEMPT_MINUTES,
@@ -340,6 +341,24 @@ const UNTRUSTED_BENCH: RefusalBench = RefusalBench {
         SECOND_UNTRUSTED_BENCH_HOURS * 60,
         LATER_UNTRUSTED_BENCH_HOURS * 60,
     ],
+};
+
+/// How long an indexer whose DIPs server was too busy to take an offer is benched on every
+/// subgraph, after its 1st busy attempt in a row, its 2nd, its 3rd, and its 4th or later. An
+/// indexer is usually overloaded only briefly, so the 1st bench is short.
+const BUSY_BENCH_MINUTES: [i32; 4] = [5, 30, 120, 1_440];
+
+/// A busy answer this soon after the indexer's previous one is part of the same attempt. It is
+/// short because the 1st bench is only 5 minutes.
+const BUSY_ATTEMPT_MINUTES: i32 = 2;
+
+const BUSY_BENCH: RefusalBench = RefusalBench {
+    reason: rejection_reason::INDEXER_BUSY,
+    // Any other answer, a refusal with no reason included, shows the indexer had room for it.
+    leave_running: &[],
+    no_reason_ends: true,
+    attempt_minutes: BUSY_ATTEMPT_MINUTES,
+    ladder_minutes: &BUSY_BENCH_MINUTES,
 };
 
 /// Statuses an on-chain cancel by dipper ends.
@@ -985,8 +1004,8 @@ impl PgRegistry {
                  AND updated_at >= timezone('UTC', now()) - make_interval(mins => $7))
                 OR
                 -- An unspecified or unknown reason: may clear within about a day, so a 1-day
-                -- lookback. SENDER_NOT_TRUSTED is left out here and below, since it benches the
-                -- indexer on every subgraph instead; see get_indexers_benched_for_not_trusting_dipper.
+                -- lookback. SENDER_NOT_TRUSTED ($18) and INDEXER_BUSY ($23) are left out here and
+                -- below: each benches the indexer on every subgraph instead, by its own query.
                 (rejection_reason = $19
                  AND updated_at >= timezone('UTC', now()) - make_interval(days => $17))
                 OR
@@ -1004,7 +1023,7 @@ impl PgRegistry {
                 OR
                 -- All other rejections/expirations/cancellations: standard lookback. A missed
                 -- offer, an expiry with no reason, is benched by benched_for_missing instead.
-                (COALESCE(rejection_reason, '') NOT IN ($6, $8, $9, $10, $11, $12, $13, $14, $15, $16, $18, $19)
+                (COALESCE(rejection_reason, '') NOT IN ($6, $8, $9, $10, $11, $12, $13, $14, $15, $16, $18, $19, $23)
                  AND NOT (status = $2 AND rejection_reason IS NULL)
                  AND updated_at >= timezone('UTC', now()) - make_interval(days => $5))
               )
@@ -1037,10 +1056,10 @@ impl PgRegistry {
         uncertain_lookback_days: i32,
     ) -> Result<HashMap<DeploymentId, Vec<IndexerId>>, Error> {
         use crate::rejection_reason::{
-            AGREEMENT_EXPIRED, CAPACITY_EXCEEDED, DEADLINE_EXPIRED, INDEXER_UNAVAILABLE,
-            INVALID_SIGNATURE, PRICE_TOO_LOW, REPLAY_DETECTED, SENDER_NOT_TRUSTED,
-            SUBGRAPH_MANIFEST_UNAVAILABLE, UNEXPECTED_SERVICE_PROVIDER, UNSPECIFIED,
-            UNSUPPORTED_METADATA_VERSION,
+            AGREEMENT_EXPIRED, CAPACITY_EXCEEDED, DEADLINE_EXPIRED, INDEXER_BUSY,
+            INDEXER_UNAVAILABLE, INVALID_SIGNATURE, PRICE_TOO_LOW, REPLAY_DETECTED,
+            SENDER_NOT_TRUSTED, SUBGRAPH_MANIFEST_UNAVAILABLE, UNEXPECTED_SERVICE_PROVIDER,
+            UNSPECIFIED, UNSUPPORTED_METADATA_VERSION,
         };
 
         let rows: Vec<(PgDeploymentId, Vec<PgIndexerId>)> =
@@ -1067,6 +1086,7 @@ impl PgRegistry {
                 .bind(IndexingAgreementStatus::AbandonedByIndexer) // $20
                 .bind(FIRST_MISS_BENCH_DAYS) // $21
                 .bind(SECOND_MISS_BENCH_DAYS) // $22
+                .bind(INDEXER_BUSY) // $23
                 .fetch_all(&self.pool)
                 .await?;
 
@@ -1179,6 +1199,13 @@ impl PgRegistry {
     ) -> Result<Vec<IndexerId>, Error> {
         self.get_indexers_benched_for_refusing(&UNTRUSTED_BENCH)
             .await
+    }
+
+    /// Indexers benched on every subgraph and chain because their DIPs server was too busy to take
+    /// an offer: from the latest such answer, 5 minutes after the 1st busy attempt in a row, 30
+    /// after the 2nd, 2 hours after the 3rd, 1 day after each later one.
+    pub async fn get_indexers_benched_for_being_busy(&self) -> Result<Vec<IndexerId>, Error> {
+        self.get_indexers_benched_for_refusing(&BUSY_BENCH).await
     }
 
     /// Indexers `bench` benches on every subgraph and chain, from their latest refusal for its
