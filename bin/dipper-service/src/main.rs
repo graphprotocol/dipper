@@ -30,6 +30,7 @@ mod indexer_addresses;
 mod indexer_rpc_client;
 mod log_text;
 mod network;
+mod new_key_grace;
 mod price_ceilings;
 mod registry;
 mod request_chain_check;
@@ -542,6 +543,23 @@ pub async fn main() -> anyhow::Result<()> {
             .running_endpoint()
             .map(|endpoint| (cl_conf, endpoint.clone()))
     });
+    //- When dipper's key counts as new to indexers: for an hour after its grant, read once here.
+    let new_key_grace = {
+        let api_key = running_chain_listener
+            .as_ref()
+            .and_then(|(cl_conf, _)| cl_conf.subgraph_api_key.clone())
+            .map(|key| key.into_inner());
+        new_key_grace::read(
+            running_chain_listener
+                .as_ref()
+                .map(|(_, endpoint)| endpoint),
+            api_key.as_deref(),
+            chain_client::agreement_manager_role(),
+            wallet_signer.address(),
+            time::OffsetDateTime::now_utc(),
+        )
+        .await
+    };
     // Spawned into the task tree below rather than detached, so a dead cache
     // restarts the process instead of quietly serving stale entity counts.
     let entity_count_service = running_chain_listener.as_ref().map(|(cl_conf, endpoint)| {
@@ -606,6 +624,7 @@ pub async fn main() -> anyhow::Result<()> {
             unresponsive_breaker,
             dips_accepting_cache: dips_accepting_cache.clone(),
             concurrency: conf.worker_concurrency,
+            new_key_grace,
             subgraph_indexing_agreements_events_emitter:
                 subgraph_indexing_agreements_events_emitter.clone(),
         };

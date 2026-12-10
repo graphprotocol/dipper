@@ -3,11 +3,13 @@ use dipper_pgregistry::rejection_reason;
 use dipper_rpc::indexer::indexer_client::rpc::{Outcome, RejectReason};
 use serde_with::serde_as;
 use thegraph_core::{DeploymentId, alloy::primitives::ChainId};
+use time::OffsetDateTime;
 use url::Url;
 
 use crate::{
     config::DEFAULT_MAX_CANDIDATES,
     indexer_rpc_client::{DIPS_GRPC_PORT, DipsError, IndexerClient},
+    new_key_grace::NewKeyGrace,
     registry::{
         AgreementRegistry, IndexingAgreementStatus, IndexingRequestRegistry,
         PendingCancellationRegistry,
@@ -22,6 +24,8 @@ pub struct Ctx<R, W, C> {
     pub registry: R,
     pub queue: W,
     pub indexer_client: C,
+    /// Until when an indexer that refuses dipper's key may only not have learned of it yet.
+    pub new_key_grace: NewKeyGrace,
 }
 
 /// Send an indexing agreement proposal to the indexer.
@@ -175,6 +179,13 @@ where
                             rejection_reason::UNSUPPORTED_METADATA_VERSION
                         }
                         RejectReason::InvalidSignature => rejection_reason::INVALID_SIGNATURE,
+                        // An indexer learns of a newly granted key only at its next read of who
+                        // holds the role, so a refusal before then is benched only briefly.
+                        RejectReason::SenderNotTrusted
+                            if ctx.new_key_grace.covers(OffsetDateTime::now_utc()) =>
+                        {
+                            rejection_reason::SENDER_NOT_YET_TRUSTED
+                        }
                         RejectReason::SenderNotTrusted => rejection_reason::SENDER_NOT_TRUSTED,
                         RejectReason::CapacityExceeded => rejection_reason::CAPACITY_EXCEEDED,
                         RejectReason::ManifestTooLarge => rejection_reason::MANIFEST_TOO_LARGE,
@@ -790,6 +801,7 @@ mod tests {
         Accept,
         Reject,
         RejectPriceTooLow,
+        RejectSenderNotTrusted,
         RejectInvalidSignature,
         RejectUnknownReason,
         NoOutcome,
@@ -820,6 +832,12 @@ mod tests {
         fn rejecting_price_too_low() -> Self {
             Self {
                 response: MockResponse::RejectPriceTooLow,
+            }
+        }
+
+        fn rejecting_sender_not_trusted() -> Self {
+            Self {
+                response: MockResponse::RejectSenderNotTrusted,
             }
         }
 
@@ -897,6 +915,12 @@ mod tests {
                         detail: String::new(),
                     })),
                 }),
+                MockResponse::RejectSenderNotTrusted => Ok(SubmitAgreementProposalResponse {
+                    outcome: Some(Outcome::Rejected(Rejected {
+                        reason: RejectReason::SenderNotTrusted as i32,
+                        detail: String::new(),
+                    })),
+                }),
                 MockResponse::RejectInvalidSignature => Ok(SubmitAgreementProposalResponse {
                     outcome: Some(Outcome::Rejected(Rejected {
                         reason: RejectReason::InvalidSignature as i32,
@@ -934,6 +958,11 @@ mod tests {
                 )),
             }
         }
+    }
+
+    /// A grace that ended long ago, so a refusal of dipper's key counts in full.
+    fn grace_over() -> NewKeyGrace {
+        NewKeyGrace::until(time::OffsetDateTime::UNIX_EPOCH)
     }
 
     fn make_test_agreement(
@@ -1023,6 +1052,7 @@ mod tests {
             registry: MockRegistry::new(registry_state.clone()),
             queue: MockQueue::new(queue_state.clone()),
             indexer_client: MockIndexerClient::accepting(),
+            new_key_grace: grace_over(),
         };
 
         let message = Message {
@@ -1062,6 +1092,7 @@ mod tests {
             registry: MockRegistry::new(registry_state.clone()),
             queue: MockQueue::new(queue_state.clone()),
             indexer_client: MockIndexerClient::rejecting(),
+            new_key_grace: grace_over(),
         };
 
         let message = Message {
@@ -1091,6 +1122,66 @@ mod tests {
         assert_eq!(qstate.reassess_calls[0].0, request_id);
     }
 
+    /// The reason dipper records when the indexer refuses its key as `SENDER_NOT_TRUSTED`, with
+    /// dipper's key new until `new_until`.
+    async fn recorded_sender_not_trusted(new_until: time::OffsetDateTime) -> Option<String> {
+        let agreement_id = IndexingAgreementId::from_bytes(rand::random());
+        let request_id = IndexingRequestId::new();
+        let registry_state = Arc::new(Mutex::new(MockRegistryState {
+            agreement: Some(make_test_agreement(
+                agreement_id,
+                IndexingAgreementStatus::Created,
+            )),
+            request: Some(make_test_request(request_id)),
+            ..Default::default()
+        }));
+        let queue_state = Arc::new(Mutex::new(MockQueueState::default()));
+        let ctx = Ctx {
+            registry: MockRegistry::new(registry_state.clone()),
+            queue: MockQueue::new(queue_state.clone()),
+            indexer_client: MockIndexerClient::rejecting_sender_not_trusted(),
+            new_key_grace: NewKeyGrace::until(new_until),
+        };
+        let message = Message {
+            indexer_url: "https://indexer.example.com".parse().unwrap(),
+            agreement_id,
+            indexing_request_id: request_id,
+            deployment_id: deployment_id!("QmUzRg2HHMpbgf6Q4VHKNDbtBEJnyp5JWCh2gUX9AV6jXv"),
+            deployment_chain_id: 1,
+        };
+
+        handle(ctx, &message).await.unwrap();
+
+        assert_eq!(queue_state.lock().unwrap().reassess_calls.len(), 1);
+        let state = registry_state.lock().unwrap();
+        assert_eq!(state.marked_rejected.len(), 1);
+        state.marked_rejected[0].1.clone()
+    }
+
+    #[tokio::test]
+    async fn test_sender_not_trusted_while_dippers_key_is_new_is_recorded_as_not_yet_trusted() {
+        let new_until = time::OffsetDateTime::now_utc() + time::Duration::minutes(30);
+
+        let recorded = recorded_sender_not_trusted(new_until).await;
+
+        assert_eq!(
+            recorded,
+            Some(rejection_reason::SENDER_NOT_YET_TRUSTED.to_string())
+        );
+    }
+
+    #[tokio::test]
+    async fn test_sender_not_trusted_once_dippers_key_is_known_is_recorded_as_not_trusted() {
+        let new_until = time::OffsetDateTime::now_utc() - time::Duration::minutes(1);
+
+        let recorded = recorded_sender_not_trusted(new_until).await;
+
+        assert_eq!(
+            recorded,
+            Some(rejection_reason::SENDER_NOT_TRUSTED.to_string())
+        );
+    }
+
     /// What dipper logs while an indexer rejects a proposal with `detail` as its free text.
     async fn logged_rejecting_with_detail(detail: &str) -> String {
         let agreement_id = IndexingAgreementId::from_bytes(rand::random());
@@ -1107,6 +1198,7 @@ mod tests {
             registry: MockRegistry::new(registry_state),
             queue: MockQueue::new(Arc::new(Mutex::new(MockQueueState::default()))),
             indexer_client: MockIndexerClient::rejecting_with_detail(detail),
+            new_key_grace: grace_over(),
         };
         let message = Message {
             indexer_url: "https://indexer.example.com".parse().unwrap(),
@@ -1164,6 +1256,7 @@ mod tests {
             registry: MockRegistry::new(registry_state.clone()),
             queue: MockQueue::new(queue_state.clone()),
             indexer_client: MockIndexerClient::rejecting_price_too_low(),
+            new_key_grace: grace_over(),
         };
 
         let message = Message {
@@ -1212,6 +1305,7 @@ mod tests {
             registry: MockRegistry::new(registry_state.clone()),
             queue: MockQueue::new(queue_state.clone()),
             indexer_client: MockIndexerClient::rejecting_invalid_signature(),
+            new_key_grace: grace_over(),
         };
 
         let message = Message {
@@ -1261,6 +1355,7 @@ mod tests {
             registry: MockRegistry::new(registry_state.clone()),
             queue: MockQueue::new(queue_state.clone()),
             indexer_client: MockIndexerClient::rejecting_capacity_exceeded(),
+            new_key_grace: grace_over(),
         };
 
         let message = Message {
@@ -1309,6 +1404,7 @@ mod tests {
             registry: MockRegistry::new(registry_state.clone()),
             queue: MockQueue::new(queue_state.clone()),
             indexer_client: MockIndexerClient::rejecting_unknown_reason(),
+            new_key_grace: grace_over(),
         };
 
         let message = Message {
@@ -1358,6 +1454,7 @@ mod tests {
             registry: MockRegistry::new(registry_state.clone()),
             queue: MockQueue::new(queue_state.clone()),
             indexer_client: MockIndexerClient::responding_without_outcome(),
+            new_key_grace: grace_over(),
         };
 
         let message = Message {
@@ -1407,6 +1504,7 @@ mod tests {
             registry: MockRegistry::new(registry_state.clone()),
             queue: MockQueue::new(queue_state.clone()),
             indexer_client: MockIndexerClient::failing(),
+            new_key_grace: grace_over(),
         };
 
         let message = Message {
@@ -1450,6 +1548,7 @@ mod tests {
             registry: MockRegistry::new(registry_state.clone()),
             queue: MockQueue::new(queue_state.clone()),
             indexer_client: MockIndexerClient::busy(),
+            new_key_grace: grace_over(),
         };
 
         let message = Message {
@@ -1498,6 +1597,7 @@ mod tests {
             registry: MockRegistry::new(registry_state.clone()),
             queue: MockQueue::new(queue_state.clone()),
             indexer_client: MockIndexerClient::unavailable(),
+            new_key_grace: grace_over(),
         };
 
         let message = Message {
@@ -1542,6 +1642,7 @@ mod tests {
             queue: MockQueue::new(queue_state.clone()),
             // This would reject, but should never be called
             indexer_client: MockIndexerClient::rejecting(),
+            new_key_grace: grace_over(),
         };
 
         let message = Message {
@@ -1615,6 +1716,7 @@ mod tests {
                 indexer_client: RecordingIndexerClient {
                     sent_to: sent_to.clone(),
                 },
+                new_key_grace: grace_over(),
             };
             let message = Message {
                 indexer_url: registered.parse().unwrap(),

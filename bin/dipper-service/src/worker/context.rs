@@ -16,6 +16,7 @@ use super::{
 use crate::{
     config::{IndexingAgreementChainPrices, IndexingAgreementConfig},
     network::{provider::NetworkProviderService, service::entity_count_cache::EntityCountCache},
+    new_key_grace::NewKeyGrace,
     signing::eip712::Eip712Signer,
 };
 
@@ -131,6 +132,9 @@ pub struct Ctx<Q, R, C, I, T> {
     /// Number of concurrent worker loops to spawn (>=1). Defaults to 1.
     pub concurrency: usize,
 
+    /// Until when an indexer that refuses dipper's key may only not have learned of it yet.
+    pub new_key_grace: NewKeyGrace,
+
     /// Subgraph Indexing Agreements Event emitter for sending indexing agreement events downstream
     pub subgraph_indexing_agreements_events_emitter:
         Arc<dyn SubgraphIndexingAgreementEventsProducer>,
@@ -198,6 +202,9 @@ pub(super) struct InnerCtx<R, W, C, I, T> {
     /// See `Ctx::dips_accepting_cache`.
     pub dips_accepting_cache: DipsAcceptingCache,
 
+    /// See `Ctx::new_key_grace`.
+    pub new_key_grace: NewKeyGrace,
+
     /// See: `Ctx::subgraph_indexing_agreements_events_emitter`
     pub subgraph_indexing_agreements_events_emitter:
         Arc<dyn SubgraphIndexingAgreementEventsProducer>,
@@ -229,6 +236,7 @@ impl_from_state!(SendIndexingAgreementProposalCtx<R, W, C> {
     registry,
     queue: worker,
     indexer_client: client,
+    new_key_grace,
 });
 
 impl_from_state!(CancelRejectedAgreementOnChainCtx<R, T> {
