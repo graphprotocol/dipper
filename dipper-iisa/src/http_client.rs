@@ -103,6 +103,14 @@ struct SelectionRequest {
     /// Expected DIPs fees per indexer in GRT per 28 days from accepted agreements
     #[serde(skip_serializing_if = "Option::is_none")]
     optimistic_dips_fees: Option<HashMap<String, f64>>,
+
+    /// Entities in the newest claim on the deployment
+    #[serde(skip_serializing_if = "Option::is_none")]
+    latest_entity_count: Option<u64>,
+
+    /// The cap in every agreement's terms, in GRT per 30 days
+    #[serde(skip_serializing_if = "Option::is_none")]
+    max_agreement_grt_per_30_days: Option<f64>,
 }
 
 /// Response from the /select-indexers endpoint.
@@ -507,6 +515,8 @@ impl CandidateSelection for HttpIisaClient {
             max_grt_per_billion_entities_per_30_days: context
                 .max_grt_per_billion_entities_per_30_days,
             optimistic_dips_fees: Self::format_optimistic_dips_fees(context),
+            latest_entity_count: context.latest_entity_count,
+            max_agreement_grt_per_30_days: context.max_agreement_grt_per_30_days,
         };
 
         let url = format!("{}select-indexers", self.endpoint);
@@ -876,6 +886,34 @@ mod tests {
 
     fn parsed(body: &[u8]) -> serde_json::Value {
         serde_json::from_slice(body).unwrap()
+    }
+
+    /// IISA falls back to a cruder fee estimate when either number is missing, so neither may
+    /// arrive as a null or a 0 when dipper has no value for it.
+    #[tokio::test]
+    async fn a_selection_request_carries_the_entity_count_and_agreement_cap_only_when_known() {
+        let deployment = numbered_deployment(0);
+        let known = SelectionContext {
+            latest_entity_count: Some(5_000_000),
+            max_agreement_grt_per_30_days: Some(1_000.0),
+            ..Default::default()
+        };
+
+        let sent = parsed(&selection_request_body(deployment, &known).await);
+        let unknown =
+            parsed(&selection_request_body(deployment, &SelectionContext::default()).await);
+
+        assert_eq!(sent["latest_entity_count"], serde_json::json!(5_000_000));
+        assert_eq!(
+            sent["max_agreement_grt_per_30_days"],
+            serde_json::json!(1_000.0)
+        );
+        for field in ["latest_entity_count", "max_agreement_grt_per_30_days"] {
+            assert!(
+                unknown.get(field).is_none(),
+                "{field} sent unset: {unknown}"
+            );
+        }
     }
 
     /// IISA reads only the declines for the deployment it is selecting for, so declines on other

@@ -57,6 +57,14 @@ pub struct SelectionContext {
     /// adds them to, so `stake_to_fees` can tell indexers apart before their first payment
     /// claim. Each agreement counts its base rate plus its entity rate, held to its cap.
     pub optimistic_dips_fees: HashMap<IndexerId, f64>,
+
+    /// Entities in the newest claim any indexer made on this deployment, `None` until one has
+    /// been paid there. IISA prices a candidate not yet in the group from it.
+    pub latest_entity_count: Option<u64>,
+
+    /// The cap dipper writes into every agreement's terms, in GRT per 30 days. IISA holds a
+    /// candidate's estimated fee to it, as the contract holds each payment.
+    pub max_agreement_grt_per_30_days: Option<f64>,
 }
 
 /// The most Dipper will pay, so IISA can drop indexers asking more. Named fields keep
