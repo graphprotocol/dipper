@@ -100,7 +100,7 @@ struct SelectionRequest {
     #[serde(skip_serializing_if = "Option::is_none")]
     max_grt_per_billion_entities_per_30_days: Option<f64>,
 
-    /// Expected DIPs fees per indexer in GRT per 30 days from accepted agreements
+    /// Expected DIPs fees per indexer in GRT per 28 days from accepted agreements
     #[serde(skip_serializing_if = "Option::is_none")]
     optimistic_dips_fees: Option<HashMap<String, f64>>,
 }
