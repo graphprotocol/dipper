@@ -213,6 +213,11 @@ pub trait AgreementRegistry {
     /// row, 6 hours after the 2nd, 1 day after each later one.
     async fn get_indexers_benched_for_not_trusting_dipper(&self) -> RegistryResult<Vec<IndexerId>>;
 
+    /// Get the indexers benched on every subgraph and chain because their DIPs server was too busy
+    /// to take an offer: from the latest such answer, 5 minutes after the 1st busy attempt in a
+    /// row, 30 after the 2nd, 2 hours after the 3rd, 1 day after each later one.
+    async fn get_indexers_benched_for_being_busy(&self) -> RegistryResult<Vec<IndexerId>>;
+
     /// Get all agreements by associated indexing request ID.
     async fn get_indexing_agreements_by_indexing_request_id(
         &self,

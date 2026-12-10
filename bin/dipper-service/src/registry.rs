@@ -406,6 +406,10 @@ impl AgreementRegistry for RegistryProvider {
             .await?)
     }
 
+    async fn get_indexers_benched_for_being_busy(&self) -> RegistryResult<Vec<IndexerId>> {
+        Ok(self.inner.get_indexers_benched_for_being_busy().await?)
+    }
+
     async fn get_indexing_agreements_by_indexing_request_id(
         &self,
         request_id: &IndexingRequestId,

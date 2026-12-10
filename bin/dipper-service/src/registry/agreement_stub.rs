@@ -94,6 +94,10 @@ pub trait StubAgreementRegistry: Send + Sync {
         unimplemented!("get_indexers_benched_for_not_trusting_dipper")
     }
 
+    async fn get_indexers_benched_for_being_busy(&self) -> Result<Vec<IndexerId>> {
+        unimplemented!("get_indexers_benched_for_being_busy")
+    }
+
     async fn get_indexing_agreements_by_indexing_request_id(
         &self,
         _request_id: &IndexingRequestId,
@@ -445,6 +449,10 @@ impl<T: StubAgreementRegistry> AgreementRegistry for T {
 
     async fn get_indexers_benched_for_not_trusting_dipper(&self) -> Result<Vec<IndexerId>> {
         StubAgreementRegistry::get_indexers_benched_for_not_trusting_dipper(self).await
+    }
+
+    async fn get_indexers_benched_for_being_busy(&self) -> Result<Vec<IndexerId>> {
+        StubAgreementRegistry::get_indexers_benched_for_being_busy(self).await
     }
 
     async fn get_indexing_agreements_by_indexing_request_id(

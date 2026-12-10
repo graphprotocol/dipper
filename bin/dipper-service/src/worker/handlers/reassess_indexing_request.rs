@@ -1194,6 +1194,8 @@ mod lifecycle_event_tests {
         offered: usize,
         /// Indexers reported as benched for not trusting dipper's key.
         untrusting: Vec<IndexerId>,
+        /// Indexers reported as benched for being too busy to take offers.
+        busy: Vec<IndexerId>,
         /// The stored request the job reads its target from.
         request: Option<IndexingRequest>,
         /// Agreements on the deployment that hold no slot of the request, such as one dipper is
@@ -1346,6 +1348,9 @@ mod lifecycle_event_tests {
             &self,
         ) -> RegistryResult<Vec<IndexerId>> {
             Ok(self.untrusting.clone())
+        }
+        async fn get_indexers_benched_for_being_busy(&self) -> RegistryResult<Vec<IndexerId>> {
+            Ok(self.busy.clone())
         }
         async fn count_created_agreements_by_indexer(
             &self,
@@ -1899,6 +1904,7 @@ mod lifecycle_event_tests {
         let unresponsive = indexer_id(0x74);
         let declined_elsewhere = indexer_id(0x75);
         let untrusting = indexer_id(0x76);
+        let busy = indexer_id(0x77);
         let elsewhere = |n: u32| -> DeploymentId { format!("0x{n:064x}").parse().unwrap() };
         let mut declined: HashMap<DeploymentId, Vec<IndexerId>> = (1..=1_000)
             .map(|n| (elsewhere(n), vec![declined_elsewhere]))
@@ -1949,6 +1955,7 @@ mod lifecycle_event_tests {
                 withheld: vec![stopped_accepting],
                 offered: 10,
                 untrusting: vec![untrusting],
+                busy: vec![busy],
                 unresponsive: vec![unresponsive],
                 ..Default::default()
             },
@@ -1980,6 +1987,7 @@ mod lifecycle_event_tests {
                     hex(cancelling),
                     hex(stopped_accepting),
                     hex(untrusting),
+                    hex(busy),
                     hex(unresponsive),
                 ]
             })
@@ -2005,6 +2013,41 @@ mod lifecycle_event_tests {
                     IndexingAgreementStatus::AcceptedOnChain,
                 )],
                 untrusting: vec![member, outsider],
+                ..Default::default()
+            },
+            iisa,
+            MockQueue::default(),
+            MockChainClient::default(),
+            CapturingEventsProducer::new(),
+            indexer_urls::Snapshot::new(),
+        );
+
+        run(ctx, 1).await.expect("handler ok");
+
+        let contexts = contexts.lock().unwrap();
+        assert_eq!(contexts.len(), 1, "IISA asked once: {contexts:?}");
+        assert_eq!(contexts[0].existing_indexers, vec![member]);
+        assert!(contexts[0].indexer_denylist.is_empty());
+        let declined: Vec<_> = contexts[0].declined_indexers.values().flatten().collect();
+        assert_eq!(declined, vec![&member, &outsider]);
+    }
+
+    #[tokio::test]
+    async fn sends_indexers_too_busy_for_offers_as_declined_not_denylisted() {
+        // The request limit covers the indexer's whole DIPs server, so one benched for being too busy
+        // elsewhere is kept from a new offer here too, but only from new offers: a member may still
+        // serve its own.
+        let member = indexer_id(0x64);
+        let outsider = indexer_id(0x65);
+        let iisa = MockIisa::default();
+        let contexts = Arc::clone(&iisa.contexts);
+        let ctx = build_ctx(
+            MockRegistry {
+                active_agreements: vec![agreement(
+                    member,
+                    IndexingAgreementStatus::AcceptedOnChain,
+                )],
+                busy: vec![member, outsider],
                 ..Default::default()
             },
             iisa,
