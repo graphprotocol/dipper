@@ -4144,6 +4144,307 @@ async fn get_declined_indexers_sender_not_trusted_excluded_after_1_day() {
     );
 }
 
+// =============================================================================
+// get_indexers_benched_for_not_trusting_dipper tests
+// =============================================================================
+
+/// The indexers whose answers these tests record. Fixture 0003 has no agreement for either.
+const UNTRUSTING: IndexerId = indexer_id!("8888888888888888888888888888888888888888");
+const OTHER_UNTRUSTING: IndexerId = indexer_id!("9999999999999999999999999999999999999999");
+
+/// Subgraphs from fixture 0003, for offers to several subgraphs in 1 round.
+const SUBGRAPHS: [&str; 3] = [
+    "QmAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA1a",
+    "QmBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB2b",
+    "QmCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC3c",
+];
+
+/// Record an offer to `indexer` on `subgraph`, made a second before `mins_ago` and answered
+/// `mins_ago` with `status` and `reason`, with an offer transaction only if `offered_on_chain`.
+/// Copies the rest from a fixture row.
+#[expect(
+    clippy::expect_used,
+    reason = "test setup; a failure should stop the test"
+)]
+async fn record_answer(
+    db: &Pool<Postgres>,
+    indexer: IndexerId,
+    subgraph: &str,
+    status: IndexingAgreementStatus,
+    reason: Option<&str>,
+    offered_on_chain: bool,
+    mins_ago: i32,
+) {
+    sqlx::query(
+        r#"
+        INSERT INTO dipper_reg_indexing_agreements
+            (id, nonce_uuid, created_at, updated_at, status, indexing_request_id, deployment_id,
+             indexer_id, indexer_url, terms, rejection_reason, offer_tx_hash)
+        SELECT
+            decode(replace(gen_random_uuid()::text, '-', ''), 'hex'),
+            gen_random_uuid(),
+            timezone('UTC', now()) - make_interval(mins => $1) - interval '1 second',
+            timezone('UTC', now()) - make_interval(mins => $1),
+            $2,
+            indexing_request_id,
+            $3,
+            $4,
+            indexer_url,
+            terms,
+            $5,
+            CASE WHEN $6 THEN offer_tx_hash END
+        FROM dipper_reg_indexing_agreements
+        WHERE id = '\xcc000000000000000000000000000001'::bytea
+        "#,
+    )
+    .bind(mins_ago)
+    .bind(status)
+    .bind(subgraph)
+    .bind(indexer.as_slice())
+    .bind(reason)
+    .bind(offered_on_chain)
+    .execute(db)
+    .await
+    .expect("Failed to record the answer");
+}
+
+/// Record `indexer` refusing an offer on `subgraph` as `SENDER_NOT_TRUSTED` `mins_ago`.
+async fn record_untrusted(db: &Pool<Postgres>, indexer: IndexerId, subgraph: &str, mins_ago: i32) {
+    record_answer(
+        db,
+        indexer,
+        subgraph,
+        IndexingAgreementStatus::Rejected,
+        Some("SENDER_NOT_TRUSTED"),
+        false,
+        mins_ago,
+    )
+    .await;
+}
+
+/// The indexers benched for not trusting dipper's key, in address order.
+#[expect(
+    clippy::expect_used,
+    reason = "test helper; a failure should stop the test"
+)]
+async fn benched_for_not_trusting(db: &Pool<Postgres>) -> Vec<IndexerId> {
+    let mut benched = PgRegistry::new(db.clone())
+        .get_indexers_benched_for_not_trusting_dipper()
+        .await
+        .expect("Failed to get the indexers benched for not trusting dipper");
+    benched.sort();
+    benched
+}
+
+#[tokio::test]
+async fn a_1st_untrusted_refusal_benches_the_indexer_for_1_hour() {
+    //* Given
+    let (db, _temp_db) = registry_with_retired_fixture().await;
+    record_untrusted(&db, UNTRUSTING, SUBGRAPHS[0], 50).await;
+    record_untrusted(&db, OTHER_UNTRUSTING, SUBGRAPHS[0], 70).await;
+
+    //* When
+    let benched = benched_for_not_trusting(&db).await;
+
+    //* Then
+    assert_eq!(
+        benched,
+        vec![UNTRUSTING],
+        "benched at 50 minutes, not at 70"
+    );
+}
+
+#[tokio::test]
+async fn a_2nd_attempt_refused_benches_the_indexer_for_6_hours() {
+    //* Given
+    let (db, _temp_db) = registry_with_retired_fixture().await;
+    // 5 hours after the 2nd attempt.
+    record_untrusted(&db, UNTRUSTING, SUBGRAPHS[0], 420).await;
+    record_untrusted(&db, UNTRUSTING, SUBGRAPHS[1], 300).await;
+    // 6 hours and 20 minutes after the 2nd attempt.
+    record_untrusted(&db, OTHER_UNTRUSTING, SUBGRAPHS[0], 500).await;
+    record_untrusted(&db, OTHER_UNTRUSTING, SUBGRAPHS[1], 380).await;
+
+    //* When
+    let benched = benched_for_not_trusting(&db).await;
+
+    //* Then
+    assert_eq!(benched, vec![UNTRUSTING]);
+}
+
+#[tokio::test]
+async fn a_3rd_attempt_refused_benches_the_indexer_for_1_day_and_no_longer() {
+    //* Given
+    let (db, _temp_db) = registry_with_retired_fixture().await;
+    // 23 hours after the 3rd attempt.
+    for (subgraph, mins_ago) in SUBGRAPHS.into_iter().zip([2_000, 1_800, 1_380]) {
+        record_untrusted(&db, UNTRUSTING, subgraph, mins_ago).await;
+    }
+    // 25 hours after the 4th attempt.
+    for (subgraph, mins_ago) in SUBGRAPHS.into_iter().zip([2_400, 2_000, 1_800]) {
+        record_untrusted(&db, OTHER_UNTRUSTING, subgraph, mins_ago).await;
+    }
+    record_untrusted(&db, OTHER_UNTRUSTING, SUBGRAPHS[0], 1_500).await;
+
+    //* When
+    let benched = benched_for_not_trusting(&db).await;
+
+    //* Then
+    assert_eq!(benched, vec![UNTRUSTING]);
+}
+
+/// 1 round of offers reaches an indexer for many subgraphs at once, and it refuses each. A refusal
+/// within 30 minutes of the one before it is the same attempt, even once the round has run longer.
+#[tokio::test]
+async fn refusals_within_30_minutes_of_each_other_are_1_attempt() {
+    //* Given
+    let (db, _temp_db) = registry_with_retired_fixture().await;
+    // 1 attempt spread over 40 minutes, so its 1-hour bench is over.
+    for (subgraph, mins_ago) in SUBGRAPHS.into_iter().zip([120, 100, 80]) {
+        record_untrusted(&db, UNTRUSTING, subgraph, mins_ago).await;
+    }
+    // 2 attempts 35 minutes apart, so still benched for the 2nd.
+    record_untrusted(&db, OTHER_UNTRUSTING, SUBGRAPHS[0], 115).await;
+    record_untrusted(&db, OTHER_UNTRUSTING, SUBGRAPHS[1], 80).await;
+
+    //* When
+    let benched = benched_for_not_trusting(&db).await;
+
+    //* Then
+    assert_eq!(benched, vec![OTHER_UNTRUSTING]);
+}
+
+#[tokio::test]
+async fn untrusted_refusals_over_7_days_ago_do_not_count() {
+    //* Given
+    let (db, _temp_db) = registry_with_retired_fixture().await;
+    record_untrusted(&db, UNTRUSTING, SUBGRAPHS[0], 8 * 24 * 60).await;
+    record_untrusted(&db, UNTRUSTING, SUBGRAPHS[1], 7 * 24 * 60 + 60).await;
+    // Only this one counts, so it earns the 1-hour bench, which is over.
+    record_untrusted(&db, UNTRUSTING, SUBGRAPHS[2], 90).await;
+
+    //* When
+    let benched = benched_for_not_trusting(&db).await;
+
+    //* Then
+    assert!(benched.is_empty(), "{benched:?}");
+}
+
+/// Each indexer is refused in 3 attempts, gives another answer, and is refused once more 90
+/// minutes ago: benched for a day as a 4th attempt, or not at all as a 1st.
+async fn record_streak_around(
+    db: &Pool<Postgres>,
+    indexer: IndexerId,
+    status: IndexingAgreementStatus,
+    reason: Option<&str>,
+    offered_on_chain: bool,
+) {
+    for (subgraph, mins_ago) in SUBGRAPHS.into_iter().zip([2_000, 1_800, 600]) {
+        record_untrusted(db, indexer, subgraph, mins_ago).await;
+    }
+    record_answer(
+        db,
+        indexer,
+        SUBGRAPHS[0],
+        status,
+        reason,
+        offered_on_chain,
+        500,
+    )
+    .await;
+    record_untrusted(db, indexer, SUBGRAPHS[1], 90).await;
+}
+
+#[tokio::test]
+async fn an_acceptance_ends_the_untrusted_streak() {
+    //* Given
+    let (db, _temp_db) = registry_with_retired_fixture().await;
+    // Accepted off-chain, so dipper put the offer on chain, where it is still open.
+    record_streak_around(
+        &db,
+        UNTRUSTING,
+        IndexingAgreementStatus::Created,
+        None,
+        true,
+    )
+    .await;
+    // Accepted on-chain, with no offer transaction on record.
+    record_streak_around(
+        &db,
+        OTHER_UNTRUSTING,
+        IndexingAgreementStatus::AcceptedOnChain,
+        None,
+        false,
+    )
+    .await;
+    sqlx::query(
+        "UPDATE dipper_reg_indexing_agreements \
+         SET accepted_at = EXTRACT(EPOCH FROM now())::bigint - 500 * 60 \
+         WHERE indexer_id = $1 AND status = $2",
+    )
+    .bind(OTHER_UNTRUSTING.as_slice())
+    .bind(IndexingAgreementStatus::AcceptedOnChain)
+    .execute(&db)
+    .await
+    .expect("Failed to record the acceptance");
+
+    //* When
+    let benched = benched_for_not_trusting(&db).await;
+
+    //* Then
+    assert!(benched.is_empty(), "{benched:?}");
+}
+
+#[tokio::test]
+async fn a_refusal_for_another_reason_ends_the_untrusted_streak() {
+    //* Given
+    let (db, _temp_db) = registry_with_retired_fixture().await;
+    record_streak_around(
+        &db,
+        UNTRUSTING,
+        IndexingAgreementStatus::Rejected,
+        Some("PRICE_TOO_LOW"),
+        false,
+    )
+    .await;
+
+    //* When
+    let benched = benched_for_not_trusting(&db).await;
+
+    //* Then
+    assert!(benched.is_empty(), "{benched:?}");
+}
+
+/// An offer still awaiting an answer, or one the indexer never answered, says nothing about
+/// whether it trusts dipper's key.
+#[tokio::test]
+async fn an_offer_awaiting_an_answer_or_never_answered_leaves_the_untrusted_streak() {
+    //* Given
+    let (db, _temp_db) = registry_with_retired_fixture().await;
+    record_streak_around(
+        &db,
+        UNTRUSTING,
+        IndexingAgreementStatus::Created,
+        None,
+        false,
+    )
+    .await;
+    record_streak_around(
+        &db,
+        OTHER_UNTRUSTING,
+        IndexingAgreementStatus::Unresponsive,
+        None,
+        false,
+    )
+    .await;
+
+    //* When
+    let benched = benched_for_not_trusting(&db).await;
+
+    //* Then
+    assert_eq!(benched, vec![UNTRUSTING, OTHER_UNTRUSTING]);
+}
+
 #[tokio::test]
 async fn get_declined_indexers_unspecified_included_within_1_day() {
     //* Given

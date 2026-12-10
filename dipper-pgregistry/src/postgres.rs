@@ -293,6 +293,20 @@ const NON_ACCEPTING_LOOKBACK_HOURS: i32 = 24;
 const FIRST_MISS_BENCH_DAYS: i32 = 1;
 const SECOND_MISS_BENCH_DAYS: i32 = 7;
 
+/// How long an indexer that refused an offer as `SENDER_NOT_TRUSTED` is benched on every subgraph,
+/// after its 1st attempt refused in a row, its 2nd, and its 3rd or later. An indexer can take a few
+/// minutes to trust a key dipper has just started signing with, so the 1st bench is short.
+const FIRST_UNTRUSTED_BENCH_HOURS: i32 = 1;
+const SECOND_UNTRUSTED_BENCH_HOURS: i32 = 6;
+const LATER_UNTRUSTED_BENCH_HOURS: i32 = 24;
+
+/// How far back `SENDER_NOT_TRUSTED` refusals count towards that bench.
+const UNTRUSTED_LOOKBACK_DAYS: i32 = 7;
+
+/// A `SENDER_NOT_TRUSTED` refusal this soon after the indexer's previous one is part of the same
+/// attempt: 1 round of offers can reach an indexer for many subgraphs at once, and it refuses each.
+const UNTRUSTED_ATTEMPT_MINUTES: i32 = 30;
+
 /// Statuses an on-chain cancel by dipper ends.
 const CANCEL_BY_REQUESTER_FROM: &[IndexingAgreementStatus] = &[
     IndexingAgreementStatus::Created,
@@ -1119,6 +1133,80 @@ impl PgRegistry {
             indexers: rows.into_iter().map(|(id,)| id.0).collect(),
             offered,
         })
+    }
+
+    /// Indexers benched on every subgraph and chain for refusing offers as `SENDER_NOT_TRUSTED`, as
+    /// trust covers the whole indexer: from its latest such refusal, 1 hour after its 1st attempt
+    /// refused in a row, 6 after its 2nd, 1 day after each later one. The query says what counts.
+    pub async fn get_indexers_benched_for_not_trusting_dipper(
+        &self,
+    ) -> Result<Vec<IndexerId>, Error> {
+        let rows: Vec<(PgIndexerId,)> = sqlx::query_as(
+            r#"
+            -- The refusals of the last 7 days. A row's updated_at is when its refusal was recorded,
+            -- as nothing changes it while the row stays Rejected.
+            WITH refused AS (
+                SELECT indexer_id, created_at, updated_at AS refused_at
+                FROM dipper_reg_indexing_agreements
+                WHERE status = $1
+                  AND rejection_reason = $2
+                  AND updated_at >= timezone('UTC', now()) - make_interval(days => $3)
+            ),
+            -- Each indexer's latest offer that got another answer, which ends its streak. Any other
+            -- rejection reason, or a rejection with none, is a refusal for another reason. Dipper
+            -- puts an offer on chain only once the indexer accepts it, so an offer transaction
+            -- marks an acceptance as surely as an on-chain one does. An offer still awaiting an
+            -- answer, or one the indexer never answered, is neither.
+            answered_otherwise AS (
+                SELECT a.indexer_id, max(a.created_at) AS created_at
+                FROM dipper_reg_indexing_agreements a
+                WHERE a.indexer_id IN (SELECT indexer_id FROM refused)
+                  AND COALESCE(a.rejection_reason, '') <> $2
+                  AND (a.rejection_reason IS NOT NULL
+                       OR a.status = $1
+                       OR a.offer_tx_hash IS NOT NULL
+                       OR a.accepted_at IS NOT NULL)
+                GROUP BY a.indexer_id
+            ),
+            -- The refusals of offers made since then, each beside the refusal before it.
+            streaks AS (
+                SELECT r.indexer_id, r.refused_at,
+                       lag(r.refused_at) OVER (
+                           PARTITION BY r.indexer_id ORDER BY r.refused_at
+                       ) AS previous_at
+                FROM refused r
+                LEFT JOIN answered_otherwise o ON o.indexer_id = r.indexer_id
+                WHERE o.created_at IS NULL OR r.created_at > o.created_at
+            ),
+            -- 1 round of offers can reach an indexer for many subgraphs at once, and it refuses each,
+            -- so only a refusal over 30 minutes after the one before it starts a new attempt.
+            attempts AS (
+                SELECT indexer_id, max(refused_at) AS last_refused_at,
+                       count(*) FILTER (
+                           WHERE previous_at IS NULL
+                              OR refused_at > previous_at + make_interval(mins => $4)
+                       ) AS attempt_count
+                FROM streaks
+                GROUP BY indexer_id
+            )
+            SELECT indexer_id
+            FROM attempts
+            WHERE last_refused_at >= timezone('UTC', now()) - make_interval(
+                hours => CASE attempt_count WHEN 1 THEN $5 WHEN 2 THEN $6 ELSE $7 END
+            )
+            "#,
+        )
+        .bind(IndexingAgreementStatus::Rejected)
+        .bind(crate::rejection_reason::SENDER_NOT_TRUSTED)
+        .bind(UNTRUSTED_LOOKBACK_DAYS)
+        .bind(UNTRUSTED_ATTEMPT_MINUTES)
+        .bind(FIRST_UNTRUSTED_BENCH_HOURS)
+        .bind(SECOND_UNTRUSTED_BENCH_HOURS)
+        .bind(LATER_UNTRUSTED_BENCH_HOURS)
+        .fetch_all(&self.pool)
+        .await?;
+
+        Ok(rows.into_iter().map(|(id,)| id.0).collect())
     }
 
     pub async fn get_indexing_agreements_by_indexing_request_id(
