@@ -20,10 +20,6 @@ reason = "jsonwebtoken is only reachable through alloy's Google Cloud signer, wh
 id = "RUSTSEC-2026-0459"
 reason = "libsqlite3-sys is only reachable through sqlx's SQLite driver. Dipper uses Postgres and does not build it."
 
-[[IgnoredVulns]]
-id = "RUSTSEC-2023-0071"
-reason = "rsa is only reachable through sqlx's MySQL driver. Dipper uses Postgres and does not build it."
-
 # Built, with no fixed release dipper can take until the libraries that pull them in move on.
 # These 3 are real flaws in code dipper runs, so each entry lapses on the date given and the
 # scan fails again until someone reads it afresh and either removes it or moves the date.
