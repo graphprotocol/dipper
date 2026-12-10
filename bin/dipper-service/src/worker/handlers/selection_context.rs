@@ -149,6 +149,7 @@ where
             priced_from_borrowed_claim = priced.borrowed_claim,
             priced_at_cap = priced.at_cap,
             held_to_cap = priced.held_to_cap,
+            zero_cap = priced.zero_cap,
             "computed optimistic DIPs fees for IISA"
         );
     }
@@ -163,6 +164,8 @@ struct PricedAgreements {
     borrowed_claim: usize,
     at_cap: usize,
     held_to_cap: usize,
+    /// Agreements whose cap is 0, which the contract pays nothing on, so they count as 0.
+    zero_cap: usize,
 }
 
 /// Sum each indexer's agreement fee rates, converted to GRT per 28 days. An agreement's entities
@@ -176,6 +179,9 @@ fn sum_fee_rates(
     let mut priced = PricedAgreements::default();
     for rate in rates {
         let cap = rate.max_tokens_per_second;
+        if cap == 0.0 {
+            priced.zero_cap += 1;
+        }
         let claim = if let Some(own) = claims.of(rate.indexer_id, rate.deployment_id) {
             priced.own_claim += 1;
             Some(own)
@@ -604,6 +610,32 @@ mod tests {
                 borrowed_claim: 1,
                 at_cap: 0,
                 held_to_cap: 2,
+                zero_cap: 0,
+            }
+        );
+    }
+
+    #[test]
+    fn test_sum_fee_rates_counts_an_agreement_with_a_cap_of_0_as_0() {
+        let rates = vec![
+            fee_rate(indexer('a'), deployment(1), 1e18, 1e15, 0.0),
+            fee_rate(indexer('a'), deployment(2), 1e18, 1e15, 0.0),
+            fee_rate(indexer('b'), deployment(1), 1e18, 1e15, 1e19),
+        ];
+        let claims = claims(&[(indexer('a'), deployment(1), 1000, 100)]);
+
+        let (fees, priced) = sum_fee_rates(&rates, &claims);
+
+        assert_eq!(fees[&indexer('a')], 0.0);
+        assert_grt(fees[&indexer('b')], 2.0 * GRT_PER_28D);
+        assert_eq!(
+            priced,
+            PricedAgreements {
+                own_claim: 1,
+                borrowed_claim: 1,
+                at_cap: 1,
+                held_to_cap: 1,
+                zero_cap: 2,
             }
         );
     }
