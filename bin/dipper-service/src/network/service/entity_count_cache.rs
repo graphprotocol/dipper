@@ -154,41 +154,53 @@ async fn run(
     }
 }
 
-#[expect(
-    clippy::cognitive_complexity,
-    reason = "predates this lint; fix when next touched"
-)]
 async fn refresh_cache(cache: &EntityCountCache, endpoint: &Url, api_key: Option<&str>) {
     tracing::debug!("refreshing entity count cache");
 
-    let counts = fetch_all_entity_counts(endpoint, api_key).await;
-
-    if counts.is_empty() {
-        let stale_count = cache.read().await.len();
-        if stale_count > 0 {
-            tracing::warn!(
-                stale_entries = stale_count,
-                "entity count cache refresh returned empty, retaining stale data"
-            );
+    let counts = match fetch_all_entity_counts(endpoint, api_key).await {
+        Ok(counts) if !counts.is_empty() => counts,
+        outcome => {
+            let kept_entries = cache.read().await.len();
+            match outcome.err() {
+                Some(err) => warn_refresh_failed(&err, kept_entries),
+                None => warn_refresh_empty(kept_entries),
+            }
+            return;
         }
-        return;
-    }
+    };
 
     let count = counts.len();
     let claims = Claims::new(counts);
-    let mut guard = cache.write().await;
-    *guard = claims;
-    drop(guard);
+    *cache.write().await = claims;
 
     tracing::info!(entries = count, "entity count cache refreshed");
 }
 
-/// Fetch all IndexerDeploymentLatest entities from the subgraph with
-/// cursor-based pagination.
+fn warn_refresh_failed(err: &anyhow::Error, kept_entries: usize) {
+    tracing::warn!(
+        event = "entity_count_refresh_failed",
+        error = %err,
+        kept_entries,
+        "entity count cache refresh failed; keeping the previous claims until the next refresh, \
+         so fee estimates for IISA may use claims an interval old"
+    );
+}
+
+fn warn_refresh_empty(kept_entries: usize) {
+    if kept_entries > 0 {
+        tracing::warn!(
+            stale_entries = kept_entries,
+            "entity count cache refresh returned empty, retaining stale data"
+        );
+    }
+}
+
+/// Fetch all IndexerDeploymentLatest entities from the subgraph with cursor-based pagination,
+/// failing if any page fails, so a refresh never replaces the cache with part of the claims.
 async fn fetch_all_entity_counts(
     endpoint: &Url,
     api_key: Option<&str>,
-) -> HashMap<EntityCountKey, Claim> {
+) -> anyhow::Result<HashMap<EntityCountKey, Claim>> {
     let mut result = HashMap::new();
     let mut last_id = String::new();
     let client = reqwest::Client::builder()
@@ -197,19 +209,12 @@ async fn fetch_all_entity_counts(
         .unwrap_or_default();
 
     loop {
-        let json = match fetch_page(&client, endpoint, api_key, &last_id).await {
-            Ok(json) => json,
-            Err(err) => {
-                tracing::warn!(error = %err, "failed to fetch entity counts page");
-                return result;
-            }
-        };
-
-        let Some(data) = json.data else {
-            if let Some(errors) = json.errors {
-                tracing::warn!(errors = ?errors, "subgraph errors in entity count page");
-            }
-            return result;
+        let page = fetch_page(&client, endpoint, api_key, &last_id).await?;
+        let Some(data) = page.data else {
+            anyhow::bail!(
+                "entity counts page came back with no data, errors: {:?}",
+                page.errors.unwrap_or_default()
+            );
         };
 
         let page_size = data.indexer_deployment_latests.len();
@@ -228,7 +233,7 @@ async fn fetch_all_entity_counts(
         }
     }
 
-    result
+    Ok(result)
 }
 
 /// Fetch the page of entity counts after `last_id`, failing on a refused request (such as a
@@ -485,6 +490,96 @@ mod tests {
             .expect("a request carrying the key is answered");
 
         assert!(page.data.is_some());
+    }
+
+    /// A subgraph whose first page is full, so the refresh asks for a second, answered by `second`.
+    async fn subgraph_with_second_page(second: wiremock::ResponseTemplate) -> wiremock::MockServer {
+        use wiremock::matchers::{body_partial_json, method};
+
+        let server = wiremock::MockServer::start().await;
+        let entries: Vec<_> = (0..1000u32)
+            .map(|n| {
+                serde_json::json!({
+                    "id": format!("{n:04}"),
+                    "indexer": format!("0x{n:040x}"),
+                    "subgraphDeploymentId": format!("0x{:064x}", 1),
+                    "entities": "10",
+                    "blockNumber": "1",
+                    "blockTimestamp": "1",
+                })
+            })
+            .collect();
+        wiremock::Mock::given(method("POST"))
+            .and(body_partial_json(
+                serde_json::json!({ "variables": { "lastId": "" } }),
+            ))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "data": { "indexerDeploymentLatests": entries }
+                })),
+            )
+            .mount(&server)
+            .await;
+        wiremock::Mock::given(method("POST"))
+            .and(body_partial_json(
+                serde_json::json!({ "variables": { "lastId": "0999" } }),
+            ))
+            .respond_with(second)
+            .expect(1)
+            .mount(&server)
+            .await;
+        server
+    }
+
+    #[tokio::test]
+    async fn test_a_page_failing_partway_through_a_refresh_keeps_the_previous_cache() {
+        let key: EntityCountKey = (
+            "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+                .parse()
+                .unwrap(),
+            format!("0x{:064x}", 2).parse().unwrap(),
+        );
+        let previous = Claim {
+            entities: 7,
+            block_timestamp: 1,
+            block_number: 1,
+        };
+        let refused = wiremock::ResponseTemplate::new(429);
+        let no_data = wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "errors": [{ "message": "indexing error" }]
+        }));
+
+        for (case, second) in [("refused", refused), ("no data", no_data)] {
+            let server = subgraph_with_second_page(second).await;
+            let cache = new_cache();
+            *cache.write().await = Claims::new(HashMap::from([(key, previous)]));
+
+            refresh_cache(&cache, &server.uri().parse().unwrap(), None).await;
+
+            let claims = cache.read().await;
+            assert_eq!(claims.len(), 1, "{case}");
+            assert_eq!(claims.of(key.0, key.1), Some(&previous), "{case}");
+        }
+    }
+
+    #[tokio::test]
+    async fn test_a_refresh_reads_every_page() {
+        let second = wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "data": { "indexerDeploymentLatests": [{
+                "id": "1000",
+                "indexer": format!("0x{:040x}", 1000),
+                "subgraphDeploymentId": format!("0x{:064x}", 1),
+                "entities": "10",
+                "blockNumber": "1",
+                "blockTimestamp": "1",
+            }] }
+        }));
+        let server = subgraph_with_second_page(second).await;
+        let cache = new_cache();
+
+        refresh_cache(&cache, &server.uri().parse().unwrap(), None).await;
+
+        assert_eq!(cache.read().await.len(), 1001);
     }
 
     #[tokio::test]
