@@ -301,10 +301,6 @@ const FIRST_UNTRUSTED_BENCH_HOURS: i32 = 1;
 const SECOND_UNTRUSTED_BENCH_HOURS: i32 = 6;
 const LATER_UNTRUSTED_BENCH_HOURS: i32 = 24;
 
-/// A `SENDER_NOT_TRUSTED` refusal this soon after the indexer's previous one is part of the same
-/// attempt: 1 round of offers can reach an indexer for many subgraphs at once, and it refuses each.
-const UNTRUSTED_ATTEMPT_MINUTES: i32 = 30;
-
 /// How far back refusals count towards a bench that grows with the attempts refused in a row.
 const REFUSAL_STREAK_LOOKBACK_DAYS: i32 = 7;
 
@@ -317,10 +313,8 @@ struct RefusalBench {
     leave_running: &'static [&'static str],
     /// Whether a rejection with no reason ends a streak.
     no_reason_ends: bool,
-    /// A refusal at most this many minutes after the one before it is the same attempt.
-    attempt_minutes: i32,
     /// The bench in minutes after the 1st attempt in a row, the 2nd and so on. The last step holds
-    /// for every later attempt.
+    /// for every later attempt. A refusal while the bench runs joins the attempt and extends it.
     ladder_minutes: &'static [i32],
 }
 
@@ -335,7 +329,6 @@ const UNTRUSTED_BENCH: RefusalBench = RefusalBench {
         rejection_reason::INDEXER_BUSY,
     ],
     no_reason_ends: false,
-    attempt_minutes: UNTRUSTED_ATTEMPT_MINUTES,
     ladder_minutes: &[
         FIRST_UNTRUSTED_BENCH_HOURS * 60,
         SECOND_UNTRUSTED_BENCH_HOURS * 60,
@@ -348,16 +341,11 @@ const UNTRUSTED_BENCH: RefusalBench = RefusalBench {
 /// indexer is usually overloaded only briefly, so the 1st bench is short.
 const BUSY_BENCH_MINUTES: [i32; 4] = [5, 30, 120, 1_440];
 
-/// A busy answer this soon after the indexer's previous one is part of the same attempt. It is
-/// short because the 1st bench is only 5 minutes.
-const BUSY_ATTEMPT_MINUTES: i32 = 2;
-
 const BUSY_BENCH: RefusalBench = RefusalBench {
     reason: rejection_reason::INDEXER_BUSY,
     // Any other answer, a refusal with no reason included, shows the indexer had room for it.
     leave_running: &[],
     no_reason_ends: true,
-    attempt_minutes: BUSY_ATTEMPT_MINUTES,
     ladder_minutes: &BUSY_BENCH_MINUTES,
 };
 
@@ -1218,7 +1206,7 @@ impl PgRegistry {
             r#"
             -- The refusals of the last 7 days. A row's updated_at is when its refusal was recorded,
             -- as nothing changes it while the row stays Rejected.
-            WITH refused AS (
+            WITH RECURSIVE refused AS (
                 SELECT indexer_id, created_at, updated_at AS refused_at
                 FROM dipper_reg_indexing_agreements
                 WHERE status = $1
@@ -1228,7 +1216,7 @@ impl PgRegistry {
             -- Each indexer's latest offer in the window whose answer ends its streak. Dipper puts an
             -- offer on chain only once the indexer accepts it, so an offer transaction marks an
             -- acceptance as surely as an on-chain one does. A refusal ends it unless its reason is
-            -- the bench's own or 1 that leaves a streak running ($6), or it has none and $7 is false.
+            -- the bench's own or 1 that leaves a streak running ($5), or it has none and $6 is false.
             answered_otherwise AS (
                 SELECT a.indexer_id, max(a.created_at) AS created_at
                 FROM dipper_reg_indexing_agreements a
@@ -1237,46 +1225,56 @@ impl PgRegistry {
                   AND (a.offer_tx_hash IS NOT NULL
                        OR a.accepted_at IS NOT NULL
                        OR (a.status = $1
-                           AND CASE WHEN a.rejection_reason IS NULL THEN $7
+                           AND CASE WHEN a.rejection_reason IS NULL THEN $6
                                     ELSE a.rejection_reason <> $2
-                                         AND a.rejection_reason <> ALL($6) END))
+                                         AND a.rejection_reason <> ALL($5) END))
                 GROUP BY a.indexer_id
             ),
-            -- The refusals of offers made since then, each beside the refusal before it.
-            streaks AS (
+            -- The refusals of offers made since then, numbered in order for each indexer.
+            streak AS (
                 SELECT r.indexer_id, r.refused_at,
-                       lag(r.refused_at) OVER (
+                       row_number() OVER (
                            PARTITION BY r.indexer_id ORDER BY r.refused_at
-                       ) AS previous_at
+                       ) AS n
                 FROM refused r
                 LEFT JOIN answered_otherwise o ON o.indexer_id = r.indexer_id
                 WHERE o.created_at IS NULL OR r.created_at > o.created_at
             ),
-            -- 1 round of offers can reach an indexer for many subgraphs at once, and it refuses each,
-            -- so only a refusal over $4 minutes after the one before it starts a new attempt.
-            attempts AS (
-                SELECT indexer_id, max(refused_at) AS last_refused_at,
-                       count(*) FILTER (
-                           WHERE previous_at IS NULL
-                              OR refused_at > previous_at + make_interval(mins => $4)
-                       ) AS attempt_count
-                FROM streaks
-                GROUP BY indexer_id
+            -- Each indexer's refusals in order. Offers sent before a bench began can be refused
+            -- during it, so a refusal before the bench ends, counted from the latest refusal so
+            -- far, joins the current attempt. Only one after the bench has ended starts the next.
+            walk AS (
+                SELECT indexer_id, n, refused_at AS last_refused_at, 1 AS attempt_count
+                FROM streak
+                WHERE n = 1
+                UNION ALL
+                SELECT w.indexer_id, s.n, s.refused_at,
+                       CASE WHEN s.refused_at > w.last_refused_at + make_interval(
+                                mins => ($4::int4[])[LEAST(w.attempt_count, cardinality($4::int4[]))]
+                            )
+                            THEN w.attempt_count + 1
+                            ELSE w.attempt_count
+                       END
+                FROM walk w
+                JOIN streak s ON s.indexer_id = w.indexer_id AND s.n = w.n + 1
             )
             SELECT indexer_id
-            FROM attempts
+            FROM (
+                SELECT DISTINCT ON (indexer_id) indexer_id, last_refused_at, attempt_count
+                FROM walk
+                ORDER BY indexer_id, n DESC
+            ) latest
             WHERE last_refused_at >= timezone('UTC', now()) - make_interval(
-                mins => ($5::int4[])[LEAST(attempt_count, cardinality($5::int4[]))::int4]
+                mins => ($4::int4[])[LEAST(attempt_count, cardinality($4::int4[]))]
             )
             "#,
         )
         .bind(IndexingAgreementStatus::Rejected) // $1
         .bind(bench.reason) // $2
         .bind(REFUSAL_STREAK_LOOKBACK_DAYS) // $3
-        .bind(bench.attempt_minutes) // $4
-        .bind(bench.ladder_minutes) // $5
-        .bind(bench.leave_running) // $6
-        .bind(bench.no_reason_ends) // $7
+        .bind(bench.ladder_minutes) // $4
+        .bind(bench.leave_running) // $5
+        .bind(bench.no_reason_ends) // $6
         .fetch_all(&self.pool)
         .await?;
 

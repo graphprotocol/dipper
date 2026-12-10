@@ -4275,8 +4275,8 @@ async fn a_3rd_attempt_refused_benches_the_indexer_for_1_day_and_no_longer() {
     for (subgraph, mins_ago) in SUBGRAPHS.into_iter().zip([2_000, 1_800, 1_380]) {
         record_untrusted(&db, UNTRUSTING, subgraph, mins_ago).await;
     }
-    // 25 hours after the 4th attempt.
-    for (subgraph, mins_ago) in SUBGRAPHS.into_iter().zip([2_400, 2_000, 1_800]) {
+    // 25 hours after the 4th attempt, each begun after the bench before it had ended.
+    for (subgraph, mins_ago) in SUBGRAPHS.into_iter().zip([4_000, 3_900, 3_400]) {
         record_untrusted(&db, OTHER_UNTRUSTING, subgraph, mins_ago).await;
     }
     record_untrusted(&db, OTHER_UNTRUSTING, SUBGRAPHS[0], 1_500).await;
@@ -4288,19 +4288,19 @@ async fn a_3rd_attempt_refused_benches_the_indexer_for_1_day_and_no_longer() {
     assert_eq!(benched, vec![UNTRUSTING]);
 }
 
-/// 1 round of offers reaches an indexer for many subgraphs at once, and it refuses each. A refusal
-/// within 30 minutes of the one before it is the same attempt, even once the round has run longer.
+/// Offers sent before an indexer was benched can be refused while it is. A refusal before the bench
+/// ends, counted from the latest refusal so far, joins that attempt; only a later one starts the next.
 #[tokio::test]
-async fn refusals_within_30_minutes_of_each_other_are_1_attempt() {
+async fn refusals_while_benched_join_the_attempt_and_extend_it() {
     //* Given
     let (db, _temp_db) = registry_with_retired_fixture().await;
-    // 1 attempt spread over 40 minutes, so its 1-hour bench is over.
-    for (subgraph, mins_ago) in SUBGRAPHS.into_iter().zip([120, 100, 80]) {
+    // Each refusal 50 minutes after the last, within its 1-hour bench: 1 attempt, whose bench is over.
+    for (subgraph, mins_ago) in SUBGRAPHS.into_iter().zip([170, 120, 70]) {
         record_untrusted(&db, UNTRUSTING, subgraph, mins_ago).await;
     }
-    // 2 attempts 35 minutes apart, so still benched for the 2nd.
-    record_untrusted(&db, OTHER_UNTRUSTING, SUBGRAPHS[0], 115).await;
-    record_untrusted(&db, OTHER_UNTRUSTING, SUBGRAPHS[1], 80).await;
+    // A refusal 110 minutes after the 1st, once its bench was over: a 2nd attempt, still benched.
+    record_untrusted(&db, OTHER_UNTRUSTING, SUBGRAPHS[0], 200).await;
+    record_untrusted(&db, OTHER_UNTRUSTING, SUBGRAPHS[1], 90).await;
 
     //* When
     let benched = benched_for_not_trusting(&db).await;
@@ -4326,7 +4326,7 @@ async fn untrusted_refusals_over_7_days_ago_do_not_count() {
 }
 
 /// Each indexer is refused in 3 attempts, gives another answer, and is refused once more 90
-/// minutes ago: benched for a day as a 4th attempt, or not at all as a 1st.
+/// minutes ago: benched for a day within the 3rd attempt, or not at all as a 1st.
 async fn record_streak_around(
     db: &Pool<Postgres>,
     indexer: IndexerId,
@@ -4591,8 +4591,8 @@ async fn a_4th_busy_attempt_benches_the_indexer_for_1_day_and_no_longer() {
     let (db, _temp_db) = registry_with_retired_fixture().await;
     // 23 hours after the 4th attempt.
     record_busy_attempts(&db, BUSY, &[2_000, 1_800, 1_600, 1_380]).await;
-    // 25 hours after the 5th attempt.
-    record_busy_attempts(&db, OTHER_BUSY, &[2_400, 2_200, 2_000, 1_800, 1_500]).await;
+    // 25 hours after the 5th attempt, each begun after the bench before it had ended.
+    record_busy_attempts(&db, OTHER_BUSY, &[5_000, 4_900, 4_800, 4_600, 1_500]).await;
 
     //* When
     let benched = benched_for_being_busy(&db).await;
@@ -4601,16 +4601,17 @@ async fn a_4th_busy_attempt_benches_the_indexer_for_1_day_and_no_longer() {
     assert_eq!(benched, vec![BUSY]);
 }
 
-/// 1 round of offers reaches an indexer for many subgraphs at once, and it can be too busy for
-/// each. A busy answer within 2 minutes of the one before it is the same attempt.
+/// Offers queued before an indexer's 1st busy answer are still sent while it is benched. Busy
+/// answers to them, 3 minutes apart over 9 minutes, are 1 attempt, benched until 5 minutes after
+/// the last.
 #[tokio::test]
-async fn busy_answers_within_2_minutes_of_each_other_are_1_attempt() {
+async fn busy_answers_to_offers_queued_before_the_bench_are_1_attempt() {
     //* Given
     let (db, _temp_db) = registry_with_retired_fixture().await;
-    // 1 attempt spread over 3 minutes, so its 5-minute bench is over.
-    record_busy_attempts(&db, BUSY, &[12, 11, 10, 9]).await;
-    // 2 attempts 3 minutes apart, so still benched for the 2nd.
-    record_busy_attempts(&db, OTHER_BUSY, &[12, 9]).await;
+    // The last 6 minutes ago, so the bench is over.
+    record_busy_attempts(&db, BUSY, &[15, 12, 9, 6]).await;
+    // The last 4 minutes ago, so still benched.
+    record_busy_attempts(&db, OTHER_BUSY, &[13, 10, 7, 4]).await;
 
     //* When
     let benched = benched_for_being_busy(&db).await;
@@ -4619,8 +4620,24 @@ async fn busy_answers_within_2_minutes_of_each_other_are_1_attempt() {
     assert_eq!(benched, vec![OTHER_BUSY]);
 }
 
+#[tokio::test]
+async fn a_busy_answer_after_the_bench_ends_starts_a_2nd_attempt() {
+    //* Given
+    let (db, _temp_db) = registry_with_retired_fixture().await;
+    // 10 minutes apart, after the 5-minute bench ended: a 2nd attempt, benched for 30 minutes.
+    record_busy_attempts(&db, BUSY, &[20, 10]).await;
+    // 4 minutes apart, within the bench: 1 attempt, whose bench is over.
+    record_busy_attempts(&db, OTHER_BUSY, &[20, 16]).await;
+
+    //* When
+    let benched = benched_for_being_busy(&db).await;
+
+    //* Then
+    assert_eq!(benched, vec![BUSY]);
+}
+
 /// Each indexer is busy in 4 attempts, gives another answer, and is busy once more 10 minutes ago:
-/// benched for a day as a 5th attempt, or not at all as a 1st.
+/// benched for a day within the 4th attempt, or not at all as a 1st.
 async fn record_busy_streak_around(
     db: &Pool<Postgres>,
     indexer: IndexerId,
