@@ -147,7 +147,7 @@ where
             agreement_count = rates.len(),
             priced_from_own_claim = priced.own_claim,
             priced_from_borrowed_claim = priced.borrowed_claim,
-            priced_at_cap = priced.at_cap,
+            priced_at_base_rate_only = priced.base_rate_only,
             held_to_cap = priced.held_to_cap,
             zero_cap = priced.zero_cap,
             "computed optimistic DIPs fees for IISA"
@@ -162,7 +162,7 @@ where
 struct PricedAgreements {
     own_claim: usize,
     borrowed_claim: usize,
-    at_cap: usize,
+    base_rate_only: usize,
     held_to_cap: usize,
     /// Agreements whose cap is 0, which the contract pays nothing on, so they count as 0.
     zero_cap: usize,
@@ -170,7 +170,7 @@ struct PricedAgreements {
 
 /// Sum each indexer's agreement fee rates, converted to GRT per 28 days. An agreement's entities
 /// come from its indexer's last claim on the deployment, else the newest claim any indexer made
-/// there; with no claim at all it counts at its cap, the most it can pay, and every rate is held to it.
+/// there; with no claim at all only its base rate counts. Every rate is held to the agreement's cap.
 fn sum_fee_rates(
     rates: &[AgreementFeeRate],
     claims: &Claims,
@@ -189,21 +189,17 @@ fn sum_fee_rates(
             priced.borrowed_claim += 1;
             Some(borrowed)
         } else {
-            priced.at_cap += 1;
+            priced.base_rate_only += 1;
             None
         };
-        let fee_rate = match claim {
-            Some(claim) => {
-                let estimate = rate.tokens_per_second
-                    + rate.tokens_per_entity_per_second * claim.entities as f64;
-                if estimate > cap {
-                    priced.held_to_cap += 1;
-                    cap
-                } else {
-                    estimate
-                }
-            }
-            None => cap,
+        let estimate = claim.map_or(rate.tokens_per_second, |claim| {
+            rate.tokens_per_second + rate.tokens_per_entity_per_second * claim.entities as f64
+        });
+        let fee_rate = if estimate > cap {
+            priced.held_to_cap += 1;
+            cap
+        } else {
+            estimate
         };
         *fees.entry(rate.indexer_id).or_default() += fee_rate;
     }
@@ -569,17 +565,22 @@ mod tests {
     }
 
     #[test]
-    fn test_sum_fee_rates_counts_an_agreement_at_its_cap_when_no_one_has_claimed() {
-        let rates = vec![fee_rate(indexer('a'), deployment(1), 1e18, 1e15, 5e18)];
-        let claims = claims(&[(indexer('b'), deployment(2), 1000, 100)]);
+    fn test_sum_fee_rates_counts_only_the_base_rate_when_no_one_has_claimed() {
+        let rates = vec![
+            fee_rate(indexer('a'), deployment(1), 1e18, 1e15, 5e18),
+            fee_rate(indexer('b'), deployment(3), 2e18, 1e15, 1.5e18),
+        ];
+        let claims = claims(&[(indexer('c'), deployment(2), 1000, 100)]);
 
         let (fees, priced) = sum_fee_rates(&rates, &claims);
 
-        assert_grt(fees[&indexer('a')], 5.0 * GRT_PER_28D);
+        assert_grt(fees[&indexer('a')], GRT_PER_28D);
+        assert_grt(fees[&indexer('b')], 1.5 * GRT_PER_28D);
         assert_eq!(
             priced,
             PricedAgreements {
-                at_cap: 1,
+                base_rate_only: 2,
+                held_to_cap: 1,
                 ..Default::default()
             }
         );
@@ -608,7 +609,7 @@ mod tests {
             PricedAgreements {
                 own_claim: 2,
                 borrowed_claim: 1,
-                at_cap: 0,
+                base_rate_only: 0,
                 held_to_cap: 2,
                 zero_cap: 0,
             }
@@ -633,8 +634,8 @@ mod tests {
             PricedAgreements {
                 own_claim: 1,
                 borrowed_claim: 1,
-                at_cap: 1,
-                held_to_cap: 1,
+                base_rate_only: 1,
+                held_to_cap: 2,
                 zero_cap: 2,
             }
         );
