@@ -24,8 +24,8 @@ const WEI_PER_GRT: f64 = 1e18;
 const MIN_WITHHELD_FOR_DIPPER_FAULT: usize = 2;
 
 /// Gather the context IISA selects with: the indexers holding this deployment, pending, declined,
-/// held back from offers or denylisted (unresponsive ones returned apart), each indexer's estimated
-/// DIPs fees and the entities last claimed on the deployment.
+/// held back from offers (benched ones included) or denylisted (unresponsive ones returned apart),
+/// each indexer's estimated DIPs fees and the entities last claimed on the deployment.
 #[allow(clippy::too_many_arguments)]
 pub async fn gather_selection_context<R>(
     registry: &R,
@@ -108,6 +108,33 @@ where
         );
         add_declined(&mut declined_indexers, *deployment_id, &withheld);
     }
+
+    // Trust covers the whole indexer, so a refusal of dipper's key on any subgraph benches it here.
+    let untrusting = registry
+        .get_indexers_benched_for_not_trusting_dipper()
+        .await
+        .map_err(|err| JobError::Fatal(err.into()))?;
+    hold_back_new_offers(
+        &mut declined_indexers,
+        *deployment_id,
+        &already_denied,
+        untrusting,
+        "benched for not trusting dipper's key",
+    );
+
+    // The request limit covers the indexer's whole DIPs server, so being too busy for an offer on
+    // any subgraph benches it here.
+    let busy = registry
+        .get_indexers_benched_for_being_busy()
+        .await
+        .map_err(|err| JobError::Fatal(err.into()))?;
+    hold_back_new_offers(
+        &mut declined_indexers,
+        *deployment_id,
+        &already_denied,
+        busy,
+        "benched for being too busy to take them",
+    );
 
     let (optimistic_dips_fees, latest_entity_count) =
         fees_and_latest_entity_count(registry, entity_count_cache, *deployment_id).await?;
@@ -252,6 +279,30 @@ pub(crate) fn withheld_unless_dipper_fault(withheld: WithheldIndexers) -> Vec<In
         return Vec::new();
     }
     withheld.indexers
+}
+
+/// Decline `indexers` on the deployment, apart from those already denylisted, so they get no new
+/// offer there.
+fn hold_back_new_offers(
+    declined: &mut HashMap<DeploymentId, Vec<IndexerId>>,
+    deployment_id: DeploymentId,
+    already_denied: &HashSet<IndexerId>,
+    indexers: Vec<IndexerId>,
+    why: &str,
+) {
+    let indexers: Vec<IndexerId> = indexers
+        .into_iter()
+        .filter(|id| !already_denied.contains(id))
+        .collect();
+    if !indexers.is_empty() {
+        tracing::debug!(
+            deployment_id = %deployment_id,
+            held_back = indexers.len(),
+            indexers = ?indexers,
+            "withholding new offers from indexers {why}"
+        );
+        add_declined(declined, deployment_id, &indexers);
+    }
 }
 
 /// Add `indexers` to the deployment's declined list, each once, adding no entry for none.
@@ -689,6 +740,16 @@ mod tests {
         }
         async fn get_agreement_fee_rates(&self) -> crate::registry::Result<Vec<AgreementFeeRate>> {
             Ok(self.0.clone())
+        }
+        async fn get_indexers_benched_for_not_trusting_dipper(
+            &self,
+        ) -> crate::registry::Result<Vec<IndexerId>> {
+            Ok(Vec::new())
+        }
+        async fn get_indexers_benched_for_being_busy(
+            &self,
+        ) -> crate::registry::Result<Vec<IndexerId>> {
+            Ok(Vec::new())
         }
     }
 

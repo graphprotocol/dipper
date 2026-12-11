@@ -307,6 +307,10 @@ where
             .get_indexers_to_withhold_offers_from(conf.non_accepting_test_interval_minutes()))
         .await?,
     );
+    // Benched on every subgraph, as selection treats them, for not trusting dipper's key.
+    let untrusting = db(ctx.registry.get_indexers_benched_for_not_trusting_dipper()).await?;
+    // Benched on every subgraph, as selection treats them, for being too busy to take offers.
+    let busy = db(ctx.registry.get_indexers_benched_for_being_busy()).await?;
 
     let mut chains: HashMap<ChainId, Option<ChainPool>> = HashMap::new();
     let mut fillable = Vec::new();
@@ -338,6 +342,8 @@ where
         }
 
         add_declined(&mut declined, request.deployment_id, &withheld);
+        add_declined(&mut declined, request.deployment_id, &untrusting);
+        add_declined(&mut declined, request.deployment_id, &busy);
         let free = offerable_indexers(
             &chain.dips.indexers,
             request.deployment_id,
@@ -579,6 +585,8 @@ mod tests {
         unresponsive: Vec<IndexerId>,
         withheld: Vec<IndexerId>,
         offered: usize,
+        untrusting: Vec<IndexerId>,
+        busy: Vec<IndexerId>,
         held: Vec<IndexerId>,
     }
 
@@ -679,6 +687,16 @@ mod tests {
                 indexers: self.withheld.clone(),
                 offered: self.offered,
             })
+        }
+        async fn get_indexers_benched_for_not_trusting_dipper(
+            &self,
+        ) -> crate::registry::Result<Vec<IndexerId>> {
+            Ok(self.untrusting.clone())
+        }
+        async fn get_indexers_benched_for_being_busy(
+            &self,
+        ) -> crate::registry::Result<Vec<IndexerId>> {
+            Ok(self.busy.clone())
         }
         async fn get_abandoned_indexers_holding_slots(
             &self,
@@ -947,6 +965,42 @@ mod tests {
         };
 
         let pool = "abcde".chars().map(indexer).collect();
+        let queued = top_up(registry, Some(pool)).await;
+
+        assert!(queued.is_empty(), "{queued:?}");
+    }
+
+    /// Trust covers the whole indexer, so one benched for refusing dipper's key, on whichever
+    /// subgraph, can't fill this request either.
+    #[tokio::test]
+    async fn leaves_a_request_alone_when_its_only_free_indexer_does_not_trust_dipper() {
+        let short = request(3);
+        let registry = MockRegistry {
+            agreements: vec![holding(&short, indexer('a'))],
+            untrusting: vec![indexer('b')],
+            short: vec![short],
+            ..MockRegistry::default()
+        };
+
+        let pool = "ab".chars().map(indexer).collect();
+        let queued = top_up(registry, Some(pool)).await;
+
+        assert!(queued.is_empty(), "{queued:?}");
+    }
+
+    /// The request limit covers the indexer's whole DIPs server, so one benched for being too busy,
+    /// on whichever subgraph, can't fill this request either.
+    #[tokio::test]
+    async fn leaves_a_request_alone_when_its_only_free_indexer_is_too_busy() {
+        let short = request(3);
+        let registry = MockRegistry {
+            agreements: vec![holding(&short, indexer('a'))],
+            busy: vec![indexer('b')],
+            short: vec![short],
+            ..MockRegistry::default()
+        };
+
+        let pool = "ab".chars().map(indexer).collect();
         let queued = top_up(registry, Some(pool)).await;
 
         assert!(queued.is_empty(), "{queued:?}");

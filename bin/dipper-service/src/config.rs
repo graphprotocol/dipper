@@ -993,11 +993,9 @@ pub struct IndexerClientConfig {
     #[serde_as(as = "serde_with::DurationSeconds")]
     pub connect_timeout: Duration,
 
-    /// Maximum retry attempts for transient failures (default: 3).
-    ///
-    /// With `max_retries = 3`, up to 4 total attempts are made (1 initial + 3 retries).
-    /// Retries use exponential backoff (1s, 2s, 4s, ...) and only occur on
-    /// transient gRPC errors (UNAVAILABLE, RESOURCE_EXHAUSTED, ABORTED, DEADLINE_EXCEEDED).
+    /// Retries after UNAVAILABLE, ABORTED, DEADLINE_EXCEEDED or RESOURCE_EXHAUSTED (default: 3,
+    /// 1s, 2s, 4s and so on apart), but after RESOURCE_EXHAUSTED only once. If every attempt fails
+    /// with these, 1 at least with RESOURCE_EXHAUSTED, the offer is recorded as `INDEXER_BUSY`.
     #[serde(default = "default_indexer_max_retries")]
     pub max_retries: u32,
 }
@@ -1868,9 +1866,9 @@ pub struct DipsAgreementConfig {
     )]
     pub transient_rejection_lookback_minutes: i32,
 
-    /// Days to look back for uncertain rejections that may clear within a day but
-    /// aren't a quick transient blip: the indexer not yet trusting the payer
-    /// (SENDER_NOT_TRUSTED), or an unspecified/unknown/missing reason. Default: 1 day.
+    /// Days to look back for rejections with an unspecified, unknown or missing reason, which may
+    /// clear within a day but aren't a quick transient blip. Default: 1 day. `SENDER_NOT_TRUSTED`
+    /// has a bench of its own, on every deployment, that this does not set.
     #[serde(default = "default_uncertain_rejection_lookback_days")]
     pub uncertain_rejection_lookback_days: i32,
 
@@ -2332,7 +2330,7 @@ pub struct IndexingAgreementConfig {
     pub price_rejection_lookback_days: i32,
     /// Number of minutes to look back for transient rejections.
     pub transient_rejection_lookback_minutes: i32,
-    /// Number of days to look back for uncertain rejections (sender-not-trusted, unspecified).
+    /// Number of days to look back for rejections with an unspecified, unknown or missing reason.
     pub uncertain_rejection_lookback_days: i32,
     /// Number of days to skip an unresponsive indexer on every deployment of the chain.
     pub unresponsive_indexer_lookback_days: i32,
