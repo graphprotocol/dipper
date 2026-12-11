@@ -2296,6 +2296,17 @@ pub struct SignerConfig {
 
     /// The signer chain ID (protocol chain), e.g. `eip155:42161` (Arbitrum One)
     pub chain_id: ChainId,
+
+    /// How long, in seconds, dipper sends no offers after its key is granted the agreement-manager
+    /// role (default: 3600). Indexers on indexer-rs's defaults take up to 35 minutes to trust a new
+    /// key, and one refusing it is benched. 0 sends offers straight away.
+    #[serde(default = "default_new_key_wait")]
+    #[serde_as(as = "serde_with::DurationSeconds")]
+    pub new_key_wait: Duration,
+}
+
+fn default_new_key_wait() -> Duration {
+    Duration::from_secs(3_600)
 }
 
 /// Runtime indexing agreement configuration.
@@ -3919,6 +3930,20 @@ mod tests {
             "alerts": { "slack_webhook_url": "https://hooks.slack.com/services/T0/B0/not-a-real-key" },
         });
         (config, secrets)
+    }
+
+    /// Dipper waits an hour after its key's grant unless told otherwise, and 0 turns the wait off.
+    #[test]
+    fn the_new_key_wait_is_an_hour_unless_set() {
+        let (config, secrets) = example_split_from_its_secrets();
+        let paths = write_config_files(&[config.clone(), secrets.clone()]);
+        let loaded = load_from_files(&paths).expect("the example loads");
+        assert_eq!(loaded.signer.new_key_wait, Duration::from_secs(3_600));
+
+        let off = serde_json::json!({ "signer": { "new_key_wait": 0 } });
+        let paths = write_config_files(&[config, secrets, off]);
+        let loaded = load_from_files(&paths).expect("the example loads with the wait off");
+        assert_eq!(loaded.signer.new_key_wait, Duration::ZERO);
     }
 
     /// The secrets file fills in the secret fields and leaves everything else as the main file

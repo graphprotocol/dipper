@@ -455,6 +455,7 @@ where
         unresponsive_breaker,
         dips_accepting_cache,
         concurrency,
+        new_key_wait,
         subgraph_indexing_agreements_events_emitter,
     } = state.into();
 
@@ -500,6 +501,7 @@ where
             reassess_lock,
             unresponsive_breaker,
             dips_accepting_cache,
+            new_key_wait,
             subgraph_indexing_agreements_events_emitter,
         };
 

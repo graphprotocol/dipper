@@ -26,6 +26,7 @@ use crate::{
             chain_listener::ChainListenerStateRegistry, entity_count_cache::EntityCountCache,
         },
     },
+    new_key_wait::KeyWait,
     registry::{
         AgreementRegistry, IndexerDenylistRegistry, IndexingAgreementStatus,
         IndexingAgreementTerms, IndexingAgreementTermsMetadata, IndexingRequestRegistry,
@@ -76,6 +77,8 @@ pub struct Ctx<R, W, I, T> {
     pub unresponsive_breaker: Arc<UnresponsiveBreaker>,
     /// Cache of IISA's DIPs-accepting set (the breaker's denominator).
     pub dips_accepting_cache: DipsAcceptingCache,
+    /// Until when dipper makes no offers, as indexers may not trust its key yet.
+    pub new_key_wait: KeyWait,
     pub subgraph_indexing_agreements_events_emitter:
         Arc<dyn SubgraphIndexingAgreementEventsProducer>,
 }
@@ -435,6 +438,9 @@ where
         .filter(|a| to_cancel.contains(&a.indexer.id))
         .collect();
 
+    // Offers wait out a key too new for indexers to trust, held like paced ones.
+    let key_wait = ctx.new_key_wait.remaining(time::OffsetDateTime::now_utc());
+
     // Offer pacing: only create as many agreements as the network can accept
     // before the deadline, so a burst does not queue offers that expire unaccepted.
     // Adds left out for held slots count as withheld, so the old agreements they would have
@@ -442,6 +448,17 @@ where
     let (capped_to_add, offer_pacing_withheld, reserved_cancel_count) = if to_add.is_empty() {
         let reserved = reserved_cancel_count(old_to_cancel.len(), diff_add_count, 0);
         (HashSet::new(), 0usize, reserved)
+    } else if let Some(wait) = key_wait {
+        tracing::info!(
+            event = "offers_held_for_new_key",
+            indexing_request_id = %indexing_request_id,
+            deployment_id = %deployment_id,
+            withheld_count = to_add.len(),
+            wait_secs = wait.as_secs(),
+            "dipper's key is too new for every indexer to trust yet; holding offers until it is"
+        );
+        let reserved = reserved_cancel_count(old_to_cancel.len(), diff_add_count, 0);
+        (HashSet::new(), to_add.len(), reserved)
     } else {
         // Reuse the in-flight counts and global cap fetched at the top of the pass.
         let per_indexer_cap = ctx.agreement_conf.max_in_flight_offers_per_indexer();
@@ -763,7 +780,10 @@ where
     // withheld adds: acceptance events don't re-trigger reassessment, and the
     // re-run re-diffs so already-created agreements drop out of to_add.
     if offer_pacing_withheld > 0 {
-        return Err(JobError::Deferred(pacing_defer_delay(indexing_request_id)));
+        let delay = pacing_defer_delay(indexing_request_id);
+        return Err(JobError::Deferred(
+            key_wait.map_or(delay, |wait| wait.saturating_add(delay)),
+        ));
     }
 
     Ok(())
@@ -947,7 +967,7 @@ mod lifecycle_event_tests {
     use time::OffsetDateTime;
     use url::Url;
 
-    use super::{Ctx, JobError, JobResult, Message, handle};
+    use super::{Ctx, Duration, JobError, JobResult, KeyWait, Message, handle};
     use crate::{
         chain_client::{AgreementOnChain, ChainClient, ChainClientError},
         config::{IndexingAgreementChainPrices, IndexingAgreementConfig},
@@ -1547,6 +1567,7 @@ mod lifecycle_event_tests {
             dips_accepting_cache: crate::worker::DipsAcceptingCache::new(
                 std::time::Duration::from_secs(300),
             ),
+            new_key_wait: KeyWait::NONE,
             subgraph_indexing_agreements_events_emitter: Arc::new(events),
         }
     }
@@ -1639,6 +1660,62 @@ mod lifecycle_event_tests {
         run(ctx, 1).await.expect("handler ok");
 
         assert_eq!(queue.proposals.lock().unwrap().len(), 1);
+    }
+
+    /// A key too new for indexers to trust makes no offer, and the job comes back once it is not.
+    #[tokio::test]
+    async fn a_key_too_new_for_indexers_to_trust_holds_offers_until_it_is_not() {
+        let (mut ctx, queue) = ctx_picking(indexer_id(0x81));
+        let wait = Duration::from_secs(30 * 60);
+        ctx.new_key_wait = KeyWait::until(OffsetDateTime::now_utc() + wait);
+
+        let result = run(ctx, 1).await;
+
+        assert!(queue.proposals.lock().unwrap().is_empty());
+        let Err(JobError::Deferred(delay)) = result else {
+            panic!("expected a deferral, got {result:?}");
+        };
+        assert!(
+            delay > wait - Duration::from_secs(60) && delay < wait + Duration::from_secs(60),
+            "{delay:?}"
+        );
+    }
+
+    /// An agreement whose replacement waits for a new key to be trusted stays until it goes out.
+    #[tokio::test]
+    async fn keeps_the_agreement_whose_replacement_waits_for_a_new_key() {
+        let (staying, replacement) = (indexer_id(0x71), indexer_id(0x73));
+        let mut snapshot = indexer_urls::Snapshot::new();
+        snapshot.insert(replacement, url_of(replacement));
+        let registry = MockRegistry {
+            active_agreements: vec![
+                agreement(staying, IndexingAgreementStatus::AcceptedOnChain),
+                agreement(indexer_id(0x72), IndexingAgreementStatus::AcceptedOnChain),
+            ],
+            ..Default::default()
+        };
+        let cancelling = Arc::clone(&registry.marked_cancelling);
+        let queue = MockQueue::default();
+        let chain = MockChainClient::default();
+        let mut ctx = build_ctx(
+            registry,
+            MockIisa {
+                selected: vec![selected(staying), selected(replacement)],
+                ..Default::default()
+            },
+            queue.clone(),
+            chain.clone(),
+            CapturingEventsProducer::new(),
+            snapshot,
+        );
+        ctx.new_key_wait = KeyWait::until(OffsetDateTime::now_utc() + Duration::from_secs(60));
+
+        let result = run(ctx, 2).await;
+
+        assert!(matches!(result, Err(JobError::Deferred(_))), "{result:?}");
+        assert!(queue.proposals.lock().unwrap().is_empty());
+        assert!(chain.cancelled.lock().unwrap().is_empty());
+        assert!(cancelling.lock().unwrap().is_empty());
     }
 
     #[tokio::test]

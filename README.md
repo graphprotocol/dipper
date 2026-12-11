@@ -101,6 +101,19 @@ When an offer fails, dipper temporarily stops offering that indexer new work. Ho
 
 Three safeguards keep this honest. If more than 50% of the DIPs-accepting indexers on a chain stop replying at once, dipper assumes the fault is on its side and suspends that chain's exclusion until the situation recovers. If at least 2 indexers, and at least half of those offered to in the last 24 hours, would have their offers held back at once, dipper again assumes the fault is its own and holds back none of them. And a liveness checker (disabled by default) watches accepted agreements for indexers that stop making progress; an abandoned agreement is cancelled on-chain and reassigned.
 
+### Changing the key dipper signs with
+
+Indexers trust the keys that hold `AGREEMENT_MANAGER_ROLE` on the RecurringAgreementManager, and they re-read that list from the indexing-payments subgraph on a timer. With indexer-rs's default settings, an indexer can take up to 35 minutes to trust a newly granted key: it re-reads every 5 minutes, from a copy of the subgraph that may be 30 minutes behind the chain. So dipper sends no offers until its key has held the role for `signer.new_key_wait` seconds, 1 hour by default. At startup it reads when the key was granted from the indexing-payments subgraph. If no subgraph is configured, or it doesn't show the grant within 30 seconds, dipper logs that and sends offers without waiting.
+
+To change keys with no pause in offers:
+
+1. Grant `AGREEMENT_MANAGER_ROLE` to the new key, and send it ETH for gas, while dipper keeps signing with the old key. The role's admin is `OPERATOR_ROLE`.
+2. Wait at least 1 hour after the grant.
+3. Set `signer.secret_key` to the new key and restart dipper.
+4. Revoke the old key's role once the last offers it signed are past their deadline, 10 minutes by default.
+
+If dipper restarts on the new key sooner, it holds new offers until the hour is up, and until then leaves unsent any offer queued before the restart. On a test network whose indexers trust a new key sooner, set `signer.new_key_wait` to 0.
+
 ---
 
 ## Operating dipper

@@ -8,6 +8,7 @@ use url::Url;
 use crate::{
     config::DEFAULT_MAX_CANDIDATES,
     indexer_rpc_client::{DIPS_GRPC_PORT, DipsError, IndexerClient},
+    new_key_wait::KeyWait,
     registry::{
         AgreementRegistry, IndexingAgreementStatus, IndexingRequestRegistry,
         PendingCancellationRegistry,
@@ -22,6 +23,8 @@ pub struct Ctx<R, W, C> {
     pub registry: R,
     pub queue: W,
     pub indexer_client: C,
+    /// Until when dipper sends no offers, as indexers may not trust its key yet.
+    pub new_key_wait: KeyWait,
 }
 
 /// Send an indexing agreement proposal to the indexer.
@@ -101,6 +104,18 @@ where
             }
         },
     };
+
+    // Queued before a restart onto a key too new to trust. Left unsent, it expires as dipper's own
+    // miss, and its request is reassessed then.
+    if let Some(wait) = ctx.new_key_wait.remaining(time::OffsetDateTime::now_utc()) {
+        tracing::info!(
+            indexing_request_id = %indexing_request_id,
+            agreement_id = %agreement_id,
+            wait_secs = wait.as_secs(),
+            "dipper's key is too new for every indexer to trust yet; leaving this offer unsent"
+        );
+        return Ok(());
+    }
 
     tracing::debug!(
         indexing_request_id=%indexing_request_id,
@@ -1004,6 +1019,46 @@ mod tests {
     // Tests
     // =========================================================================
 
+    /// An offer queued before a restart onto a key too new for indexers to trust goes unsent, so no
+    /// indexer refuses it. A client that fails each send shows whether it was sent.
+    #[tokio::test]
+    async fn an_offer_is_left_unsent_while_dippers_key_is_too_new_to_trust() {
+        let agreement_id = IndexingAgreementId::from_bytes(rand::random());
+        let request_id = IndexingRequestId::new();
+        let registry_state = Arc::new(Mutex::new(MockRegistryState {
+            agreement: Some(make_test_agreement(
+                agreement_id,
+                IndexingAgreementStatus::Created,
+            )),
+            request: Some(make_test_request(request_id)),
+            ..Default::default()
+        }));
+        let queue_state = Arc::new(Mutex::new(MockQueueState::default()));
+        let ctx = Ctx {
+            registry: MockRegistry::new(registry_state.clone()),
+            queue: MockQueue::new(queue_state.clone()),
+            indexer_client: MockIndexerClient::failing(),
+            new_key_wait: KeyWait::until(
+                time::OffsetDateTime::now_utc() + time::Duration::minutes(30),
+            ),
+        };
+        let message = Message {
+            indexer_url: "https://indexer.example.com".parse().unwrap(),
+            agreement_id,
+            indexing_request_id: request_id,
+            deployment_id: deployment_id!("QmUzRg2HHMpbgf6Q4VHKNDbtBEJnyp5JWCh2gUX9AV6jXv"),
+            deployment_chain_id: 1,
+        };
+
+        let result = handle(ctx, &message).await;
+
+        assert!(result.is_ok(), "{result:?}");
+        let state = registry_state.lock().unwrap();
+        assert!(state.marked_failed.is_empty());
+        assert!(state.marked_rejected.is_empty());
+        assert!(queue_state.lock().unwrap().reassess_calls.is_empty());
+    }
+
     #[tokio::test]
     async fn test_accept_response_leaves_agreement_created() {
         let agreement_id = IndexingAgreementId::from_bytes(rand::random());
@@ -1023,6 +1078,7 @@ mod tests {
             registry: MockRegistry::new(registry_state.clone()),
             queue: MockQueue::new(queue_state.clone()),
             indexer_client: MockIndexerClient::accepting(),
+            new_key_wait: KeyWait::NONE,
         };
 
         let message = Message {
@@ -1062,6 +1118,7 @@ mod tests {
             registry: MockRegistry::new(registry_state.clone()),
             queue: MockQueue::new(queue_state.clone()),
             indexer_client: MockIndexerClient::rejecting(),
+            new_key_wait: KeyWait::NONE,
         };
 
         let message = Message {
@@ -1107,6 +1164,7 @@ mod tests {
             registry: MockRegistry::new(registry_state),
             queue: MockQueue::new(Arc::new(Mutex::new(MockQueueState::default()))),
             indexer_client: MockIndexerClient::rejecting_with_detail(detail),
+            new_key_wait: KeyWait::NONE,
         };
         let message = Message {
             indexer_url: "https://indexer.example.com".parse().unwrap(),
@@ -1164,6 +1222,7 @@ mod tests {
             registry: MockRegistry::new(registry_state.clone()),
             queue: MockQueue::new(queue_state.clone()),
             indexer_client: MockIndexerClient::rejecting_price_too_low(),
+            new_key_wait: KeyWait::NONE,
         };
 
         let message = Message {
@@ -1212,6 +1271,7 @@ mod tests {
             registry: MockRegistry::new(registry_state.clone()),
             queue: MockQueue::new(queue_state.clone()),
             indexer_client: MockIndexerClient::rejecting_invalid_signature(),
+            new_key_wait: KeyWait::NONE,
         };
 
         let message = Message {
@@ -1261,6 +1321,7 @@ mod tests {
             registry: MockRegistry::new(registry_state.clone()),
             queue: MockQueue::new(queue_state.clone()),
             indexer_client: MockIndexerClient::rejecting_capacity_exceeded(),
+            new_key_wait: KeyWait::NONE,
         };
 
         let message = Message {
@@ -1309,6 +1370,7 @@ mod tests {
             registry: MockRegistry::new(registry_state.clone()),
             queue: MockQueue::new(queue_state.clone()),
             indexer_client: MockIndexerClient::rejecting_unknown_reason(),
+            new_key_wait: KeyWait::NONE,
         };
 
         let message = Message {
@@ -1358,6 +1420,7 @@ mod tests {
             registry: MockRegistry::new(registry_state.clone()),
             queue: MockQueue::new(queue_state.clone()),
             indexer_client: MockIndexerClient::responding_without_outcome(),
+            new_key_wait: KeyWait::NONE,
         };
 
         let message = Message {
@@ -1407,6 +1470,7 @@ mod tests {
             registry: MockRegistry::new(registry_state.clone()),
             queue: MockQueue::new(queue_state.clone()),
             indexer_client: MockIndexerClient::failing(),
+            new_key_wait: KeyWait::NONE,
         };
 
         let message = Message {
@@ -1450,6 +1514,7 @@ mod tests {
             registry: MockRegistry::new(registry_state.clone()),
             queue: MockQueue::new(queue_state.clone()),
             indexer_client: MockIndexerClient::busy(),
+            new_key_wait: KeyWait::NONE,
         };
 
         let message = Message {
@@ -1498,6 +1563,7 @@ mod tests {
             registry: MockRegistry::new(registry_state.clone()),
             queue: MockQueue::new(queue_state.clone()),
             indexer_client: MockIndexerClient::unavailable(),
+            new_key_wait: KeyWait::NONE,
         };
 
         let message = Message {
@@ -1542,6 +1608,7 @@ mod tests {
             queue: MockQueue::new(queue_state.clone()),
             // This would reject, but should never be called
             indexer_client: MockIndexerClient::rejecting(),
+            new_key_wait: KeyWait::NONE,
         };
 
         let message = Message {
@@ -1615,6 +1682,7 @@ mod tests {
                 indexer_client: RecordingIndexerClient {
                     sent_to: sent_to.clone(),
                 },
+                new_key_wait: KeyWait::NONE,
             };
             let message = Message {
                 indexer_url: registered.parse().unwrap(),
