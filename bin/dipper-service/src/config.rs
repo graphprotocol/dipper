@@ -4210,14 +4210,17 @@ mod tests {
             assert_eq!(section.validate(), Ok(()));
         }
         // Operators open the file from the README, so it has to link the one dipper reads.
+        let (repo, file) = SUGGESTED_MINIMUMS_URL
+            .strip_prefix("https://raw.githubusercontent.com/")
+            .and_then(|path| {
+                path.match_indices('/')
+                    .nth(1)
+                    .map(|(at, _)| path.split_at(at))
+            })
+            .expect("the default address is a file on GitHub");
+        let link = format!("https://github.com/{repo}/blob{file}");
         let readme = include_str!("../../../README.md");
-        assert!(
-            readme.contains(
-                "https://github.com/graphprotocol/indexer-rs/blob/main/crates/config/\
-                 suggested-min-grt-per-30-days.json"
-            ),
-            "the README does not link the file dipper reads by default"
-        );
+        assert!(readme.contains(&link), "the README does not link {link}");
     }
 
     #[test]
