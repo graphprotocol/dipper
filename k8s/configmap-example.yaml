@@ -51,7 +51,8 @@ data:
       },
       "signer": {
         "secret_key": "REPLACE_ME",
-        "chain_id": 42161
+        "chain_id": 42161,
+        "new_key_wait": 3600
       },
       "iisa": {
         "endpoint": "http://iisa:8080",
