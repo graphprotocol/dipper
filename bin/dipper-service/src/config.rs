@@ -350,7 +350,7 @@ pub struct Config {
     #[serde(default)]
     pub request_chain_check: RequestChainCheckConfig,
     /// Where dipper reads the minimum prices indexer-rs suggests, which its default price
-    /// ceilings follow. Left out, it reads them from indexer-rs's DIPs branch every 6 hours.
+    /// ceilings follow. Left out, it reads them from indexer-rs's `main` branch every 6 hours.
     #[serde(default)]
     pub suggested_minimums: SuggestedMinimumsConfig,
 }
@@ -3509,8 +3509,8 @@ mod tests {
     }
 
     /// A value written in the config stays as written. So the example leaves out the ceilings,
-    /// which would stop following indexer-rs, and the address, whose default is due to move to
-    /// indexer-rs's `main` branch: a deployment copied from it then moves with the default.
+    /// which would stop following indexer-rs, and the address, so that a deployment copied from
+    /// it moves whenever the default address does.
     #[test]
     fn the_example_configmap_leaves_the_ceilings_to_follow_indexer_rs() {
         let example = example_config();
