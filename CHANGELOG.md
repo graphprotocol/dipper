@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.3.7](https://github.com/graphprotocol/dipper/compare/v0.3.6...v0.3.7) (2026-12-11)
+
+
+### Fixed
+
+* **config:** read minimum prices from indexer-rs main branch ([#887](https://github.com/graphprotocol/dipper/issues/887)) ([a3a6ca0](https://github.com/graphprotocol/dipper/commit/a3a6ca00c6ef46d8b5baa076142acdd3b9e1d442))
+
 ## [0.3.6](https://github.com/graphprotocol/dipper/compare/v0.3.5...v0.3.6) (2026-12-11)
 
 
