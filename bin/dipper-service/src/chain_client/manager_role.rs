@@ -23,6 +23,11 @@ sol! {
     }
 }
 
+/// The role the manager requires of dipper's key, derived as the manager derives it.
+pub fn agreement_manager_role() -> B256 {
+    keccak256("AGREEMENT_MANAGER_ROLE")
+}
+
 /// Verify `signer` holds AGREEMENT_MANAGER_ROLE on the manager at `manager`.
 /// Transient RPC errors retry across the pool; a missing grant (or an address
 /// that does not answer `hasRole`) fails fast.
@@ -37,10 +42,8 @@ pub async fn verify_signer_has_agreement_manager_role(
         config.max_retries,
     )?;
 
-    // The manager derives the role the same way: keccak256("AGREEMENT_MANAGER_ROLE").
-    let role: B256 = keccak256("AGREEMENT_MANAGER_ROLE");
     let calldata = IAccessControl::hasRoleCall {
-        role,
+        role: agreement_manager_role(),
         account: signer,
     }
     .abi_encode();
