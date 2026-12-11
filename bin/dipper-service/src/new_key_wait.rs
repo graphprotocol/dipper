@@ -103,6 +103,7 @@ async fn read_from(
         Ok(granted_at) => KeyWait::until(granted_at.saturating_add(wait)),
         Err(gave_up) => {
             tracing::warn!(
+                event = "new_key_wait_skipped",
                 %signer,
                 error = %format!("{:#}", gave_up.error),
                 "could not read when dipper's key was granted the agreement-manager role; sending \
