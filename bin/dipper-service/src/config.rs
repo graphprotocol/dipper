@@ -713,16 +713,15 @@ pub struct SuggestedMinimumsConfig {
     /// Whether to fetch the minimums at all. On by default; off, the default ceilings stay
     /// on the minimums built into this release.
     pub enabled: bool,
-    /// The file indexer-rs publishes them in. By default the one on its DIPs branch.
+    /// The file indexer-rs publishes them in. By default the one on its `main` branch.
     pub url: Url,
     /// Seconds between fetches (default: 21,600, which is 6 hours). At least 60.
     #[serde_as(as = "serde_with::DurationSeconds<u64>")]
     pub interval: Duration,
 }
 
-/// The minimums as indexer-rs publishes them, on `main-dips-rebased`: the branch that holds its
-/// DIPs work and that indexers testing DIPs run. Move this to `main` once that branch merges.
-const SUGGESTED_MINIMUMS_URL: &str = "https://raw.githubusercontent.com/graphprotocol/indexer-rs/main-dips-rebased/crates/config/suggested-min-grt-per-30-days.json";
+/// The minimums as indexer-rs publishes them on `main`.
+const SUGGESTED_MINIMUMS_URL: &str = "https://raw.githubusercontent.com/graphprotocol/indexer-rs/main/crates/config/suggested-min-grt-per-30-days.json";
 
 impl Default for SuggestedMinimumsConfig {
     #[expect(
@@ -4205,11 +4204,20 @@ mod tests {
             assert_eq!(section.interval, Duration::from_secs(21_600));
             assert_eq!(
                 section.url.as_str(),
-                "https://raw.githubusercontent.com/graphprotocol/indexer-rs/main-dips-rebased/crates/\
-                 config/suggested-min-grt-per-30-days.json"
+                "https://raw.githubusercontent.com/graphprotocol/indexer-rs/main/crates/config/\
+                 suggested-min-grt-per-30-days.json"
             );
             assert_eq!(section.validate(), Ok(()));
         }
+        // Operators open the file from the README, so it has to link the one dipper reads.
+        let readme = include_str!("../../../README.md");
+        assert!(
+            readme.contains(
+                "https://github.com/graphprotocol/indexer-rs/blob/main/crates/config/\
+                 suggested-min-grt-per-30-days.json"
+            ),
+            "the README does not link the file dipper reads by default"
+        );
     }
 
     #[test]
