@@ -1,5 +1,37 @@
 # Changelog
 
+## [0.3.6](https://github.com/graphprotocol/dipper/compare/v0.3.5...v0.3.6) (2026-12-11)
+
+
+### Added
+
+* back off from indexers that do not trust dipper's key ([#878](https://github.com/graphprotocol/dipper/issues/878)) ([f5eb13f](https://github.com/graphprotocol/dipper/commit/f5eb13f602d6280e7c773120291bbce44fdbd1f6))
+* hold offers until indexers can trust a new dipper key ([#885](https://github.com/graphprotocol/dipper/issues/885)) ([1abe147](https://github.com/graphprotocol/dipper/commit/1abe1474c5a5febcd75affe04606eb767cd25238))
+* **selection:** estimate entity fees for unpaid agreements ([#876](https://github.com/graphprotocol/dipper/issues/876)) ([59bb85c](https://github.com/graphprotocol/dipper/commit/59bb85cc4712a5ef546615540ac798dde36a1f57))
+
+
+### Fixed
+
+* **cli:** stop env files filling in shell variables ([#874](https://github.com/graphprotocol/dipper/issues/874)) ([dc6061b](https://github.com/graphprotocol/dipper/commit/dc6061b06887677a43476d8dc20bcd1a13073969))
+* **deps:** update serde_json past 3 security advisories ([#877](https://github.com/graphprotocol/dipper/issues/877)) ([df07313](https://github.com/graphprotocol/dipper/commit/df07313010a31149d5b4303afdc6bd8793bb3905))
+
+
+### Changed
+
+* delete the encrypted .env and stop decrypting it in CI ([#871](https://github.com/graphprotocol/dipper/issues/871)) ([503e330](https://github.com/graphprotocol/dipper/commit/503e330cf31754ccf09d5cebf567ef09cb316b60))
+* delete the unused root migrations folder ([#868](https://github.com/graphprotocol/dipper/issues/868)) ([017da05](https://github.com/graphprotocol/dipper/commit/017da0588cea2139ea37e18b91c93e7a45e64295))
+
+
+### Performance
+
+* **worker:** drain a job backlog without waiting between jobs ([#875](https://github.com/graphprotocol/dipper/issues/875)) ([69a016f](https://github.com/graphprotocol/dipper/commit/69a016f7af4e32add60d4e412a187428052a43c1))
+
+
+### Documentation
+
+* add REVIEW.md for agents ([#873](https://github.com/graphprotocol/dipper/issues/873)) ([27830e3](https://github.com/graphprotocol/dipper/commit/27830e396d03042061cff02d4603affec9cc5481))
+* delete the outdated contributor guide ([#870](https://github.com/graphprotocol/dipper/issues/870)) ([86ea713](https://github.com/graphprotocol/dipper/commit/86ea713c953aff2f25f250060b5b730e16be494d))
+
 ## [0.3.5](https://github.com/graphprotocol/dipper/compare/v0.3.4...v0.3.5) (2026-11-30)
 
 
