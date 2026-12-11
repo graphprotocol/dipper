@@ -350,7 +350,7 @@ pub struct Config {
     #[serde(default)]
     pub request_chain_check: RequestChainCheckConfig,
     /// Where dipper reads the minimum prices indexer-rs suggests, which its default price
-    /// ceilings follow. Left out, it reads them from indexer-rs's DIPs branch every 6 hours.
+    /// ceilings follow. Left out, it reads them from indexer-rs's `main` branch every 6 hours.
     #[serde(default)]
     pub suggested_minimums: SuggestedMinimumsConfig,
 }
@@ -713,16 +713,15 @@ pub struct SuggestedMinimumsConfig {
     /// Whether to fetch the minimums at all. On by default; off, the default ceilings stay
     /// on the minimums built into this release.
     pub enabled: bool,
-    /// The file indexer-rs publishes them in. By default the one on its DIPs branch.
+    /// The file indexer-rs publishes them in. By default the one on its `main` branch.
     pub url: Url,
     /// Seconds between fetches (default: 21,600, which is 6 hours). At least 60.
     #[serde_as(as = "serde_with::DurationSeconds<u64>")]
     pub interval: Duration,
 }
 
-/// The minimums as indexer-rs publishes them, on `main-dips-rebased`: the branch that holds its
-/// DIPs work and that indexers testing DIPs run. Move this to `main` once that branch merges.
-const SUGGESTED_MINIMUMS_URL: &str = "https://raw.githubusercontent.com/graphprotocol/indexer-rs/main-dips-rebased/crates/config/suggested-min-grt-per-30-days.json";
+/// The minimums as indexer-rs publishes them on `main`.
+const SUGGESTED_MINIMUMS_URL: &str = "https://raw.githubusercontent.com/graphprotocol/indexer-rs/main/crates/config/suggested-min-grt-per-30-days.json";
 
 impl Default for SuggestedMinimumsConfig {
     #[expect(
@@ -3510,8 +3509,8 @@ mod tests {
     }
 
     /// A value written in the config stays as written. So the example leaves out the ceilings,
-    /// which would stop following indexer-rs, and the address, whose default is due to move to
-    /// indexer-rs's `main` branch: a deployment copied from it then moves with the default.
+    /// which would stop following indexer-rs, and the address, so that a deployment copied from
+    /// it moves whenever the default address does.
     #[test]
     fn the_example_configmap_leaves_the_ceilings_to_follow_indexer_rs() {
         let example = example_config();
@@ -4205,11 +4204,23 @@ mod tests {
             assert_eq!(section.interval, Duration::from_secs(21_600));
             assert_eq!(
                 section.url.as_str(),
-                "https://raw.githubusercontent.com/graphprotocol/indexer-rs/main-dips-rebased/crates/\
-                 config/suggested-min-grt-per-30-days.json"
+                "https://raw.githubusercontent.com/graphprotocol/indexer-rs/main/crates/config/\
+                 suggested-min-grt-per-30-days.json"
             );
             assert_eq!(section.validate(), Ok(()));
         }
+        // Operators open the file from the README, so it has to link the one dipper reads.
+        let (repo, file) = SUGGESTED_MINIMUMS_URL
+            .strip_prefix("https://raw.githubusercontent.com/")
+            .and_then(|path| {
+                path.match_indices('/')
+                    .nth(1)
+                    .map(|(at, _)| path.split_at(at))
+            })
+            .expect("the default address is a file on GitHub");
+        let link = format!("https://github.com/{repo}/blob{file}");
+        let readme = include_str!("../../../README.md");
+        assert!(readme.contains(&link), "the README does not link {link}");
     }
 
     #[test]
