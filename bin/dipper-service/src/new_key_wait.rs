@@ -49,15 +49,14 @@ impl KeyWait {
 }
 
 /// How long dipper's key `signer` waits before signing offers: until `wait` after its latest grant
-/// of `role` in the subgraph at `endpoint`. A key the subgraph doesn't show with the role yet
-/// counts as granted at `now`. With no subgraph, or none that answers within `read_wait`, no wait.
+/// of `role` in the subgraph at `endpoint`. No wait when there is no subgraph, or it doesn't show
+/// the grant within `read_wait`.
 pub async fn read(
     endpoint: Option<&Url>,
     api_key: Option<&str>,
     role: B256,
     signer: Address,
     wait: Duration,
-    now: OffsetDateTime,
     read_wait: Duration,
 ) -> KeyWait {
     if wait.is_zero() {
@@ -72,7 +71,7 @@ pub async fn read(
         );
         return KeyWait::NONE;
     };
-    read_from(endpoint, api_key, role, signer, wait, now, read_wait).await
+    read_from(endpoint, api_key, role, signer, wait, read_wait).await
 }
 
 /// [`read`] from the subgraph at `endpoint`.
@@ -82,7 +81,6 @@ async fn read_from(
     role: B256,
     signer: Address,
     wait: Duration,
-    now: OffsetDateTime,
     read_wait: Duration,
 ) -> KeyWait {
     let wait = time::Duration::try_from(wait).unwrap_or(time::Duration::MAX);
@@ -102,15 +100,7 @@ async fn read_from(
     )
     .await;
     let key_wait = match read {
-        Ok(Some(granted_at)) => KeyWait::until(granted_at.saturating_add(wait)),
-        Ok(None) => {
-            tracing::warn!(
-                %signer,
-                "the indexing-payments subgraph does not show dipper's key holding the \
-                 agreement-manager role yet, so dipper counts it as granted now"
-            );
-            KeyWait::until(now.saturating_add(wait))
-        }
+        Ok(granted_at) => KeyWait::until(granted_at.saturating_add(wait)),
         Err(gave_up) => {
             tracing::warn!(
                 %signer,
@@ -149,14 +139,15 @@ struct RoleAssignment {
     granted_at_timestamp: String,
 }
 
-/// When `signer` was last granted `role`, or `None` if the subgraph doesn't show it holding it.
+/// When `signer` was last granted `role`. Not showing it holding the role is an error, so a grant
+/// the subgraph has yet to read is asked for again.
 async fn fetch_grant(
     endpoint: &Url,
     api_key: Option<&str>,
     role: B256,
     signer: Address,
     timeout: Duration,
-) -> anyhow::Result<Option<OffsetDateTime>> {
+) -> anyhow::Result<OffsetDateTime> {
     let id = format!("0x{}{}", hex::encode(role), hex::encode(signer));
     let body = serde_json::json!({ "query": GRANT_QUERY, "variables": { "id": id } });
     // The address is left out of each error, since it may hold a secret.
@@ -192,8 +183,9 @@ async fn fetch_grant(
             response.errors
         );
     };
+    let not_shown = || anyhow::anyhow!("the subgraph does not show the key holding the role");
     let Some(assignment) = data.role_assignment.filter(|assignment| assignment.active) else {
-        return Ok(None);
+        return Err(not_shown());
     };
     let seconds: i64 = assignment.granted_at_timestamp.parse().map_err(|err| {
         anyhow::anyhow!(
@@ -203,9 +195,9 @@ async fn fetch_grant(
     })?;
     // The subgraph records 0 for an account it has never seen granted the role.
     if seconds <= 0 {
-        return Ok(None);
+        return Err(not_shown());
     }
-    Ok(Some(OffsetDateTime::from_unix_timestamp(seconds)?))
+    Ok(OffsetDateTime::from_unix_timestamp(seconds)?)
 }
 
 #[cfg(test)]
@@ -257,16 +249,7 @@ mod tests {
 
     async fn read_from(server: &MockServer) -> KeyWait {
         let endpoint: Url = server.uri().parse().unwrap();
-        read(
-            Some(&endpoint),
-            None,
-            ROLE,
-            SIGNER,
-            HOUR,
-            startup(),
-            TEST_WAIT,
-        )
-        .await
+        read(Some(&endpoint), None, ROLE, SIGNER, HOUR, TEST_WAIT).await
     }
 
     #[tokio::test]
@@ -290,7 +273,6 @@ mod tests {
             ROLE,
             SIGNER,
             HOUR,
-            startup(),
             TEST_WAIT,
         )
         .await;
@@ -315,9 +297,10 @@ mod tests {
         assert_eq!(key_wait.remaining(startup()), None);
     }
 
-    /// The grant may be newer than what the subgraph has read so far.
+    /// Like a read that fails: holding offers on every restart would stop them for good if the
+    /// subgraph dipper reads never shows the grant.
     #[tokio::test]
-    async fn a_key_the_subgraph_shows_without_the_role_waits_an_hour_from_startup() {
+    async fn a_key_the_subgraph_never_shows_with_the_role_does_not_hold_offers() {
         for body in [
             serde_json::json!({ "data": { "roleAssignment": null } }),
             assignment(
@@ -333,8 +316,42 @@ mod tests {
             let key_wait = read_from(&server).await;
 
             //* Then
-            assert_eq!(key_wait.remaining(startup()), Some(HOUR), "{body}");
+            assert_eq!(key_wait, KeyWait::NONE, "{body}");
         }
+    }
+
+    /// A grant made just before startup that the subgraph reads a moment later is still waited out.
+    #[tokio::test]
+    async fn a_grant_the_subgraph_shows_a_moment_after_startup_is_waited_out() {
+        //* Given
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({ "data": { "roleAssignment": null } })),
+            )
+            .up_to_n_times(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(granted(startup())))
+            .mount(&server)
+            .await;
+        let endpoint: Url = server.uri().parse().unwrap();
+
+        //* When
+        let key_wait = read(
+            Some(&endpoint),
+            None,
+            ROLE,
+            SIGNER,
+            HOUR,
+            Duration::from_secs(5),
+        )
+        .await;
+
+        //* Then
+        assert_eq!(key_wait.remaining(startup()), Some(HOUR));
     }
 
     #[tokio::test]
@@ -383,7 +400,6 @@ mod tests {
             ROLE,
             SIGNER,
             HOUR,
-            startup(),
             Duration::from_secs(5),
         )
         .await;
@@ -395,7 +411,7 @@ mod tests {
     #[tokio::test]
     async fn with_no_subgraph_offers_are_not_held() {
         //* When
-        let key_wait = read(None, None, ROLE, SIGNER, HOUR, startup(), TEST_WAIT).await;
+        let key_wait = read(None, None, ROLE, SIGNER, HOUR, TEST_WAIT).await;
 
         //* Then
         assert_eq!(key_wait, KeyWait::NONE);
@@ -419,7 +435,6 @@ mod tests {
             ROLE,
             SIGNER,
             Duration::ZERO,
-            startup(),
             TEST_WAIT,
         )
         .await;

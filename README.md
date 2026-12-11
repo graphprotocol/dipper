@@ -103,7 +103,7 @@ Three safeguards keep this honest. If more than 50% of the DIPs-accepting indexe
 
 ### Changing the key dipper signs with
 
-Indexers trust the keys that hold `AGREEMENT_MANAGER_ROLE` on the RecurringAgreementManager, and they re-read that list from the indexing-payments subgraph on a timer. With indexer-rs's default settings, an indexer can take up to 35 minutes to trust a newly granted key: it re-reads every 5 minutes, from a copy of the subgraph that may be 30 minutes behind the chain. So dipper sends no offers until its key has held the role for `signer.new_key_wait` seconds, 1 hour by default. At startup it reads when the key was granted from the indexing-payments subgraph, and counts a key the subgraph doesn't show with the role yet as granted then. If no subgraph is configured, or it doesn't answer within 30 seconds, dipper logs that and sends offers without waiting.
+Indexers trust the keys that hold `AGREEMENT_MANAGER_ROLE` on the RecurringAgreementManager, and they re-read that list from the indexing-payments subgraph on a timer. With indexer-rs's default settings, an indexer can take up to 35 minutes to trust a newly granted key: it re-reads every 5 minutes, from a copy of the subgraph that may be 30 minutes behind the chain. So dipper sends no offers until its key has held the role for `signer.new_key_wait` seconds, 1 hour by default. At startup it reads when the key was granted from the indexing-payments subgraph. If no subgraph is configured, or it doesn't show the grant within 30 seconds, dipper logs that and sends offers without waiting.
 
 To change keys with no pause in offers:
 
