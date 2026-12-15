@@ -100,7 +100,8 @@ where
 
             tracing::debug!("starting expiration scan");
 
-            // Fetch chain time from chain_listener state
+            // The chain listener's saved time: every change up to it is saved, or set aside and
+            // skipped by the expiry query, so an accept read but not saved can't expire its offer.
             let chain_ts = match chain_id {
                 None => None,
                 Some(cid) => match registry.get_chain_listener_state(cid).await {

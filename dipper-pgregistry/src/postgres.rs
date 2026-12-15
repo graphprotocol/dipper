@@ -2209,9 +2209,8 @@ impl PgRegistry {
     // Deadline expiration operations
     // =========================================================================
 
-    /// Get `Created` agreements whose RCA deadline has passed.
-    ///
-    /// Compares `terms.deadline` against `chain_timestamp` (block time).
+    /// Get `Created` agreements whose deadline is before `chain_timestamp` (block time), skipping
+    /// those with an on-chain change the chain listener set aside, as the change may be their accept.
     #[expect(
         clippy::cast_possible_wrap,
         reason = "predates this lint; fix when next touched"
@@ -2241,6 +2240,11 @@ impl PgRegistry {
             FROM dipper_reg_indexing_agreements
             WHERE status = $1
               AND CAST(terms->>'deadline' AS bigint) < $3
+              AND NOT EXISTS (
+                  SELECT 1
+                  FROM dipper_chain_listener_set_aside_changes AS set_aside
+                  WHERE set_aside.agreement_id = dipper_reg_indexing_agreements.id
+              )
             ORDER BY CAST(terms->>'deadline' AS bigint) ASC
             LIMIT CASE WHEN $2 > 0 THEN $2 ELSE NULL END
             "#,
