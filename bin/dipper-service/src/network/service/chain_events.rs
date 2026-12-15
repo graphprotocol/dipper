@@ -1499,6 +1499,47 @@ mod tests {
         }))
     }
 
+    /// Whether the subgraph source takes a page of `entities` as reaching the latest block.
+    async fn page_reaches_head(entities: Vec<serde_json::Value>) -> bool {
+        let server = wiremock::MockServer::start().await;
+        expect_single_query(&server, agreements_response(entities)).await;
+        event_source_for(&server)
+            .get_changed_agreements(&Cursor::genesis(), None)
+            .await
+            .expect("the page is read")
+            .reaches_head
+    }
+
+    /// A page reaches the latest block only when it holds every change up to it: not when it's
+    /// full, as more may follow, nor when a malformed entity was dropped from it.
+    #[tokio::test]
+    async fn test_get_changed_agreements_reaches_the_head_only_with_every_change_read() {
+        let entity = |n: u16| {
+            let mut id = [0; 16];
+            id[14..].copy_from_slice(&n.to_be_bytes());
+            entity_json(IndexingAgreementId::from_bytes(id))
+        };
+        let full_page = u16::try_from(SUBGRAPH_PAGE_SIZE).expect("a page fits in u16");
+        let mut malformed = entity(2);
+        malformed["state"] = serde_json::json!("Garbage");
+        let mut unlocatable = malformed.clone();
+        unlocatable["lastStateChangeBlock"] = serde_json::json!("not-a-number");
+
+        assert!(page_reaches_head(vec![entity(1)]).await, "a short page");
+        assert!(
+            !page_reaches_head((1..=full_page).map(entity).collect()).await,
+            "a full page"
+        );
+        assert!(
+            !page_reaches_head(vec![entity(1), malformed]).await,
+            "a malformed entity at a known block"
+        );
+        assert!(
+            !page_reaches_head(vec![entity(1), unlocatable]).await,
+            "a malformed entity at no known block"
+        );
+    }
+
     /// Reading agreements by id asks for those ids of the payer and the block it is answered at,
     /// parses what comes back as a page does, and reports a malformed entity as unreadable rather
     /// than leaving it out, which would read as the agreement having no state.
