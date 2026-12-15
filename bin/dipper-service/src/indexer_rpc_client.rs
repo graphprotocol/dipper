@@ -1,17 +1,6 @@
-//! # Indexer client
-//!
-//! The indexer client is responsible for communicating directly with the indexers.
-//!
-//! # Timeouts
-//!
-//! The gRPC client has configurable timeouts to protect against unresponsive indexers.
-//! The default request timeout (240s) is set to cover indexer-rs IPFS retry worst case:
-//! - IPFS fetch timeout: 30s per attempt
-//! - Retry delays: 10s, 20s, 40s (exponential backoff)
-//! - 4 attempts worst case: 30s + 10s + 30s + 20s + 30s + 40s + 30s = 190s
-//! - Buffer: 50s
-//!
-//! If the timeout is too short, legitimate proposals may fail during IPFS retries.
+//! Sends proposals to indexers over gRPC. Before answering, indexer-rs checks the subgraph's files
+//! on IPFS, which takes 50s at worst, and asks callers to wait at least 80s. The default request
+//! timeout (240s) leaves room for that, so a slow check is not cut off.
 
 use std::{
     str::FromStr,

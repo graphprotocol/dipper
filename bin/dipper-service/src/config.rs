@@ -978,11 +978,8 @@ fn default_max_retries() -> u32 {
 #[derive(Debug, Clone, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct IndexerClientConfig {
-    /// Request timeout in seconds (default: 240).
-    ///
-    /// This must be long enough to cover indexer-rs IPFS retry worst case (190s)
-    /// plus buffer. indexer-rs retries IPFS fetches up to 4 times with exponential
-    /// backoff (30s timeout + 10s/20s/40s delays = 190s worst case).
+    /// Request timeout in seconds (default: 240). indexer-rs asks callers to wait at least
+    /// 80s, since its check of the subgraph's files on IPFS takes up to 50s.
     #[serde(default = "default_indexer_request_timeout")]
     #[serde_as(as = "serde_with::DurationSeconds")]
     pub request_timeout: Duration,
@@ -1000,7 +997,7 @@ pub struct IndexerClientConfig {
 }
 
 fn default_indexer_request_timeout() -> Duration {
-    Duration::from_secs(240) // 190s IPFS worst case + 50s buffer
+    Duration::from_secs(240) // well above the 80s indexer-rs asks for
 }
 
 fn default_indexer_connect_timeout() -> Duration {
