@@ -1310,10 +1310,12 @@ fn warn_still_failing_set_aside(
         return;
     }
     tracing::warn!(
+        event = "chain_listener_set_aside_changes_failing",
         agreement_count = ids.len(),
         agreement_ids = %listed_ids(&ids),
         error = failing.first().map(|(_, reason)| reason.as_str()).unwrap_or_default(),
-        "On-chain changes set aside after failing to apply still fail; trying them again every poll"
+        "On-chain changes set aside after failing to apply still fail; trying them again every \
+         poll, and an offer among them can't expire until its change applies"
     );
 }
 
@@ -6306,6 +6308,10 @@ mod tests {
             .collect();
         assert_eq!(warned.len(), 1, "{logged}");
         assert!(warned[0].contains("still fail"), "{logged}");
+        assert!(
+            warned[0].contains("chain_listener_set_aside_changes_failing"),
+            "tagged for an alert, as an offer among them can't expire: {logged}"
+        );
         assert!(warned[0].contains("failed to apply the change"), "{logged}");
     }
 
