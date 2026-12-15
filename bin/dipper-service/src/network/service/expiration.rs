@@ -1,7 +1,6 @@
-//! Expires `Created` agreements whose RCA deadline has passed on-chain.
-//!
-//! Compares deadlines against the chain_listener's block timestamp, not wall
-//! clock time. Stays dormant when no chain time is available.
+//! Expires `Created` agreements whose RCA deadline has passed on-chain, judged by the chain
+//! listener's saved block time rather than the wall clock. Stays dormant when no chain time is
+//! available.
 
 use std::{future::Future, time::Duration};
 
@@ -127,13 +126,9 @@ where
 
             dormant_cycles = 0;
 
-            // Hold expiration back by the configured grace period: only agreements
-            // whose deadline is at least `grace` seconds behind chain time are
-            // considered expired. This lets the chain_listener sync a
-            // within-deadline on-chain accept (flipping the row to
-            // `AcceptedOnChain`) before we mark it `Expired`, so a lagging local
-            // row can't produce a premature `expired` that contradicts a later
-            // `accepted`.
+            // Expire only agreements whose deadline is at least `grace` behind chain time, so an
+            // accept made by the deadline has that long to flip the row to `AcceptedOnChain` before
+            // an `expired` could contradict it.
             let expiry_threshold = chain_ts.saturating_sub(config.grace.as_secs());
 
             // Query expired agreements using chain time (with timeout)
@@ -194,11 +189,9 @@ where
                             "agreement state transition"
                         );
 
-                        // The `request.expired` event is NOT emitted here. The row
-                        // is now `Expired`; `sweep_pending_expired_events` on the
-                        // chain_listener tick announces it durably -- and skips any
-                        // row recovered to `AcceptedOnChain` in the meantime, so a
-                        // premature expiry never contradicts a later `accepted`.
+                        // `request.expired` isn't emitted here: the chain listener's sweep
+                        // announces it from the row, skipping any recovered to `AcceptedOnChain`
+                        // since, so an early expiry never contradicts a later accept.
 
                         // Clean up pending cancellations: the replacement expired
                         // before on-chain acceptance, so old agreements stay active.
@@ -639,10 +632,9 @@ mod tests {
 
     #[tokio::test]
     async fn test_marks_expired_agreement_once() {
-        // The expiration service marks the agreement `Expired`; the chain_listener
-        // sweep emits `request.expired` from the row. Assert the mark happened
-        // exactly once. (The `request_proposed_at`/`request_expired_at` derivation
-        // moved to `PendingExpiredEvent::from_row` and is covered there.)
+        // The service marks the agreement `Expired` exactly once. The chain listener's sweep
+        // emits `request.expired` from the row, and `PendingExpiredEvent::from_row` covers how
+        // its times are derived.
         const CHAIN_TS: u64 = 1_700_000_000;
         let deployment: DeploymentId = "QmTXzATwNfgGVukV1fX2T6xw9f6LAYRVWpsdXyRWzUR2H9"
             .parse()
