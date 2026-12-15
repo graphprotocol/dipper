@@ -346,9 +346,10 @@ where
         }
     }
 
-    // An agreement an unanswered offer is set to replace is cancelled once that offer is accepted,
-    // and kept if the offer fails, so this pass leaves it alone.
-    let awaiting_replacement = awaiting_replacement(&ctx.registry, &active_agreements).await?;
+    // An agreement that an offer in the target is set to replace is cancelled once that offer is
+    // accepted, and kept if the offer fails, so this pass leaves it alone.
+    let awaiting_replacement =
+        awaiting_replacement(&ctx.registry, &active_agreements, &target_ids).await?;
 
     // Compute the diff. New offers fill only what the agreements kept and the held slots leave
     // of the target, in IISA's order, and never for an indexer holding a slot.
@@ -2829,6 +2830,34 @@ mod lifecycle_event_tests {
         assert!(queue.proposals.lock().unwrap().is_empty());
     }
 
+    /// Cancelling the request withdraws the offer, so the agreement it was to replace goes too.
+    #[tokio::test]
+    async fn cancels_both_sides_of_a_swap_when_the_request_is_cancelled() {
+        let old = agreement(indexer_id(0x51), IndexingAgreementStatus::AcceptedOnChain);
+        let offer = agreement(indexer_id(0x52), IndexingAgreementStatus::Created);
+        let ctx = build_ctx(
+            MockRegistry {
+                pending_cancellations: HashMap::from([(offer.id, vec![old.id])]),
+                active_agreements: vec![old.clone(), offer.clone()],
+                ..Default::default()
+            },
+            MockIisa::default(),
+            MockQueue::default(),
+            MockChainClient::default(),
+            CapturingEventsProducer::new(),
+            indexer_urls::Snapshot::new(),
+        );
+        let cancelled = Cancelled::of(&ctx);
+
+        run(ctx, 0).await.expect("handler ok");
+
+        let on_chain: HashSet<_> = cancelled.on_chain.lock().unwrap().iter().copied().collect();
+        assert_eq!(
+            on_chain,
+            HashSet::from([*old.id.as_bytes(), *offer.id.as_bytes()])
+        );
+    }
+
     #[tokio::test]
     async fn emits_shortfall_when_coverage_drops_below_target() {
         // An indexer leaves the target group and IISA can't replace it, so coverage falls below
@@ -3236,20 +3265,21 @@ fn unmarked(
     Unpaired::Failed
 }
 
-/// The indexers whose agreement in `active` an offer still waiting for an answer is set to
-/// cancel once accepted.
+/// The indexers whose agreement in `active` an unanswered offer in the target is set to cancel
+/// once accepted. An offer the target drops is withdrawn in this pass, so it keeps nothing.
 async fn awaiting_replacement<R>(
     registry: &R,
     active: &[crate::registry::IndexingAgreement],
+    target_ids: &HashSet<IndexerId>,
 ) -> JobResult<HashSet<IndexerId>>
 where
     R: PendingCancellationRegistry + Sync,
 {
     let mut replaced = HashSet::new();
-    for offer in active
-        .iter()
-        .filter(|agreement| agreement.status == IndexingAgreementStatus::Created)
-    {
+    for offer in active.iter().filter(|agreement| {
+        agreement.status == IndexingAgreementStatus::Created
+            && target_ids.contains(&agreement.indexer.id)
+    }) {
         let pending = registry
             .get_pending_cancellations_by_new_agreement(offer.id)
             .await
