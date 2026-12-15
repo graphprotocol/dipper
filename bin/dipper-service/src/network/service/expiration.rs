@@ -439,6 +439,7 @@ mod tests {
             _chain_id: u64,
             _cursor: &super::super::chain_events::Cursor,
             _last_processed_block_timestamp: Option<u64>,
+            _last_seen_block_timestamp: Option<u64>,
         ) -> RegistryResult<()> {
             Ok(())
         }
@@ -675,6 +676,7 @@ mod tests {
             last_processed_block: 500,
             last_processed_id: None,
             last_processed_block_timestamp: Some(CHAIN_TS),
+            last_seen_block_timestamp: Some(CHAIN_TS),
         }));
         let agreement =
             make_expired_agreement(deployment, protocol_network, indexer_id, created_at);
@@ -736,6 +738,7 @@ mod tests {
             last_processed_block: 500,
             last_processed_id: None,
             last_processed_block_timestamp: Some(chain_ts),
+            last_seen_block_timestamp: Some(chain_ts),
         }));
         let (handle, service) = new(Ctx {
             registry,
@@ -773,6 +776,7 @@ mod tests {
             last_processed_block: 500,
             last_processed_id: None,
             last_processed_block_timestamp: Some(CHAIN_TS),
+            last_seen_block_timestamp: Some(CHAIN_TS),
         }));
 
         let ctx = Ctx {
@@ -811,6 +815,7 @@ mod tests {
             last_processed_block: 500,
             last_processed_id: None,
             last_processed_block_timestamp: Some(1_700_000_000),
+            last_seen_block_timestamp: Some(1_700_000_000),
         }));
 
         let ctx = Ctx {
@@ -905,6 +910,7 @@ mod tests {
             last_processed_block: 100,
             last_processed_id: None,
             last_processed_block_timestamp: None,
+            last_seen_block_timestamp: None,
         }));
 
         let ctx = Ctx {
@@ -938,6 +944,7 @@ mod tests {
             last_processed_block: 500,
             last_processed_id: None,
             last_processed_block_timestamp: Some(1700000000),
+            last_seen_block_timestamp: Some(1700000000),
         }));
 
         let ctx = Ctx {

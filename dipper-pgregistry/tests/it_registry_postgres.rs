@@ -1965,7 +1965,13 @@ async fn update_chain_listener_state_creates_new_record() {
 
     //* When
     registry
-        .update_chain_listener_state(42161, 12345678, Some(cursor_id), Some(1700000000))
+        .update_chain_listener_state(
+            42161,
+            12345678,
+            Some(cursor_id),
+            Some(1700000000),
+            Some(1700000600),
+        )
         .await
         .expect("Should create state");
 
@@ -1990,6 +1996,11 @@ async fn update_chain_listener_state_creates_new_record() {
         Some(1700000000),
         "Timestamp should match"
     );
+    assert_eq!(
+        state.last_seen_block_timestamp,
+        Some(1700000600),
+        "Newest block time read should match"
+    );
 }
 
 #[tokio::test]
@@ -2000,14 +2011,20 @@ async fn update_chain_listener_state_upserts_existing() {
 
     // Create initial state
     registry
-        .update_chain_listener_state(42161, 1000, None, Some(1700000000))
+        .update_chain_listener_state(42161, 1000, None, Some(1700000000), Some(1700000000))
         .await
         .expect("Should create state");
 
     //* When
     let new_id = IndexingAgreementId::from_bytes([9u8; 16]);
     registry
-        .update_chain_listener_state(42161, 2000, Some(new_id), Some(1700001000))
+        .update_chain_listener_state(
+            42161,
+            2000,
+            Some(new_id),
+            Some(1700001000),
+            Some(1700001600),
+        )
         .await
         .expect("Should update state");
 
@@ -2030,6 +2047,11 @@ async fn update_chain_listener_state_upserts_existing() {
         state.last_processed_block_timestamp,
         Some(1700001000),
         "Timestamp should be updated"
+    );
+    assert_eq!(
+        state.last_seen_block_timestamp,
+        Some(1700001600),
+        "Newest block time read should be updated"
     );
 }
 

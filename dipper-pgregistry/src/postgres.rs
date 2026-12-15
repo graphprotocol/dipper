@@ -52,6 +52,9 @@ pub struct ChainListenerStateRow {
     /// strongly-typed `IndexingAgreementId`.
     pub last_processed_id: Option<dipper_core::ids::IndexingAgreementId>,
     pub last_processed_block_timestamp: Option<u64>,
+    /// Time (epoch seconds) of the newest block the chain listener has read, whether or not the
+    /// changes up to it are saved.
+    pub last_seen_block_timestamp: Option<u64>,
 }
 
 /// An on-chain change to an agreement the chain listener set aside after it kept failing to apply:
@@ -2824,14 +2827,17 @@ impl PgRegistry {
         &self,
         chain_id: u64,
     ) -> Result<Option<ChainListenerStateRow>, Error> {
-        let row: Option<(
+        type Row = (
             i64,
             i64,
             Option<dipper_core::ids::IndexingAgreementId>,
             Option<i64>,
-        )> = sqlx::query_as(
+            Option<i64>,
+        );
+        let row: Option<Row> = sqlx::query_as(
             r#"
-            SELECT chain_id, last_processed_block, last_processed_id, last_processed_block_timestamp
+            SELECT chain_id, last_processed_block, last_processed_id, last_processed_block_timestamp,
+                last_seen_block_timestamp
             FROM dipper_chain_listener_state
             WHERE chain_id = $1
             "#,
@@ -2840,12 +2846,15 @@ impl PgRegistry {
         .fetch_optional(&self.pool)
         .await?;
 
-        Ok(row.map(|(chain_id, block, id, ts)| ChainListenerStateRow {
-            chain_id: chain_id as u64,
-            last_processed_block: block as u64,
-            last_processed_id: id,
-            last_processed_block_timestamp: ts.map(|t| t as u64),
-        }))
+        Ok(
+            row.map(|(chain_id, block, id, ts, seen)| ChainListenerStateRow {
+                chain_id: chain_id as u64,
+                last_processed_block: block as u64,
+                last_processed_id: id,
+                last_processed_block_timestamp: ts.map(|t| t as u64),
+                last_seen_block_timestamp: seen.map(|t| t as u64),
+            }),
+        )
     }
 
     /// Update the chain listener state for a given chain ID.
@@ -2863,17 +2872,20 @@ impl PgRegistry {
         last_processed_block: u64,
         last_processed_id: Option<dipper_core::ids::IndexingAgreementId>,
         last_processed_block_timestamp: Option<u64>,
+        last_seen_block_timestamp: Option<u64>,
     ) -> Result<(), Error> {
         sqlx::query(
             r#"
             INSERT INTO dipper_chain_listener_state
-                (chain_id, last_processed_block, last_processed_id, last_processed_block_timestamp, updated_at)
-            VALUES ($1, $2, $3, $4, timezone('UTC', now()))
+                (chain_id, last_processed_block, last_processed_id, last_processed_block_timestamp,
+                 last_seen_block_timestamp, updated_at)
+            VALUES ($1, $2, $3, $4, $5, timezone('UTC', now()))
             ON CONFLICT (chain_id)
             DO UPDATE SET
                 last_processed_block = EXCLUDED.last_processed_block,
                 last_processed_id = EXCLUDED.last_processed_id,
                 last_processed_block_timestamp = EXCLUDED.last_processed_block_timestamp,
+                last_seen_block_timestamp = EXCLUDED.last_seen_block_timestamp,
                 updated_at = EXCLUDED.updated_at
             "#,
         )
@@ -2881,6 +2893,7 @@ impl PgRegistry {
         .bind(last_processed_block as i64)
         .bind(last_processed_id)
         .bind(last_processed_block_timestamp.map(|t| t as i64))
+        .bind(last_seen_block_timestamp.map(|t| t as i64))
         .execute(&self.pool)
         .await?;
 

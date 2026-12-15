@@ -1454,6 +1454,7 @@ mod lifecycle_event_tests {
             _chain_id: u64,
             _cursor: &crate::network::service::chain_events::Cursor,
             _last_processed_block_timestamp: Option<u64>,
+            _last_seen_block_timestamp: Option<u64>,
         ) -> RegistryResult<()> {
             unimplemented!()
         }
@@ -3623,6 +3624,7 @@ mod deadline_clock_tests {
             _chain_id: u64,
             _cursor: &Cursor,
             _last_processed_block_timestamp: Option<u64>,
+            _last_seen_block_timestamp: Option<u64>,
         ) -> Result<(), crate::registry::Error> {
             Ok(())
         }
@@ -3634,6 +3636,7 @@ mod deadline_clock_tests {
             last_processed_block: 1,
             last_processed_id: None,
             last_processed_block_timestamp: ts,
+            last_seen_block_timestamp: ts,
         }
     }
 

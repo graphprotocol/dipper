@@ -1095,6 +1095,7 @@ impl crate::network::service::chain_listener::ChainListenerStateRegistry for Reg
                     last_processed_block: row.last_processed_block,
                     last_processed_id: row.last_processed_id,
                     last_processed_block_timestamp: row.last_processed_block_timestamp,
+                    last_seen_block_timestamp: row.last_seen_block_timestamp,
                 },
             ))
     }
@@ -1104,6 +1105,7 @@ impl crate::network::service::chain_listener::ChainListenerStateRegistry for Reg
         chain_id: u64,
         cursor: &crate::network::service::chain_events::Cursor,
         last_processed_block_timestamp: Option<u64>,
+        last_seen_block_timestamp: Option<u64>,
     ) -> RegistryResult<()> {
         self.inner
             .update_chain_listener_state(
@@ -1111,6 +1113,7 @@ impl crate::network::service::chain_listener::ChainListenerStateRegistry for Reg
                 cursor.block,
                 cursor.id,
                 last_processed_block_timestamp,
+                last_seen_block_timestamp,
             )
             .await
             .map_err(Into::into)

@@ -229,6 +229,9 @@ pub struct ChainListenerState {
     /// Time (epoch seconds) of the block up to which every change is saved or set aside, which
     /// expiration takes as the current time.
     pub last_processed_block_timestamp: Option<u64>,
+    /// Time (epoch seconds) of the newest block read, saved whether or not the changes up to it
+    /// are, so a gap between the 2 times shows changes failing to save.
+    pub last_seen_block_timestamp: Option<u64>,
 }
 
 /// Create a new chain listener service
@@ -285,7 +288,7 @@ where
         // `(block, id)` together so a same-block-tie that crashed mid-page
         // is resumed from the right entity rather than re-played from the
         // block boundary.
-        let (mut cursor, mut last_persisted_timestamp) =
+        let (mut cursor, mut last_persisted_timestamp, mut last_seen_timestamp) =
             match registry.get_chain_listener_state(chain_id).await {
                 Ok(Some(state)) => {
                     tracing::info!(
@@ -299,11 +302,12 @@ where
                             id: state.last_processed_id,
                         },
                         state.last_processed_block_timestamp,
+                        state.last_seen_block_timestamp,
                     )
                 }
                 Ok(None) => {
                     tracing::info!("No previous state, starting from genesis");
-                    (Cursor::genesis(), None)
+                    (Cursor::genesis(), None, None)
                 }
                 Err(err) => {
                     tracing::error!(error = %err, "Failed to get chain listener state");
@@ -407,6 +411,7 @@ where
                 &mut cursor,
                 &mut cursor_hold,
                 &mut last_persisted_timestamp,
+                &mut last_seen_timestamp,
                 &mut last_subgraph_head,
                 &mut stall_count,
                 &mut consecutive_failures,
@@ -538,6 +543,7 @@ async fn drain_once<R, E, T, W>(
     cursor: &mut Cursor,
     cursor_hold: &mut Option<CursorHold>,
     last_persisted_timestamp: &mut Option<u64>,
+    last_seen_timestamp: &mut Option<u64>,
     last_subgraph_head: &mut u64,
     stall_count: &mut u32,
     consecutive_failures: &mut u32,
@@ -869,18 +875,28 @@ where
             *last_persisted_timestamp
         };
         let timestamp_changed = timestamp_to_persist != *last_persisted_timestamp;
-        if advance_cursor || timestamp_changed {
+        // The newest block time read is saved whatever became of the page's changes, so a gap
+        // between it and the saved time above shows changes failing to save.
+        let seen_timestamp = ratchet_timestamp.max(*last_seen_timestamp);
+        let seen_changed = seen_timestamp != *last_seen_timestamp;
+        if advance_cursor || timestamp_changed || seen_changed {
             let cursor_to_persist = if advance_cursor {
                 &new_cursor
             } else {
                 &*cursor
             };
             match registry
-                .update_chain_listener_state(chain_id, cursor_to_persist, timestamp_to_persist)
+                .update_chain_listener_state(
+                    chain_id,
+                    cursor_to_persist,
+                    timestamp_to_persist,
+                    seen_timestamp,
+                )
                 .await
             {
                 Ok(()) => {
                     *last_persisted_timestamp = timestamp_to_persist;
+                    *last_seen_timestamp = seen_timestamp;
                 }
                 Err(err) => {
                     tracing::error!(error = %err, "Failed to update chain listener state");
@@ -2579,6 +2595,7 @@ pub trait ChainListenerStateRegistry {
         chain_id: u64,
         cursor: &Cursor,
         last_processed_block_timestamp: Option<u64>,
+        last_seen_block_timestamp: Option<u64>,
     ) -> Result<(), crate::registry::Error>;
 }
 
@@ -2705,6 +2722,7 @@ mod tests {
         fail_cancel_for: std::collections::HashSet<IndexingAgreementId>,
         canceled_request_ids: std::collections::HashSet<IndexingRequestId>,
         chain_listener_state_updates: Vec<(Cursor, Option<u64>)>,
+        chain_listener_seen_times: Vec<Option<u64>>,
         initial_last_processed_block: u64,
         fail_batch: bool,
         pending_accepted: Vec<crate::registry::PendingAcceptedEvent>,
@@ -2857,6 +2875,10 @@ mod tests {
                 .unwrap()
                 .chain_listener_state_updates
                 .clone()
+        }
+
+        fn chain_listener_seen_times(&self) -> Vec<Option<u64>> {
+            self.state.lock().unwrap().chain_listener_seen_times.clone()
         }
 
         fn set_fail_batch(&self, fail: bool) {
@@ -3737,6 +3759,7 @@ mod tests {
         let (_tx_stop, mut rx_stop) = mpsc::channel::<()>(1);
         drain_once(
             &mut Cursor::genesis(),
+            &mut None,
             &mut None,
             &mut None,
             &mut 0,
@@ -5083,6 +5106,7 @@ mod tests {
                 last_processed_block,
                 last_processed_id: None,
                 last_processed_block_timestamp: None,
+                last_seen_block_timestamp: None,
             }))
         }
 
@@ -5091,12 +5115,15 @@ mod tests {
             _chain_id: u64,
             cursor: &Cursor,
             last_processed_block_timestamp: Option<u64>,
+            last_seen_block_timestamp: Option<u64>,
         ) -> crate::registry::Result<()> {
-            self.state
-                .lock()
-                .unwrap()
+            let mut state = self.state.lock().unwrap();
+            state
                 .chain_listener_state_updates
                 .push((cursor.clone(), last_processed_block_timestamp));
+            state
+                .chain_listener_seen_times
+                .push(last_seen_block_timestamp);
             Ok(())
         }
     }
@@ -5504,6 +5531,7 @@ mod tests {
 
         let mut cursor = Cursor::genesis();
         let mut last_persisted_timestamp: Option<u64> = None;
+        let mut last_seen_timestamp = last_persisted_timestamp;
         let mut last_subgraph_head: u64 = 0;
         let mut stall_count: u32 = 0;
         let mut consecutive_failures: u32 = 0;
@@ -5514,6 +5542,7 @@ mod tests {
             &mut cursor,
             &mut None,
             &mut last_persisted_timestamp,
+            &mut last_seen_timestamp,
             &mut last_subgraph_head,
             &mut stall_count,
             &mut consecutive_failures,
@@ -5606,6 +5635,7 @@ mod tests {
             since,
         });
         let mut last_persisted_timestamp: Option<u64> = None;
+        let mut last_seen_timestamp = last_persisted_timestamp;
         let mut last_subgraph_head: u64 = 0;
         let mut stall_count: u32 = 0;
         let mut consecutive_failures: u32 = 0;
@@ -5618,6 +5648,7 @@ mod tests {
                 &mut cursor,
                 &mut cursor_hold,
                 &mut last_persisted_timestamp,
+                &mut last_seen_timestamp,
                 &mut last_subgraph_head,
                 &mut stall_count,
                 &mut consecutive_failures,
@@ -5662,7 +5693,28 @@ mod tests {
 
         assert_eq!(
             registry.chain_listener_state_updates(),
-            vec![(Cursor::at_block(101), Some(1_700_000_000))]
+            vec![
+                (Cursor::genesis(), None),
+                (Cursor::at_block(101), Some(1_700_000_000))
+            ]
+        );
+    }
+
+    /// The newest block time read is saved even while a page's changes fail to apply, so the gap
+    /// between it and the saved time shows the stall.
+    #[tokio::test]
+    async fn test_drain_saves_the_newest_block_time_while_a_page_is_held() {
+        let (registry, event_source, _) = a_page_accepting_an_agreement();
+
+        drain_page(&registry, &event_source, &[true], None).await;
+
+        assert_eq!(
+            registry.chain_listener_state_updates(),
+            vec![(Cursor::genesis(), None)]
+        );
+        assert_eq!(
+            registry.chain_listener_seen_times(),
+            vec![Some(1_700_000_000)]
         );
     }
 
@@ -5735,6 +5787,7 @@ mod tests {
         event_source.set_latest_block_timestamp(Some(1_700_000_000));
         let mut cursor = Cursor::genesis();
         let mut last_persisted_timestamp: Option<u64> = None;
+        let mut last_seen_timestamp = last_persisted_timestamp;
         let mut last_subgraph_head: u64 = 0;
         let mut stall_count: u32 = 0;
         let mut consecutive_failures: u32 = 0;
@@ -5755,6 +5808,7 @@ mod tests {
                     &mut cursor,
                     &mut None,
                     &mut last_persisted_timestamp,
+                    &mut last_seen_timestamp,
                     &mut last_subgraph_head,
                     &mut stall_count,
                     &mut consecutive_failures,
@@ -5845,7 +5899,7 @@ mod tests {
         assert!(registry.set_aside().is_empty());
         assert_eq!(
             registry.chain_listener_state_updates(),
-            vec![],
+            vec![(Cursor::genesis(), None)],
             "no time saved"
         );
         let hold = hold.expect("still held");
@@ -5887,6 +5941,7 @@ mod tests {
         let mut cursor = Cursor::genesis();
         let mut cursor_hold = None;
         let mut last_persisted_timestamp: Option<u64> = None;
+        let mut last_seen_timestamp = last_persisted_timestamp;
         let mut last_subgraph_head: u64 = 0;
         let mut stall_count: u32 = 0;
         let mut consecutive_failures: u32 = 0;
@@ -5911,6 +5966,7 @@ mod tests {
                 &mut cursor,
                 &mut cursor_hold,
                 &mut last_persisted_timestamp,
+                &mut last_seen_timestamp,
                 &mut last_subgraph_head,
                 &mut stall_count,
                 &mut consecutive_failures,
@@ -6444,6 +6500,7 @@ mod tests {
 
         let mut cursor = Cursor::genesis();
         let mut last_persisted_timestamp = Some(now);
+        let mut last_seen_timestamp = last_persisted_timestamp;
         let mut last_subgraph_head: u64 = 0;
         let mut stall_count: u32 = 0;
         let mut consecutive_failures: u32 = 0;
@@ -6454,6 +6511,7 @@ mod tests {
             &mut cursor,
             &mut None,
             &mut last_persisted_timestamp,
+            &mut last_seen_timestamp,
             &mut last_subgraph_head,
             &mut stall_count,
             &mut consecutive_failures,
@@ -6539,6 +6597,7 @@ mod tests {
 
         let mut cursor = Cursor::genesis();
         let mut last_persisted_timestamp: Option<u64> = None;
+        let mut last_seen_timestamp = last_persisted_timestamp;
         let mut last_subgraph_head: u64 = 0;
         let mut stall_count: u32 = 0;
         let mut consecutive_failures: u32 = 0;
@@ -6549,6 +6608,7 @@ mod tests {
             &mut cursor,
             &mut None,
             &mut last_persisted_timestamp,
+            &mut last_seen_timestamp,
             &mut last_subgraph_head,
             &mut stall_count,
             &mut consecutive_failures,
@@ -6590,6 +6650,7 @@ mod tests {
 
         let mut cursor = Cursor::genesis();
         let mut last_persisted_timestamp = Some(now - downtime_secs);
+        let mut last_seen_timestamp = last_persisted_timestamp;
         let mut last_subgraph_head: u64 = 0;
         let mut stall_count: u32 = 0;
         let mut consecutive_failures: u32 = 0;
@@ -6600,6 +6661,7 @@ mod tests {
             &mut cursor,
             &mut None,
             &mut last_persisted_timestamp,
+            &mut last_seen_timestamp,
             &mut last_subgraph_head,
             &mut stall_count,
             &mut consecutive_failures,
