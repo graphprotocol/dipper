@@ -2667,6 +2667,7 @@ dependencies = [
  "dipper-core",
  "indexer-dips",
  "jsonrpsee",
+ "prost 0.14.4",
  "serde",
  "serde_with",
  "thegraph-core",

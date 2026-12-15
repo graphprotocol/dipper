@@ -232,4 +232,68 @@ mod tests {
              This likely means the sol! struct definition does not match the on-chain contract."
         );
     }
+
+    /// indexer-dips follows indexer-rs main, where a renumbered or retyped field would still
+    /// compile here while indexers on a released indexer-rs misread it. These bytes catch that.
+    #[test]
+    fn test_proposal_messages_keep_their_wire_layout() {
+        use indexer_client::rpc::{
+            Accepted, Outcome, RejectReason, Rejected, SubmitAgreementProposalRequest,
+            SubmitAgreementProposalResponse,
+        };
+        use prost::Message;
+
+        let request = SubmitAgreementProposalRequest {
+            version: 1,
+            signed_rca: vec![0xaa, 0xbb],
+        };
+        // Field 1 holds the number 1, then field 2 holds 2 bytes.
+        assert_eq!(
+            request.encode_to_vec(),
+            [0x08, 0x01, 0x12, 0x02, 0xaa, 0xbb]
+        );
+
+        // Field 1 holds an empty Accepted.
+        let accepted = SubmitAgreementProposalResponse::decode([0x0a, 0x00].as_slice()).unwrap();
+        assert_eq!(accepted.outcome, Some(Outcome::Accepted(Accepted {})));
+
+        // Field 2 holds a Rejected, with reason 10 in its field 1 and "busy" in its field 2.
+        let rejected_bytes = [0x12, 0x08, 0x08, 0x0a, 0x12, 0x04, b'b', b'u', b's', b'y'];
+        let rejected = SubmitAgreementProposalResponse::decode(rejected_bytes.as_slice()).unwrap();
+        assert_eq!(
+            rejected.outcome,
+            Some(Outcome::Rejected(Rejected {
+                reason: RejectReason::CapacityExceeded as i32,
+                detail: "busy".to_string(),
+            }))
+        );
+    }
+
+    /// Dipper reads each rejection's reason by its number, so every reason must keep the number
+    /// indexer-rs sends for it.
+    #[test]
+    fn test_reject_reasons_keep_their_numbers() {
+        use indexer_client::rpc::RejectReason;
+
+        let expected = [
+            (RejectReason::Unspecified, 0),
+            (RejectReason::PriceTooLow, 1),
+            (RejectReason::DeadlineExpired, 2),
+            (RejectReason::UnsupportedNetwork, 3),
+            (RejectReason::SubgraphManifestUnavailable, 4),
+            (RejectReason::UnexpectedServiceProvider, 5),
+            (RejectReason::AgreementExpired, 6),
+            (RejectReason::UnsupportedMetadataVersion, 7),
+            (RejectReason::InvalidSignature, 8),
+            (RejectReason::SenderNotTrusted, 9),
+            (RejectReason::CapacityExceeded, 10),
+            (RejectReason::ManifestTooLarge, 11),
+            (RejectReason::ReplayDetected, 12),
+            (RejectReason::InsufficientEscrow, 13),
+            (RejectReason::IndexerUnavailable, 14),
+        ];
+        for (reason, number) in expected {
+            assert_eq!(reason as i32, number, "{reason:?} has a new number");
+        }
+    }
 }

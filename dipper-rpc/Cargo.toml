@@ -18,5 +18,8 @@ serde_with = { workspace = true, optional = true }
 thegraph-core = { workspace = true, features = ["alloy-dyn-abi", "alloy-eip712", "alloy-signers", "alloy-sol-types", "serde", "signed-message"], optional = true }
 time = { workspace = true, features = ["formatting", "parsing", "serde"], optional = true }
 
+[dev-dependencies]
+prost = "0.14"
+
 [lints]
 workspace = true
