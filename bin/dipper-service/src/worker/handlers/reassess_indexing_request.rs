@@ -1195,6 +1195,8 @@ mod lifecycle_event_tests {
         pending: HashMap<DeploymentId, Vec<IndexerId>>,
         /// Per offer, the agreements it is set to cancel once accepted.
         pending_cancellations: HashMap<IndexingAgreementId, Vec<IndexingAgreementId>>,
+        /// When true, reading an offer's pending cancellations fails.
+        pending_lookup_fails: bool,
     }
 
     #[async_trait]
@@ -1383,6 +1385,9 @@ mod lifecycle_event_tests {
             &self,
             new_agreement_id: IndexingAgreementId,
         ) -> RegistryResult<Vec<PendingCancellation>> {
+            if self.pending_lookup_fails {
+                return Err(crate::registry::Error::NoRecordsUpdated);
+            }
             Ok(self
                 .pending_cancellations
                 .get(&new_agreement_id)
@@ -2858,6 +2863,36 @@ mod lifecycle_event_tests {
         );
     }
 
+    /// A failed read of what an offer is set to replace may succeed later, so the job retries.
+    #[tokio::test]
+    async fn retries_when_it_cannot_read_what_an_offer_replaces() {
+        let offer = agreement(indexer_id(0x62), IndexingAgreementStatus::Created);
+        let ctx = build_ctx(
+            MockRegistry {
+                active_agreements: vec![
+                    agreement(indexer_id(0x61), IndexingAgreementStatus::AcceptedOnChain),
+                    offer.clone(),
+                ],
+                pending_lookup_fails: true,
+                ..Default::default()
+            },
+            MockIisa {
+                selected: vec![selected(offer.indexer.id)],
+                ..Default::default()
+            },
+            MockQueue::default(),
+            MockChainClient::default(),
+            CapturingEventsProducer::new(),
+            indexer_urls::Snapshot::new(),
+        );
+        let cancelled = Cancelled::of(&ctx);
+
+        let result = run(ctx, 1).await;
+
+        assert!(matches!(result, Err(JobError::Retryable(..))), "{result:?}");
+        cancelled.assert_nothing();
+    }
+
     #[tokio::test]
     async fn emits_shortfall_when_coverage_drops_below_target() {
         // An indexer leaves the target group and IISA can't replace it, so coverage falls below
@@ -3283,7 +3318,7 @@ where
         let pending = registry
             .get_pending_cancellations_by_new_agreement(offer.id)
             .await
-            .map_err(|err| JobError::Fatal(err.into()))?;
+            .map_err(|err| JobError::Retryable(err.into(), Duration::from_secs(5)))?;
         replaced.extend(pending.into_iter().map(|pending| pending.old_agreement_id));
     }
     Ok(active
