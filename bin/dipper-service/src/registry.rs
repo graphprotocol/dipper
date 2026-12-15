@@ -56,16 +56,9 @@ impl From<NewAgreementParams> for dipper_pgregistry::NewAgreementParams {
     }
 }
 
-/// Resolve the `remaining_accepted_indexing_agreements` value for a `terminated`
-/// lifecycle event: the number of still-accepted agreements on the deployment.
-///
-/// MUST be called AFTER the just-cancelled agreement's terminal status is persisted,
-/// so the count (which matches only `AcceptedOnChain`) excludes it and returns only
-/// the *other* agreements still active on the subgraph.
-///
-/// Returns `-1` (unknown) on a registry error rather than a misleading `0` — the
-/// proto defines `0` as "the Subgraph has no remaining accepted agreements", so a
-/// transient DB failure must not be reported as "fully unstaffed".
+/// The number of agreements still accepted on the deployment, for a `terminated` event. Call it
+/// once the cancelled agreement's end is saved, so that agreement isn't counted. A registry error
+/// gives `-1` (unknown), since `0` tells consumers the subgraph has no accepted agreements left.
 pub(crate) async fn remaining_accepted_indexing_agreements<R>(
     registry: &R,
     deployment_id: &DeploymentId,
@@ -106,7 +99,7 @@ fn filter_map_with_logging<T, E: std::fmt::Display>(
 
 /// Warn when a write changed an agreement's end after its `terminated` event went out. The event
 /// goes out again with the new end, but consumers dedupe on the agreement id and event type, so
-/// they may drop it and keep the old end.
+/// they may drop it and keep the first end they saw.
 fn warn_if_end_corrected(
     agreement_id: &IndexingAgreementId,
     correction: Option<dipper_pgregistry::EndCorrection>,
