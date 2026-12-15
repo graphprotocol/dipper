@@ -176,6 +176,9 @@ pub struct ChangedAgreementsResult {
     /// (caller's `cursor > previous` guard turns that into "don't advance"
     /// rather than "reset to genesis").
     pub cursor: Cursor,
+    /// Whether the page holds every change up to `latest_block`: false when the page cap was hit
+    /// or a malformed entity was dropped, as changes up to that block are still to be read then.
+    pub reaches_head: bool,
 }
 
 /// What a read of agreements by id found.
@@ -640,6 +643,9 @@ impl ChainEventSource for SubgraphEventSource {
             return Err(err);
         }
 
+        let reaches_head = unlocatable_failures == 0
+            && earliest_failure.is_none()
+            && response.indexing_agreements.len() < SUBGRAPH_PAGE_SIZE;
         let cursor = if unlocatable_failures > 0 {
             // Failure with no parseable position — hold at the input cursor.
             since.clone()
@@ -688,6 +694,7 @@ impl ChainEventSource for SubgraphEventSource {
             latest_block,
             latest_block_timestamp: response.meta.block.timestamp,
             cursor,
+            reaches_head,
         })
     }
 
@@ -1108,18 +1115,16 @@ pub mod mock {
                 Cursor::at_block(latest_block.saturating_add(1))
             };
 
-            let cursor = self
-                .cursor_override
-                .lock()
-                .unwrap()
-                .clone()
-                .unwrap_or(derived_cursor);
+            let cursor_override = self.cursor_override.lock().unwrap().clone();
+            let reaches_head = !truncated_at_cap && cursor_override.is_none();
+            let cursor = cursor_override.unwrap_or(derived_cursor);
 
             Ok(ChangedAgreementsResult {
                 snapshots,
                 latest_block,
                 latest_block_timestamp,
                 cursor,
+                reaches_head,
             })
         }
 

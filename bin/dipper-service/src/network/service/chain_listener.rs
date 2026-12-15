@@ -226,7 +226,8 @@ pub struct ChainListenerState {
     /// means the cursor sits at a block boundary. Stored alongside the
     /// block to support keyset pagination across same-block ties.
     pub last_processed_id: Option<dipper_core::ids::IndexingAgreementId>,
-    /// Block timestamp (epoch seconds). Used by the expiration service.
+    /// Time (epoch seconds) of the block up to which every change is saved or set aside, which
+    /// expiration takes as the current time.
     pub last_processed_block_timestamp: Option<u64>,
 }
 
@@ -642,6 +643,7 @@ where
         drain_latest_timestamp = result.latest_block_timestamp;
         let new_cursor = result.cursor.clone();
         let new_timestamp = result.latest_block_timestamp;
+        let reaches_head = result.reaches_head;
         let count = result.snapshots.len();
 
         // Page 1 is the only meaningful sample for stall detection;
@@ -859,7 +861,14 @@ where
                 "Failed to apply on-chain changes to agreements; re-reading them next poll"
             );
         }
-        let timestamp_changed = ratchet_timestamp != *last_persisted_timestamp;
+        // Expiration reads the saved time as the point up to which every change is saved, so it
+        // moves only once a page reaching the head has each of its changes saved or set aside.
+        let timestamp_to_persist = if reaches_head && (unapplied.is_empty() || skip) {
+            ratchet_timestamp
+        } else {
+            *last_persisted_timestamp
+        };
+        let timestamp_changed = timestamp_to_persist != *last_persisted_timestamp;
         if advance_cursor || timestamp_changed {
             let cursor_to_persist = if advance_cursor {
                 &new_cursor
@@ -867,11 +876,11 @@ where
                 &*cursor
             };
             match registry
-                .update_chain_listener_state(chain_id, cursor_to_persist, ratchet_timestamp)
+                .update_chain_listener_state(chain_id, cursor_to_persist, timestamp_to_persist)
                 .await
             {
                 Ok(()) => {
-                    *last_persisted_timestamp = ratchet_timestamp;
+                    *last_persisted_timestamp = timestamp_to_persist;
                 }
                 Err(err) => {
                     tracing::error!(error = %err, "Failed to update chain listener state");
@@ -5167,6 +5176,7 @@ mod tests {
                 latest_block: 1,
                 latest_block_timestamp: Some(1000),
                 cursor: Cursor::at_block(1),
+                reaches_head: true,
             })
         }
 
@@ -5181,13 +5191,10 @@ mod tests {
         }
     }
 
-    /// Persist the freshly-fetched chain timestamp even when a parse
-    /// failure holds the cursor back. The expiration service reads the
-    /// persisted timestamp to decide which agreements are past their
-    /// deadline; coupling the timestamp write to a cursor advance lets
-    /// expiration go dormant whenever the cursor stalls.
+    /// A malformed entity that holds the cursor back leaves the saved time where it was: the change
+    /// it holds back may be an accept, and expiration must not pass that offer's deadline first.
     #[tokio::test]
-    async fn test_persists_timestamp_when_cursor_held_back() {
+    async fn test_keeps_the_saved_time_while_a_malformed_entity_holds_the_cursor_back() {
         let registry = MockRegistry::new();
         // Pin the initial cursor at block 100 so the held-back cursor
         // (also 100, no id) is not strictly greater and `advance_cursor`
@@ -5239,20 +5246,11 @@ mod tests {
 
         let updates = registry.chain_listener_state_updates();
         assert!(
-            !updates.is_empty(),
-            "expected at least one update_chain_listener_state call despite held-back cursor"
+            updates
+                .iter()
+                .all(|(cursor, ts)| cursor.block == 100 && ts.is_none()),
+            "the cursor stays at 100 and no time is saved: {updates:?}"
         );
-        for (cursor, ts) in &updates {
-            assert_eq!(
-                cursor.block, 100,
-                "cursor must stay at 100 when get_changed_agreements returns a held-back cursor"
-            );
-            assert_eq!(
-                *ts,
-                Some(1_700_000_000),
-                "timestamp must be persisted on every poll while the subgraph reports it"
-            );
-        }
     }
 
     /// Every poll tries the set-aside changes again, though the cursor is past them.
@@ -5652,6 +5650,48 @@ mod tests {
         assert!(hold.is_none());
     }
 
+    /// The saved time stays put while a page's changes fail to apply, so an accept read but not
+    /// saved can't let expiration pass its offer's deadline, and moves once the page applies.
+    #[tokio::test]
+    async fn test_drain_saves_the_time_only_once_a_held_page_applies() {
+        let (registry, event_source, _) = a_page_accepting_an_agreement();
+
+        drain_page(&registry, &event_source, &[true, false], None).await;
+
+        assert_eq!(
+            registry.chain_listener_state_updates(),
+            vec![(Cursor::at_block(101), Some(1_700_000_000))]
+        );
+    }
+
+    /// A drain over several pages saves the time only after its last page, since until then the
+    /// changes on the pages still to be read aren't saved.
+    #[tokio::test]
+    async fn test_drain_saves_the_time_only_after_reading_every_page() {
+        let (registry, event_source, _) = a_page_accepting_an_agreement();
+        let second = IndexingAgreementId::from_bytes(rand::random());
+        registry.add_agreement(second, IndexingAgreementStatus::Created);
+        event_source.add_snapshots(vec![AgreementStateSnapshot {
+            agreement_id: second,
+            indexer: Address::ZERO,
+            state: super::super::chain_events::AgreementState::Accepted,
+            canceled_by: Address::ZERO,
+            last_state_change_block: 20,
+            accepted_at: 0,
+            accepted_tx: String::new(),
+            canceled_at: 0,
+            canceled_tx: String::new(),
+        }]);
+        event_source.set_page_size(Some(1));
+
+        drain_page(&registry, &event_source, &[false, false, false], None).await;
+
+        let updates = registry.chain_listener_state_updates();
+        let (last, earlier) = updates.split_last().expect("the drain saved its progress");
+        assert!(earlier.iter().all(|(_, ts)| ts.is_none()), "{updates:?}");
+        assert_eq!(*last, (Cursor::at_block(101), Some(1_700_000_000)));
+    }
+
     /// A held cursor is an ERROR once, tagged for an alert, then a WARN with no tag on each poll
     /// it goes on, so a 10-minute hold isn't alerted on every few seconds.
     #[tokio::test]
@@ -5782,6 +5822,11 @@ mod tests {
                 block: 10
             }]
         );
+        assert_eq!(
+            registry.chain_listener_state_updates(),
+            vec![(Cursor::at_block(101), Some(1_700_000_000))],
+            "the time moves on, as expiration skips offers with a set-aside change"
+        );
     }
 
     /// If recording the changes fails, the cursor stays before the page, so nothing is dropped,
@@ -5796,6 +5841,11 @@ mod tests {
 
         assert_eq!(cursor, Cursor::genesis(), "held before the page");
         assert!(registry.set_aside().is_empty());
+        assert_eq!(
+            registry.chain_listener_state_updates(),
+            vec![],
+            "no time saved"
+        );
         let hold = hold.expect("still held");
         assert_eq!(hold.since, since, "the hold is still over");
 
