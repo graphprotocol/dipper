@@ -354,9 +354,16 @@ where
         }
     }
 
+    // An agreement an unanswered offer is set to replace is cancelled once that offer is accepted,
+    // and kept if the offer fails, so this pass leaves it alone.
+    let awaiting_replacement = awaiting_replacement(&ctx.registry, &active_agreements).await?;
+
     // Compute the diff. New offers fill only what the agreements kept and the held slots leave
     // of the target, in IISA's order, and never for an indexer holding a slot.
-    let to_cancel: HashSet<&IndexerId> = current_ids.difference(&target_ids).collect();
+    let to_cancel: HashSet<&IndexerId> = current_ids
+        .difference(&target_ids)
+        .filter(|id| !awaiting_replacement.contains(*id))
+        .collect();
     let diff_add_count = target_ids.difference(&current_ids).count();
     let kept = current_ids.intersection(&target_ids).count();
     let room = num_candidates.saturating_sub(held.len() + kept);
@@ -380,6 +387,7 @@ where
         held_slots = held.len(),
         iisa_returned_count = target_selected.len(),
         current_active_count = current_ids.len(),
+        awaiting_replacement_count = awaiting_replacement.len(),
         to_add_count = to_add.len(),
         to_cancel_count = to_cancel.len(),
         unofferable_count = unofferable,
@@ -1227,6 +1235,8 @@ mod lifecycle_event_tests {
         declined: HashMap<DeploymentId, Vec<IndexerId>>,
         /// Per deployment, the indexers reported as holding an agreement on it.
         pending: HashMap<DeploymentId, Vec<IndexerId>>,
+        /// Per offer, the agreements it is set to cancel once accepted.
+        pending_cancellations: HashMap<IndexingAgreementId, Vec<IndexingAgreementId>>,
     }
 
     #[async_trait]
@@ -1413,9 +1423,15 @@ mod lifecycle_event_tests {
     impl PendingCancellationRegistry for MockRegistry {
         async fn get_pending_cancellations_by_new_agreement(
             &self,
-            _new_agreement_id: IndexingAgreementId,
+            new_agreement_id: IndexingAgreementId,
         ) -> RegistryResult<Vec<PendingCancellation>> {
-            unimplemented!()
+            Ok(self
+                .pending_cancellations
+                .get(&new_agreement_id)
+                .into_iter()
+                .flatten()
+                .map(|&old_agreement_id| PendingCancellation { old_agreement_id })
+                .collect())
         }
         async fn delete_pending_cancellations_by_new_agreement(
             &self,
@@ -2772,6 +2788,95 @@ mod lifecycle_event_tests {
         assert!(queue.proposals.lock().unwrap().is_empty());
     }
 
+    /// What a run cancelled, read from the mocks after it.
+    struct Cancelled {
+        on_chain: Arc<Mutex<Vec<[u8; 16]>>>,
+        marked_cancelling: Arc<Mutex<Vec<IndexingAgreementId>>>,
+        marked_cancelled: Arc<Mutex<Vec<IndexingAgreementId>>>,
+    }
+
+    impl Cancelled {
+        fn of(ctx: &Ctx<MockRegistry, MockQueue, MockIisa, MockChainClient>) -> Self {
+            Self {
+                on_chain: Arc::clone(&ctx.chain_client.cancelled),
+                marked_cancelling: Arc::clone(&ctx.registry.marked_cancelling),
+                marked_cancelled: Arc::clone(&ctx.registry.marked_cancelled),
+            }
+        }
+
+        fn assert_nothing(&self) {
+            assert!(self.on_chain.lock().unwrap().is_empty());
+            assert!(self.marked_cancelling.lock().unwrap().is_empty());
+            assert!(self.marked_cancelled.lock().unwrap().is_empty());
+        }
+    }
+
+    /// A rerun while the replacement offer waits for an answer keeps the agreement it replaces.
+    /// The offer cancels that agreement once accepted, and keeps it if the offer fails.
+    #[tokio::test]
+    async fn keeps_an_agreement_while_its_replacement_is_only_offered() {
+        let old = agreement(indexer_id(0x31), IndexingAgreementStatus::AcceptedOnChain);
+        let offer = agreement(indexer_id(0x32), IndexingAgreementStatus::Created);
+        let queue = MockQueue::default();
+        let ctx = build_ctx(
+            MockRegistry {
+                pending_cancellations: HashMap::from([(offer.id, vec![old.id])]),
+                active_agreements: vec![old, offer.clone()],
+                ..Default::default()
+            },
+            MockIisa {
+                selected: vec![selected(offer.indexer.id)],
+                ..Default::default()
+            },
+            queue.clone(),
+            MockChainClient::default(),
+            CapturingEventsProducer::new(),
+            indexer_urls::Snapshot::new(),
+        );
+        let cancelled = Cancelled::of(&ctx);
+
+        run(ctx, 1).await.expect("handler ok");
+
+        cancelled.assert_nothing();
+        assert!(queue.proposals.lock().unwrap().is_empty());
+    }
+
+    /// A rerun that holds an offer back keeps every agreement being swapped out: the one whose
+    /// replacement waits for an answer, and the one whose replacement is not offered yet.
+    #[tokio::test]
+    async fn keeps_both_agreements_of_a_half_offered_swap_while_offers_are_held() {
+        let first_old = agreement(indexer_id(0x41), IndexingAgreementStatus::AcceptedOnChain);
+        let second_old = agreement(indexer_id(0x42), IndexingAgreementStatus::AcceptedOnChain);
+        let offer = agreement(indexer_id(0x43), IndexingAgreementStatus::Created);
+        let not_offered = indexer_id(0x44);
+        let mut snapshot = indexer_urls::Snapshot::new();
+        snapshot.insert(not_offered, url_of(not_offered));
+        let queue = MockQueue::default();
+        let mut ctx = build_ctx(
+            MockRegistry {
+                pending_cancellations: HashMap::from([(offer.id, vec![first_old.id])]),
+                active_agreements: vec![first_old, second_old, offer.clone()],
+                ..Default::default()
+            },
+            MockIisa {
+                selected: vec![selected(offer.indexer.id), selected(not_offered)],
+                ..Default::default()
+            },
+            queue.clone(),
+            MockChainClient::default(),
+            CapturingEventsProducer::new(),
+            snapshot,
+        );
+        ctx.new_key_wait = KeyWait::until(OffsetDateTime::now_utc() + Duration::from_secs(60));
+        let cancelled = Cancelled::of(&ctx);
+
+        let result = run(ctx, 2).await;
+
+        assert!(matches!(result, Err(JobError::Deferred(_))), "{result:?}");
+        cancelled.assert_nothing();
+        assert!(queue.proposals.lock().unwrap().is_empty());
+    }
+
     #[tokio::test]
     async fn emits_shortfall_when_coverage_drops_below_target() {
         // Item 9: an indexer leaves the target group and IISA can't replace it, so
@@ -3184,6 +3289,33 @@ fn unmarked(
         "Failed to mark unpaired old agreement as ended in local DB"
     );
     Unpaired::Failed
+}
+
+/// The indexers whose agreement in `active` an offer still waiting for an answer is set to
+/// cancel once accepted.
+async fn awaiting_replacement<R>(
+    registry: &R,
+    active: &[crate::registry::IndexingAgreement],
+) -> JobResult<HashSet<IndexerId>>
+where
+    R: PendingCancellationRegistry + Sync,
+{
+    let mut replaced = HashSet::new();
+    for offer in active
+        .iter()
+        .filter(|agreement| agreement.status == IndexingAgreementStatus::Created)
+    {
+        let pending = registry
+            .get_pending_cancellations_by_new_agreement(offer.id)
+            .await
+            .map_err(|err| JobError::Fatal(err.into()))?;
+        replaced.extend(pending.into_iter().map(|pending| pending.old_agreement_id));
+    }
+    Ok(active
+        .iter()
+        .filter(|agreement| replaced.contains(&agreement.id))
+        .map(|agreement| agreement.indexer.id)
+        .collect())
 }
 
 /// Olds reserved from cancellation: one per add-cancel pairing lost to a
