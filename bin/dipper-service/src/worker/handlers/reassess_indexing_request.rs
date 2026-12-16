@@ -895,6 +895,176 @@ where
     }
 }
 
+/// What became of an old agreement taken out of the target group.
+#[derive(Debug, PartialEq, Eq)]
+enum Unpaired {
+    /// Moved to this status.
+    Moved(IndexingAgreementStatus),
+    /// Already ended or being cancelled, as a race with another path can leave it.
+    AlreadyEnding,
+    /// Couldn't be marked; logged.
+    Failed,
+}
+
+/// Take an old agreement out of the target group. One that may be live on-chain is cancelled
+/// there too, which the cancel retry re-sends until it ends.
+async fn cancel_unpaired<R, W, I, T>(
+    ctx: &Ctx<R, W, I, T>,
+    agreement: &crate::registry::IndexingAgreement,
+) -> Unpaired
+where
+    R: AgreementRegistry + Sync,
+    T: ChainClient,
+{
+    let may_be_live = agreement.status == crate::registry::IndexingAgreementStatus::AcceptedOnChain
+        || (agreement.status == crate::registry::IndexingAgreementStatus::Created
+            && agreement.terms_version_hash.is_some());
+    if !may_be_live {
+        return match ctx
+            .registry
+            .mark_indexing_agreement_as_canceled_by_requester(&agreement.id)
+            .await
+        {
+            Ok(()) => Unpaired::Moved(IndexingAgreementStatus::CanceledByRequester),
+            Err(err) => unmarked(agreement, &err),
+        };
+    }
+    match crate::cancel_dispatch::start_cancel(
+        &ctx.registry,
+        &ctx.chain_client,
+        agreement,
+        crate::cancel_dispatch::CancelReason::NotWanted,
+        &ctx.agreement_conf,
+    )
+    .await
+    {
+        Ok(crate::cancel_dispatch::CancelStarted::Ended) => {
+            Unpaired::Moved(IndexingAgreementStatus::CanceledByRequester)
+        }
+        Ok(
+            crate::cancel_dispatch::CancelStarted::NotLive
+            | crate::cancel_dispatch::CancelStarted::MayBeLive,
+        ) => Unpaired::Moved(IndexingAgreementStatus::Cancelling),
+        Err(err) => unmarked(agreement, &err),
+    }
+}
+
+/// Why an unpaired old agreement couldn't be marked, logged at the level it deserves: one that
+/// ended, or started cancelling, since it was listed is expected and needs nothing more.
+fn unmarked(
+    agreement: &crate::registry::IndexingAgreement,
+    err: &crate::registry::Error,
+) -> Unpaired {
+    if matches!(err, crate::registry::Error::NoRecordsUpdated) {
+        tracing::debug!(
+            agreement_id = %agreement.id,
+            "Unpaired old agreement already ended or being cancelled"
+        );
+        return Unpaired::AlreadyEnding;
+    }
+    tracing::error!(
+        error = %err,
+        agreement_id = %agreement.id,
+        "Failed to mark unpaired old agreement as ended in local DB"
+    );
+    Unpaired::Failed
+}
+
+/// The indexers whose agreement in `active` an unanswered offer in the target is set to cancel
+/// once accepted. An offer the target drops is withdrawn in this pass, so it keeps nothing.
+async fn awaiting_replacement<R>(
+    registry: &R,
+    active: &[crate::registry::IndexingAgreement],
+    target_ids: &HashSet<IndexerId>,
+) -> JobResult<HashSet<IndexerId>>
+where
+    R: PendingCancellationRegistry + Sync,
+{
+    let mut replaced = HashSet::new();
+    for offer in active.iter().filter(|agreement| {
+        agreement.status == IndexingAgreementStatus::Created
+            && target_ids.contains(&agreement.indexer.id)
+    }) {
+        let pending = registry
+            .get_pending_cancellations_by_new_agreement(offer.id)
+            .await
+            .map_err(|err| JobError::Retryable(err.into(), Duration::from_secs(5)))?;
+        replaced.extend(pending.into_iter().map(|pending| pending.old_agreement_id));
+    }
+    Ok(active
+        .iter()
+        .filter(|agreement| replaced.contains(&agreement.id))
+        .map(|agreement| agreement.indexer.id)
+        .collect())
+}
+
+/// Olds reserved from cancellation: one per add-cancel pairing lost to a
+/// withheld addition. Olds beyond the pairing count are true surplus (IISA
+/// dropped them outright) and cancel immediately regardless of pacing.
+fn reserved_cancel_count(cancels: usize, total_adds: usize, admitted_adds: usize) -> usize {
+    cancels.min(total_adds) - cancels.min(admitted_adds)
+}
+
+/// Whether the pass can defer before selection because the global in-flight window is full. That
+/// blocks only adds, so only a request still wanting growth (num_candidates > active) waits,
+/// swaps included. Shrinks (0 = user cancel) and satisfied requests proceed.
+fn should_defer_saturated(
+    global_in_flight: u64,
+    global_cap: Option<u32>,
+    num_candidates: usize,
+    active_count: usize,
+) -> bool {
+    match global_cap {
+        Some(cap) => global_in_flight >= cap as u64 && num_candidates > active_count,
+        None => false,
+    }
+}
+
+/// Deferral delay in 12..=18s, derived from the request id. Capped requests poll
+/// on a shared cadence; keying the delay off the id de-synchronises the herd so
+/// they don't all contend for the single reassess lock on the same tick.
+fn pacing_defer_delay(indexing_request_id: &IndexingRequestId) -> Duration {
+    let bytes = indexing_request_id.as_uuid().as_bytes();
+    let sum: u64 = bytes.iter().map(|&b| b as u64).sum();
+    Duration::from_secs(12 + (sum % 7))
+}
+
+/// Decide which candidate indexers may receive a fresh offer without exceeding
+/// the in-flight caps. Iterates in sorted order so a global-cap cutoff is
+/// deterministic; None removes a cap, and a cap of 0 deliberately pauses offers.
+fn plan_capped_additions(
+    mut candidates: Vec<IndexerId>,
+    in_flight_per_indexer: &HashMap<IndexerId, u64>,
+    global_in_flight: u64,
+    per_indexer_cap: Option<u32>,
+    global_cap: Option<u32>,
+) -> (Vec<IndexerId>, usize) {
+    candidates.sort();
+    let total = candidates.len();
+    let mut admitted = Vec::with_capacity(total);
+    let mut admitted_per_indexer: HashMap<IndexerId, u64> = HashMap::new();
+    let mut admitted_total: u64 = 0;
+    for id in candidates {
+        if let Some(cap) = global_cap
+            && global_in_flight + admitted_total >= cap as u64
+        {
+            continue;
+        }
+        if let Some(cap) = per_indexer_cap {
+            let existing = in_flight_per_indexer.get(&id).copied().unwrap_or(0);
+            let already = admitted_per_indexer.get(&id).copied().unwrap_or(0);
+            if existing + already >= cap as u64 {
+                continue;
+            }
+        }
+        *admitted_per_indexer.entry(id).or_insert(0) += 1;
+        admitted_total += 1;
+        admitted.push(id);
+    }
+    let withheld = total - admitted.len();
+    (admitted, withheld)
+}
+
 #[cfg(test)]
 mod lifecycle_event_tests {
     //! Drives the real [`handle`] against in-memory mocks of the registry, queue, IISA and chain
@@ -3121,176 +3291,6 @@ mod lifecycle_event_tests {
             super::Unpaired::Failed
         );
     }
-}
-
-/// What became of an old agreement taken out of the target group.
-#[derive(Debug, PartialEq, Eq)]
-enum Unpaired {
-    /// Moved to this status.
-    Moved(IndexingAgreementStatus),
-    /// Already ended or being cancelled, as a race with another path can leave it.
-    AlreadyEnding,
-    /// Couldn't be marked; logged.
-    Failed,
-}
-
-/// Take an old agreement out of the target group. One that may be live on-chain is cancelled
-/// there too, which the cancel retry re-sends until it ends.
-async fn cancel_unpaired<R, W, I, T>(
-    ctx: &Ctx<R, W, I, T>,
-    agreement: &crate::registry::IndexingAgreement,
-) -> Unpaired
-where
-    R: AgreementRegistry + Sync,
-    T: ChainClient,
-{
-    let may_be_live = agreement.status == crate::registry::IndexingAgreementStatus::AcceptedOnChain
-        || (agreement.status == crate::registry::IndexingAgreementStatus::Created
-            && agreement.terms_version_hash.is_some());
-    if !may_be_live {
-        return match ctx
-            .registry
-            .mark_indexing_agreement_as_canceled_by_requester(&agreement.id)
-            .await
-        {
-            Ok(()) => Unpaired::Moved(IndexingAgreementStatus::CanceledByRequester),
-            Err(err) => unmarked(agreement, &err),
-        };
-    }
-    match crate::cancel_dispatch::start_cancel(
-        &ctx.registry,
-        &ctx.chain_client,
-        agreement,
-        crate::cancel_dispatch::CancelReason::NotWanted,
-        &ctx.agreement_conf,
-    )
-    .await
-    {
-        Ok(crate::cancel_dispatch::CancelStarted::Ended) => {
-            Unpaired::Moved(IndexingAgreementStatus::CanceledByRequester)
-        }
-        Ok(
-            crate::cancel_dispatch::CancelStarted::NotLive
-            | crate::cancel_dispatch::CancelStarted::MayBeLive,
-        ) => Unpaired::Moved(IndexingAgreementStatus::Cancelling),
-        Err(err) => unmarked(agreement, &err),
-    }
-}
-
-/// Why an unpaired old agreement couldn't be marked, logged at the level it deserves: one that
-/// ended, or started cancelling, since it was listed is expected and needs nothing more.
-fn unmarked(
-    agreement: &crate::registry::IndexingAgreement,
-    err: &crate::registry::Error,
-) -> Unpaired {
-    if matches!(err, crate::registry::Error::NoRecordsUpdated) {
-        tracing::debug!(
-            agreement_id = %agreement.id,
-            "Unpaired old agreement already ended or being cancelled"
-        );
-        return Unpaired::AlreadyEnding;
-    }
-    tracing::error!(
-        error = %err,
-        agreement_id = %agreement.id,
-        "Failed to mark unpaired old agreement as ended in local DB"
-    );
-    Unpaired::Failed
-}
-
-/// The indexers whose agreement in `active` an unanswered offer in the target is set to cancel
-/// once accepted. An offer the target drops is withdrawn in this pass, so it keeps nothing.
-async fn awaiting_replacement<R>(
-    registry: &R,
-    active: &[crate::registry::IndexingAgreement],
-    target_ids: &HashSet<IndexerId>,
-) -> JobResult<HashSet<IndexerId>>
-where
-    R: PendingCancellationRegistry + Sync,
-{
-    let mut replaced = HashSet::new();
-    for offer in active.iter().filter(|agreement| {
-        agreement.status == IndexingAgreementStatus::Created
-            && target_ids.contains(&agreement.indexer.id)
-    }) {
-        let pending = registry
-            .get_pending_cancellations_by_new_agreement(offer.id)
-            .await
-            .map_err(|err| JobError::Retryable(err.into(), Duration::from_secs(5)))?;
-        replaced.extend(pending.into_iter().map(|pending| pending.old_agreement_id));
-    }
-    Ok(active
-        .iter()
-        .filter(|agreement| replaced.contains(&agreement.id))
-        .map(|agreement| agreement.indexer.id)
-        .collect())
-}
-
-/// Olds reserved from cancellation: one per add-cancel pairing lost to a
-/// withheld addition. Olds beyond the pairing count are true surplus (IISA
-/// dropped them outright) and cancel immediately regardless of pacing.
-fn reserved_cancel_count(cancels: usize, total_adds: usize, admitted_adds: usize) -> usize {
-    cancels.min(total_adds) - cancels.min(admitted_adds)
-}
-
-/// Whether the pass can defer before selection because the global in-flight window is full. That
-/// blocks only adds, so only a request still wanting growth (num_candidates > active) waits,
-/// swaps included. Shrinks (0 = user cancel) and satisfied requests proceed.
-fn should_defer_saturated(
-    global_in_flight: u64,
-    global_cap: Option<u32>,
-    num_candidates: usize,
-    active_count: usize,
-) -> bool {
-    match global_cap {
-        Some(cap) => global_in_flight >= cap as u64 && num_candidates > active_count,
-        None => false,
-    }
-}
-
-/// Deferral delay in 12..=18s, derived from the request id. Capped requests poll
-/// on a shared cadence; keying the delay off the id de-synchronises the herd so
-/// they don't all contend for the single reassess lock on the same tick.
-fn pacing_defer_delay(indexing_request_id: &IndexingRequestId) -> Duration {
-    let bytes = indexing_request_id.as_uuid().as_bytes();
-    let sum: u64 = bytes.iter().map(|&b| b as u64).sum();
-    Duration::from_secs(12 + (sum % 7))
-}
-
-/// Decide which candidate indexers may receive a fresh offer without exceeding
-/// the in-flight caps. Iterates in sorted order so a global-cap cutoff is
-/// deterministic; None removes a cap, and a cap of 0 deliberately pauses offers.
-fn plan_capped_additions(
-    mut candidates: Vec<IndexerId>,
-    in_flight_per_indexer: &HashMap<IndexerId, u64>,
-    global_in_flight: u64,
-    per_indexer_cap: Option<u32>,
-    global_cap: Option<u32>,
-) -> (Vec<IndexerId>, usize) {
-    candidates.sort();
-    let total = candidates.len();
-    let mut admitted = Vec::with_capacity(total);
-    let mut admitted_per_indexer: HashMap<IndexerId, u64> = HashMap::new();
-    let mut admitted_total: u64 = 0;
-    for id in candidates {
-        if let Some(cap) = global_cap
-            && global_in_flight + admitted_total >= cap as u64
-        {
-            continue;
-        }
-        if let Some(cap) = per_indexer_cap {
-            let existing = in_flight_per_indexer.get(&id).copied().unwrap_or(0);
-            let already = admitted_per_indexer.get(&id).copied().unwrap_or(0);
-            if existing + already >= cap as u64 {
-                continue;
-            }
-        }
-        *admitted_per_indexer.entry(id).or_insert(0) += 1;
-        admitted_total += 1;
-        admitted.push(id);
-    }
-    let withheld = total - admitted.len();
-    (admitted, withheld)
 }
 
 #[cfg(test)]
