@@ -2416,43 +2416,44 @@ impl IndexingAgreementConfig {
     }
 }
 
-impl From<DipsAgreementConfig>
-    for (
+impl DipsAgreementConfig {
+    /// The agreement settings and the per-chain prices the service runs with, built from the
+    /// DIPs section of the config file.
+    pub fn into_runtime(
+        self,
+    ) -> (
         Arc<IndexingAgreementConfig>,
         Arc<BTreeMap<ChainId, IndexingAgreementChainPrices>>,
-    )
-{
-    fn from(value: DipsAgreementConfig) -> Self {
+    ) {
         let config = IndexingAgreementConfig {
-            data_service: value.data_service,
-            recurring_collector: value.recurring_collector,
-            recurring_agreement_manager: value.recurring_agreement_manager,
-            max_agreement_grt_per_30_days: value.max_agreement_grt_per_30_days,
-            max_seconds_per_collection: value.max_seconds_per_collection,
-            min_seconds_per_collection: value.min_seconds_per_collection,
-            duration_seconds: value.duration_seconds.unwrap_or(u64::MAX),
-            deadline_seconds: value.deadline_seconds,
+            data_service: self.data_service,
+            recurring_collector: self.recurring_collector,
+            recurring_agreement_manager: self.recurring_agreement_manager,
+            max_agreement_grt_per_30_days: self.max_agreement_grt_per_30_days,
+            max_seconds_per_collection: self.max_seconds_per_collection,
+            min_seconds_per_collection: self.min_seconds_per_collection,
+            duration_seconds: self.duration_seconds.unwrap_or(u64::MAX),
+            deadline_seconds: self.deadline_seconds,
             base_price_ceilings: Arc::new(BasePriceCeilings::new(
-                value.max_grt_per_30_days,
-                value.fallback_max_grt_per_30_days,
+                self.max_grt_per_30_days,
+                self.fallback_max_grt_per_30_days,
                 built_in_minimums(),
             )),
-            max_grt_per_billion_entities_per_30_days: value
-                .max_grt_per_billion_entities_per_30_days,
-            declined_indexer_lookback_days: value.declined_indexer_lookback_days,
-            price_rejection_lookback_days: value.price_rejection_lookback_days,
-            transient_rejection_lookback_minutes: value.transient_rejection_lookback_minutes,
-            uncertain_rejection_lookback_days: value.uncertain_rejection_lookback_days,
-            unresponsive_indexer_lookback_days: value.unresponsive_indexer_lookback_days,
-            non_accepting_test_interval_minutes: value.non_accepting_test_interval_minutes,
-            mass_unresponsive_trip_fraction: value.mass_unresponsive_trip_fraction,
-            mass_unresponsive_reset_fraction: value.mass_unresponsive_reset_fraction,
-            dips_accepting_snapshot_max_age_hours: value.dips_accepting_snapshot_max_age_hours,
-            dips_accepting_cache_ttl_seconds: value.dips_accepting_cache_ttl_seconds,
-            max_in_flight_offers_per_indexer: value.max_in_flight_offers_per_indexer,
-            max_in_flight_offers_total: value.max_in_flight_offers_total,
+            max_grt_per_billion_entities_per_30_days: self.max_grt_per_billion_entities_per_30_days,
+            declined_indexer_lookback_days: self.declined_indexer_lookback_days,
+            price_rejection_lookback_days: self.price_rejection_lookback_days,
+            transient_rejection_lookback_minutes: self.transient_rejection_lookback_minutes,
+            uncertain_rejection_lookback_days: self.uncertain_rejection_lookback_days,
+            unresponsive_indexer_lookback_days: self.unresponsive_indexer_lookback_days,
+            non_accepting_test_interval_minutes: self.non_accepting_test_interval_minutes,
+            mass_unresponsive_trip_fraction: self.mass_unresponsive_trip_fraction,
+            mass_unresponsive_reset_fraction: self.mass_unresponsive_reset_fraction,
+            dips_accepting_snapshot_max_age_hours: self.dips_accepting_snapshot_max_age_hours,
+            dips_accepting_cache_ttl_seconds: self.dips_accepting_cache_ttl_seconds,
+            max_in_flight_offers_per_indexer: self.max_in_flight_offers_per_indexer,
+            max_in_flight_offers_total: self.max_in_flight_offers_total,
         };
-        let prices = value
+        let prices = self
             .pricing_table
             .into_iter()
             .map(|(chain_id, prices)| {
@@ -3046,8 +3047,7 @@ mod tests {
         .expect("deserialization");
         // Unset, the fallback is the highest default chain ceiling (arbitrum-one's).
         assert_eq!(conf.fallback_max_grt_per_30_days, None);
-        let (agreement_conf, _) =
-            <(Arc<IndexingAgreementConfig>, Arc<BTreeMap<ChainId, _>>)>::from(conf);
+        let (agreement_conf, _) = conf.into_runtime();
         assert_eq!(agreement_conf.max_grt_per_30_days_for("mainnet"), 450.0);
         assert_eq!(agreement_conf.max_grt_per_30_days_for("gnosis"), 1800.0);
     }
@@ -3285,11 +3285,8 @@ mod tests {
         );
         assert_eq!(config.non_accepting_test_interval_minutes, 60);
 
-        // Test the From conversion - None should map to u64::MAX
-        let (agreement_config, _) = <(
-            Arc<IndexingAgreementConfig>,
-            Arc<BTreeMap<u64, IndexingAgreementChainPrices>>,
-        )>::from(config);
+        // Test the conversion - None should map to u64::MAX
+        let (agreement_config, _) = config.into_runtime();
         assert_eq!(
             agreement_config.duration_seconds,
             u64::MAX,
@@ -3298,12 +3295,12 @@ mod tests {
         assert_eq!(
             agreement_config.max_in_flight_offers_per_indexer,
             Some(5),
-            "per-indexer cap should survive the From conversion"
+            "per-indexer cap should survive the conversion"
         );
         assert_eq!(
             agreement_config.max_in_flight_offers_total,
             Some(100),
-            "total cap should survive the From conversion"
+            "total cap should survive the conversion"
         );
         assert_eq!(agreement_config.non_accepting_test_interval_minutes, 60);
     }
