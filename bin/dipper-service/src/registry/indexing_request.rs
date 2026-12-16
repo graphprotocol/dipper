@@ -328,6 +328,12 @@ impl From<dipper_pgregistry::IndexingRequestSetTargetOutcome> for SetTargetOutco
 mod tests {
     use super::*;
 
+    #[test]
+    fn each_status_is_shown_by_its_name() {
+        assert_eq!(Status::Open.to_string(), "OPEN");
+        assert_eq!(Status::Canceled.to_string(), "CANCELED");
+    }
+
     /// `count` ids, in the order they were made.
     fn ids(count: usize) -> Vec<IndexingRequestId> {
         (0..count).map(|_| IndexingRequestId::new()).collect()

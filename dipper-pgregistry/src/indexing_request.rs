@@ -162,3 +162,29 @@ pub enum SetTargetOutcome {
     /// `num_candidates = 0` was requested for a key with no Open row.
     NoOpAlreadyEmpty,
 }
+
+#[cfg(test)]
+mod tests {
+    use super::Status;
+
+    /// The database stores each status as its number, and logs and the admin API show its name.
+    #[test]
+    fn each_status_keeps_its_stored_number_and_name() {
+        let statuses = [
+            (Status::Open, 0, "OPEN"),
+            (Status::Canceled, 1, "CANCELED"),
+            (Status::Unknown, i32::MAX, "UNKNOWN"),
+        ];
+
+        for (status, stored, name) in statuses {
+            assert_eq!(status as i32, stored, "{status:?}");
+            assert_eq!(status.to_string(), name, "{status:?}");
+            assert_eq!(name.parse(), Ok(status), "{status:?}");
+        }
+        assert_eq!(
+            "open".parse(),
+            Ok(Status::Unknown),
+            "names are read as written"
+        );
+    }
+}

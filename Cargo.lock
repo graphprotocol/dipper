@@ -2675,6 +2675,7 @@ dependencies = [
  "jsonrpsee",
  "prost 0.14.4",
  "serde",
+ "serde_json",
  "serde_with",
  "thegraph-core",
  "time",

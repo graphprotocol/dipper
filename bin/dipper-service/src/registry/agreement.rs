@@ -981,3 +981,27 @@ pub mod fake_impl {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::Status;
+
+    #[test]
+    fn each_status_is_shown_by_its_name() {
+        let statuses = [
+            (Status::Created, "CREATED"),
+            (Status::Unresponsive, "UNRESPONSIVE"),
+            (Status::CanceledByRequester, "CANCELED_BY_REQUESTER"),
+            (Status::CanceledByIndexer, "CANCELED_BY_INDEXER"),
+            (Status::Expired, "EXPIRED"),
+            (Status::AcceptedOnChain, "ACCEPTED_ON_CHAIN"),
+            (Status::Rejected, "REJECTED"),
+            (Status::AbandonedByIndexer, "ABANDONED_BY_INDEXER"),
+            (Status::Cancelling, "CANCELLING"),
+        ];
+
+        for (status, name) in statuses {
+            assert_eq!(status.to_string(), name, "{status:?}");
+        }
+    }
+}

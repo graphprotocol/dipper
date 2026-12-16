@@ -170,3 +170,35 @@ impl<'de> serde::Deserialize<'de> for Status {
         Ok(status)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::Status;
+
+    /// The JSON the admin API sends for each status, and reads back in any case.
+    #[test]
+    fn each_status_is_sent_and_read_by_its_name() {
+        let statuses = [
+            (Status::Created, "CREATED"),
+            (Status::Unresponsive, "UNRESPONSIVE"),
+            (Status::CanceledByRequester, "CANCELED_BY_REQUESTER"),
+            (Status::CanceledByIndexer, "CANCELED_BY_INDEXER"),
+            (Status::Expired, "EXPIRED"),
+            (Status::AcceptedOnChain, "ACCEPTED_ON_CHAIN"),
+            (Status::Rejected, "REJECTED"),
+            (Status::AbandonedByIndexer, "ABANDONED_BY_INDEXER"),
+            (Status::Cancelling, "CANCELLING"),
+            (Status::Unknown, "UNKNOWN"),
+        ];
+
+        for (status, name) in statuses {
+            let json = format!("\"{name}\"");
+            assert_eq!(serde_json::to_string(&status).unwrap(), json);
+            assert_eq!(serde_json::from_str::<Status>(&json).unwrap(), status);
+            let lower = json.to_lowercase();
+            assert_eq!(serde_json::from_str::<Status>(&lower).unwrap(), status);
+        }
+        let other = serde_json::from_str::<Status>(r#""PENDING""#).unwrap();
+        assert_eq!(other, Status::Unknown);
+    }
+}
