@@ -242,27 +242,39 @@ where
                 );
 
                 // The indexer accepted, so queue the offer the contract needs before the
-                // indexer-agent calls acceptIndexingAgreement. A failed push isn't retried: its
-                // reply may be all that was lost, and a second would send the offer twice.
-                if let Err(err) = ctx
-                    .queue
-                    .submit_offer(
-                        *agreement_id,
-                        *indexing_request_id,
-                        indexer_url.clone(),
-                        *deployment_id,
-                        *deployment_chain_id,
-                        // Background: a follow-up proposal-pipeline job (see JobPriority).
-                        JobPriority::Background,
-                    )
-                    .await
-                {
+                // indexer-agent calls acceptIndexingAgreement. The queue keeps 1 offer job per
+                // agreement, so a retry after a lost reply can't send the offer twice.
+                let (queue, indexer_url) = (&ctx.queue, &indexer_url);
+                let queued = after_send(
+                    "queue the on-chain offer",
+                    agreement_id,
+                    job_started,
+                    || {
+                        async move {
+                            queue
+                                .submit_offer(
+                                    *agreement_id,
+                                    *indexing_request_id,
+                                    indexer_url.clone(),
+                                    *deployment_id,
+                                    *deployment_chain_id,
+                                    // Background: a follow-up proposal-pipeline job (see JobPriority).
+                                    JobPriority::Background,
+                                )
+                                .await
+                                .map(drop)
+                                .map_err(queue_error)
+                        }
+                    },
+                )
+                .await;
+                if let Err(err) = queued {
                     tracing::error!(
                         agreement_id = %agreement_id,
                         error = %err,
                         "Failed to queue task: 'submit_offer' after Accept"
                     );
-                    return Err(JobError::Fatal(err));
+                    return Err(err);
                 }
             }
             Some(Outcome::Rejected(rejected)) => {
@@ -1065,7 +1077,10 @@ mod tests {
                 state.push_failures -= 1;
                 anyhow::bail!("the queue's database is down");
             }
-            state.offers.push(agreement_id);
+            // The queue takes 1 offer job per agreement, so a second push adds nothing.
+            if !state.offers.contains(&agreement_id) {
+                state.offers.push(agreement_id);
+            }
             if state.lost_push_replies > 0 {
                 state.lost_push_replies -= 1;
                 anyhow::bail!("the reply from the queue's database was lost");
@@ -1476,16 +1491,29 @@ mod tests {
         assert_eq!(case.registry.lock().unwrap().write_attempts, 1);
     }
 
-    /// An offer push that fails is not tried again in place: it may have stored the job with its
-    /// reply lost, and once that job has run a second would send the offer on-chain twice.
+    /// An offer the queue can't take at first is queued on a later try, so an accepted proposal
+    /// still reaches the chain.
     #[tokio::test(start_paused = true)]
-    async fn an_offer_push_whose_reply_was_lost_is_not_pushed_again() {
+    async fn an_offer_the_queue_cant_take_at_first_is_queued_on_a_later_try() {
+        let case = follow_up_case(MockIndexerClient::accepting());
+        case.queue.lock().unwrap().push_failures = 1;
+
+        let result = handle(case.ctx, &case.message).await;
+
+        assert!(result.is_ok(), "{result:?}");
+        assert_eq!(case.queue.lock().unwrap().offers.len(), 1);
+    }
+
+    /// An offer push that was stored but lost its reply is tried again, and the queue keeps the 1
+    /// offer job it already has, so the offer goes on-chain once.
+    #[tokio::test(start_paused = true)]
+    async fn an_offer_push_whose_reply_was_lost_is_tried_again_without_a_second_job() {
         let case = follow_up_case(MockIndexerClient::accepting());
         case.queue.lock().unwrap().lost_push_replies = 1;
 
         let result = handle(case.ctx, &case.message).await;
 
-        assert!(matches!(result, Err(JobError::Fatal(_))), "{result:?}");
+        assert!(result.is_ok(), "{result:?}");
         assert_eq!(case.queue.lock().unwrap().offers.len(), 1);
     }
 

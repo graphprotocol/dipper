@@ -11,6 +11,15 @@ pub use super::{listener::PgQueueListener, postgres::JobPriority};
 /// The default maximum number of attempts before a job is considered as failed.
 const DEFAULT_MAX_ATTEMPTS: i32 = 3;
 
+/// What [`PgQueue::push_once`] did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PushOnce {
+    /// The job was pushed.
+    Pushed(JobId),
+    /// A job was pushed with the same key before, so nothing was: the earlier job.
+    AlreadyPushed(JobId),
+}
+
 /// A PostgreSQL message queue
 #[derive(Debug, Clone)]
 pub struct PgQueue {
@@ -81,6 +90,44 @@ impl PgQueue {
                     .await
             }
         }
+    }
+
+    /// Pushes a job unless 1 was pushed with the same `key` before, even 1 that is done. The key
+    /// is stored with the job in 1 transaction, so a push retried after its reply was lost finds
+    /// it rather than adding a second job.
+    pub async fn push_once<J, T>(&self, key: &str, job: J) -> anyhow::Result<PushOnce>
+    where
+        J: Into<JobBuilder<T>>,
+        T: serde::Serialize,
+    {
+        let JobBuilder {
+            desc,
+            max_attempts,
+            scheduled_for,
+            priority,
+        } = job.into();
+
+        let max_attempts = max_attempts.unwrap_or(self.max_attempts);
+        let mut tx = self.pool.begin().await?;
+        let id = match scheduled_for {
+            None => postgres::push(&mut *tx, desc, max_attempts, priority).await?,
+            Some(scheduled_for) => {
+                postgres::push_scheduled(&mut *tx, desc, max_attempts, scheduled_for, priority)
+                    .await?
+            }
+        };
+        if !postgres::claim_key(&mut *tx, key, &id).await? {
+            tx.rollback().await?;
+            let earlier = postgres::job_with_key(&self.pool, key)
+                .await?
+                .ok_or_else(|| anyhow::anyhow!("the job key {key} was taken and then removed"))?;
+            return Ok(PushOnce::AlreadyPushed(earlier));
+        }
+        if scheduled_for.is_none() {
+            postgres::send_job_available_notification(&mut *tx, &id).await?;
+        }
+        tx.commit().await?;
+        Ok(PushOnce::Pushed(id))
     }
 
     /// Pulls a job from the queue

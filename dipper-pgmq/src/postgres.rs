@@ -59,6 +59,34 @@ where
     Ok(JobId::from_uuid(id))
 }
 
+/// Stores `key` for the job `id`. False when the key was stored before, for an earlier job.
+pub async fn claim_key<'q, E>(executor: E, key: &str, id: &JobId) -> anyhow::Result<bool>
+where
+    E: sqlx::Executor<'q, Database = Postgres>,
+{
+    let claimed = sqlx::query(
+        "INSERT INTO pgmq_job_keys (key, job_id) VALUES ($1, $2) ON CONFLICT (key) DO NOTHING",
+    )
+    .bind(key)
+    .bind(id)
+    .execute(executor)
+    .await?
+    .rows_affected();
+    Ok(claimed == 1)
+}
+
+/// The job stored with `key`, if any.
+pub async fn job_with_key<'q, E>(executor: E, key: &str) -> anyhow::Result<Option<JobId>>
+where
+    E: sqlx::Executor<'q, Database = Postgres>,
+{
+    let row: Option<(JobId,)> = sqlx::query_as("SELECT job_id FROM pgmq_job_keys WHERE key = $1")
+        .bind(key)
+        .fetch_optional(executor)
+        .await?;
+    Ok(row.map(|(id,)| id))
+}
+
 /// Push a scheduled job into the queue
 pub async fn push_scheduled<'q, E, T>(
     executor: E,

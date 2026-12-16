@@ -1,6 +1,6 @@
 use std::time::Duration;
 
-use dipper_pgmq::{JobBuilder, JobGuard, JobPriority, PgQueue, RetryOutcome};
+use dipper_pgmq::{JobBuilder, JobGuard, JobPriority, PgQueue, PushOnce, RetryOutcome};
 use fake::{Dummy, Fake, Faker};
 use pgtemp::{PgTempDB, PgTempDBBuilder};
 use sqlx::{Pool, Postgres, postgres::PgConnectOptions};
@@ -47,6 +47,47 @@ impl Dummy<Faker> for TestMsg {
             data: Dummy::dummy_with_rng(config, rng),
         }
     }
+}
+
+/// A job pushed with a key is pushed at most once, even after it is done, so a push retried after
+/// its reply was lost adds no second job.
+#[tokio::test]
+async fn a_job_pushed_with_a_key_is_pushed_only_once_even_once_done() {
+    //* Given
+    let (db, _temp_db) = temp_pgmq_db().await;
+    let queue = PgQueue::new(db);
+    let msg = Faker.fake::<TestMsg>();
+
+    //* When
+    let first = queue
+        .push_once("offer:1", msg.clone())
+        .await
+        .expect("Failed to push message to queue");
+    let PushOnce::Pushed(first_id) = first else {
+        panic!("the first push with a key pushes the job, got {first:?}");
+    };
+    let job: JobGuard<TestMsg> = queue
+        .pop()
+        .await
+        .expect("Failed to pull message from queue")
+        .expect("the pushed job is there");
+    job.remove().await.expect("Failed to remove the done job");
+    let again = queue
+        .push_once("offer:1", msg.clone())
+        .await
+        .expect("Failed to push message to queue");
+    let other = queue
+        .push_once("offer:2", msg)
+        .await
+        .expect("Failed to push message to queue");
+
+    //* Then
+    assert_eq!(again, PushOnce::AlreadyPushed(first_id));
+    assert!(matches!(other, PushOnce::Pushed(_)), "{other:?}");
+    let next: Option<JobGuard<TestMsg>> = queue.pop().await.expect("Failed to pull");
+    assert!(next.is_some(), "only the job with the new key is queued");
+    let none: Option<JobGuard<TestMsg>> = queue.pop().await.expect("Failed to pull");
+    assert!(none.is_none(), "the repeated key queued nothing");
 }
 
 #[tokio::test]

@@ -50,9 +50,9 @@ pub trait WorkerQueue {
         priority: JobPriority,
     ) -> anyhow::Result<JobId>;
 
-    /// Submit an RCA offer on-chain as the first step of a new proposal. The
-    /// job retries until the indexer's window to accept has closed, so a
-    /// provider outage costs one offer only if it outlasts that window.
+    /// Submit an RCA offer on-chain once the indexer has accepted a proposal. The job retries until
+    /// the indexer's window to accept closes; at most 1 is ever queued per agreement, so a push
+    /// retried after its reply was lost can't send the offer twice.
     async fn submit_offer(
         &self,
         agreement_id: IndexingAgreementId,
@@ -181,7 +181,8 @@ where
         priority: JobPriority,
     ) -> anyhow::Result<JobId> {
         self.queue
-            .push_with_max_retries(
+            .push_once_with_max_retries(
+                format!("submit_offer:{agreement_id}"),
                 Message::SubmitOffer(SubmitOffer {
                     agreement_id,
                     indexing_request_id,
@@ -210,6 +211,8 @@ mod tests {
     #[derive(Default)]
     struct RecordingQueue {
         pushes: Mutex<Vec<Option<u32>>>,
+        /// The key of each push made at most once per key.
+        keys: Mutex<Vec<String>>,
         unfinished: Vec<Message>,
     }
 
@@ -237,6 +240,18 @@ mod tests {
             _priority: JobPriority,
             max_retries: u32,
         ) -> anyhow::Result<JobId> {
+            self.pushes.lock().unwrap().push(Some(max_retries));
+            Ok(JobId::default())
+        }
+
+        async fn push_once_with_max_retries(
+            &self,
+            key: String,
+            _msg: Message,
+            _priority: JobPriority,
+            max_retries: u32,
+        ) -> anyhow::Result<JobId> {
+            self.keys.lock().unwrap().push(key);
             self.pushes.lock().unwrap().push(Some(max_retries));
             Ok(JobId::default())
         }
@@ -324,6 +339,31 @@ mod tests {
 
         //* Assert
         assert_eq!(*queue.queue.pushes.lock().unwrap(), vec![Some(4)]);
+    }
+
+    /// An offer is pushed at most once per agreement, so a push retried after its reply was lost
+    /// can't queue a second offer job and send the offer on-chain twice.
+    #[tokio::test]
+    async fn an_offer_is_pushed_at_most_once_per_agreement() {
+        let queue = handle(4);
+        let agreement_id = IndexingAgreementId::from_bytes([3; 16]);
+
+        queue
+            .submit_offer(
+                agreement_id,
+                IndexingRequestId::new(),
+                "https://indexer.example.com".parse().unwrap(),
+                deployment_id!("QmUzRg2HHMpbgf6Q4VHKNDbtBEJnyp5JWCh2gUX9AV6jXv"),
+                1,
+                JobPriority::Background,
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(
+            *queue.queue.keys.lock().unwrap(),
+            vec![format!("submit_offer:{agreement_id}")]
+        );
     }
 
     /// A proposal retried after a failed database read is worth sending until its acceptance
