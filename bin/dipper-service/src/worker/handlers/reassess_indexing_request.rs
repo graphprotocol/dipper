@@ -455,7 +455,7 @@ async fn apply_unresponsive_breaker<R, W, I, T>(
 }
 
 /// Ask IISA for the target group of `num_candidates` indexers. If IISA is unreachable or refuses
-/// the request, the job is retried, by default twice after 1 then 2 minutes, then dropped.
+/// the request, the job is retried, by default 2 times after 1 then 2 minutes, then dropped.
 /// Falling back to another selection could swap good indexers for random ones.
 async fn select_targets<R, W, I, T>(
     ctx: &Ctx<R, W, I, T>,
@@ -905,7 +905,7 @@ fn agreement_terms(
         subgraph_deployment_id: msg.deployment_id,
         protocol_network,
         chain_id: msg.deployment_chain_id,
-        // Same clock as `deadline` below, so the expiry event's two timestamps agree.
+        // Same clock as `deadline` below, so the expiry event's 2 timestamps agree.
         proposed_at: now,
     };
 
