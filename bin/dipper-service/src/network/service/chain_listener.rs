@@ -613,6 +613,13 @@ fn track_stall(stall: &mut Stall, head: u64) -> StallChange {
     change
 }
 
+/// How far the chain time `chain_secs` trails the wall clock `now_secs`, in seconds: negative
+/// when the chain runs ahead. A time past `i64::MAX` counts as `i64::MAX`.
+fn lag_seconds(now_secs: u64, chain_secs: u64) -> i64 {
+    let now = i64::try_from(now_secs).unwrap_or(i64::MAX);
+    now.saturating_sub(i64::try_from(chain_secs).unwrap_or(i64::MAX))
+}
+
 /// The time to save for expiration's clock once a page read at `read` is settled, given the
 /// time `saved` so far. It never goes below the saved time, so a rolled-back subgraph can't drag
 /// the clock back, and [`apply_chain_ts_drift_cap`] holds it to the wall clock `now_secs`.
@@ -682,10 +689,6 @@ where
     /// Run 1 drain cycle: read new agreement snapshots page by page, apply them, and save the
     /// cursor and times after each page. `Err(())` means the subgraph fetch failed, and the run
     /// loop then skips the rest of that cycle: the heartbeat and the event and cancellation sweeps.
-    #[expect(
-        clippy::cast_possible_wrap,
-        reason = "predates this lint; fix when next touched"
-    )]
     async fn drain_once<W: WorkerQueue + Sync>(
         &self,
         state: &mut DrainState,
@@ -788,7 +791,7 @@ where
         // Positive = subgraph trailing wall clock; growing = falling
         // behind. Sourced from `_meta.block.timestamp`.
         let subgraph_lag_seconds: i64 = drain_latest_timestamp
-            .map(|ts| (dipper_core::time::now_secs() as i64).saturating_sub(ts as i64))
+            .map(|ts| lag_seconds(dipper_core::time::now_secs(), ts))
             .unwrap_or(0);
 
         Ok(DrainOutcome {
@@ -6566,6 +6569,17 @@ mod tests {
                 polls: 1
             }
         );
+    }
+
+    /// The lag is the wall clock less the chain time, so a chain that runs ahead lags by a negative
+    /// amount, and a time too large for an `i64` counts as the largest one rather than wrapping.
+    #[test]
+    fn the_subgraph_lag_is_the_wall_clock_less_the_chain_time() {
+        let now = 1_700_000_000u64;
+        assert_eq!(lag_seconds(now, now - 60), 60);
+        assert_eq!(lag_seconds(now, now + 30), -30);
+        assert!(lag_seconds(now, u64::MAX) < 0, "a chain time far ahead");
+        assert_eq!(lag_seconds(u64::MAX, 0), i64::MAX);
     }
 
     /// The time saved for expiration only goes up: a subgraph that reads an earlier time, or none,
