@@ -527,7 +527,7 @@ mod tests {
         ) -> RegistryResult<Vec<IndexingAgreement>> {
             let mut state = self.state.lock().unwrap();
             state.get_expired_calls.push(chain_timestamp);
-            Ok(state.expired_agreements.drain(..).collect())
+            Ok(std::mem::take(&mut state.expired_agreements))
         }
         async fn mark_indexing_agreement_as_expired(
             &self,
