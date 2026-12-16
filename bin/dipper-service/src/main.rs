@@ -37,6 +37,7 @@ mod request_chain_check;
 mod set_indexing_target;
 mod signing;
 mod startup;
+mod stop_handle;
 mod supervisor;
 mod telemetry;
 #[cfg(test)]

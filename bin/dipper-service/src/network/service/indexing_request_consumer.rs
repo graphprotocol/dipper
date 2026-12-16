@@ -35,6 +35,7 @@ use crate::{
     registry::IndexingRequestRegistry,
     request_chain_check::{ChainCheckError, RequestChainCheck},
     set_indexing_target::{ApplyError, SetIndexingTarget, apply_set_indexing_target, check_chain},
+    stop_handle::StopHandle,
     worker::service::{JobPriority, WorkerQueue},
 };
 
@@ -108,24 +109,6 @@ const DROPPED_EVENT: &str = "studio_request_dropped";
 
 /// The `event` tag of the alert for a consumer that could not connect when dipper started.
 const NOT_CONNECTED_EVENT: &str = "studio_request_consumer_not_connected";
-
-/// Handle for controlling the indexing request consumer lifecycle
-#[derive(Clone)]
-pub struct Handle {
-    tx_stop: mpsc::Sender<()>,
-}
-
-impl Handle {
-    /// Stop the consumer gracefully
-    pub async fn stop(&self) {
-        if self.tx_stop.is_closed() {
-            return;
-        }
-
-        let _ = self.tx_stop.send(()).await;
-        self.tx_stop.closed().await;
-    }
-}
 
 /// Registry for persisting per-partition consumer progress.
 #[async_trait]
@@ -293,13 +276,13 @@ pub struct Ctx<R, W> {
 /// Create a new indexing request consumer service: a control handle plus a
 /// future to spawn that reads Studio's propose events from Kafka, applies each
 /// as a set-indexing-target change, and records its progress per partition.
-pub fn new<R, W>(ctx: Ctx<R, W>) -> (Handle, impl Future<Output = anyhow::Result<()>>)
+pub fn new<R, W>(ctx: Ctx<R, W>) -> (StopHandle, impl Future<Output = anyhow::Result<()>>)
 where
     R: IndexingRequestRegistry + KafkaConsumerOffsetRegistry + ConsumerLock,
     R: SetAsideRequestRegistry + Clone + Send + Sync + 'static,
     W: WorkerQueue + Clone + Send + Sync + 'static,
 {
-    let (tx_stop, rx_stop) = mpsc::channel(1);
+    let (stop_handle, rx_stop) = StopHandle::new();
     let kafka = ctx.config.kafka.clone();
     // `connect` enforces its own deadline, so each attempt allows a little longer and that
     // deadline's error is the one logged.
@@ -310,7 +293,7 @@ where
     };
     let service = serve(ctx, rx_stop, connect_timeout, connect);
 
-    (Handle { tx_stop }, service)
+    (stop_handle, service)
 }
 
 /// The consumer service over any way of connecting, each attempt bounded by `connect_timeout`:

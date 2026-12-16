@@ -4,7 +4,7 @@
 
 use std::{future::Future, time::Duration};
 
-use tokio::{sync::mpsc, time::MissedTickBehavior};
+use tokio::time::MissedTickBehavior;
 
 use crate::{
     config::ExpirationConfig,
@@ -13,26 +13,9 @@ use crate::{
         AgreementRegistry, IndexingAgreementStatus, IndexingRequestRegistry,
         PendingCancellationRegistry,
     },
+    stop_handle::StopHandle,
     worker::service::{JobPriority, WorkerQueue},
 };
-
-/// Handle for controlling the expiration service lifecycle
-#[derive(Clone)]
-pub struct Handle {
-    tx_stop: mpsc::Sender<()>,
-}
-
-impl Handle {
-    /// Stop the expiration service gracefully
-    pub async fn stop(&self) {
-        if self.tx_stop.is_closed() {
-            return;
-        }
-
-        let _ = self.tx_stop.send(()).await;
-        self.tx_stop.closed().await;
-    }
-}
 
 /// Context required by the expiration service
 pub struct Ctx<R, W> {
@@ -56,7 +39,7 @@ pub struct Ctx<R, W> {
     clippy::too_many_lines,
     reason = "predates this lint; fix when next touched"
 )]
-pub fn new<R, W>(ctx: Ctx<R, W>) -> (Handle, impl Future<Output = anyhow::Result<()>>)
+pub fn new<R, W>(ctx: Ctx<R, W>) -> (StopHandle, impl Future<Output = anyhow::Result<()>>)
 where
     R: AgreementRegistry
         + IndexingRequestRegistry
@@ -66,7 +49,7 @@ where
         + Sync,
     W: WorkerQueue + Send + Sync,
 {
-    let (tx_stop, mut rx_stop) = mpsc::channel(1);
+    let (stop_handle, mut rx_stop) = StopHandle::new();
 
     let Ctx {
         registry,
@@ -351,7 +334,7 @@ where
         Ok(())
     };
 
-    (Handle { tx_stop }, service)
+    (stop_handle, service)
 }
 
 /// A subgraph stalled this long is unlikely to move again by itself, as after an indexing error,

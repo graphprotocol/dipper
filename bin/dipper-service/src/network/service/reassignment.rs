@@ -21,6 +21,7 @@ use crate::{
     registry::{
         AgreementRegistry, IndexerDenylistRegistry, IndexingRequest, IndexingRequestRegistry,
     },
+    stop_handle::StopHandle,
     worker::{
         DipsAcceptingCache, add_declined, is_active_agreement, offerable_indexers,
         resolve_chain_name,
@@ -75,24 +76,6 @@ fn next_after(last: Instant, every: Duration, now: Instant) -> Instant {
     next
 }
 
-/// Handle for controlling the reassignment service lifecycle
-#[derive(Clone)]
-pub struct Handle {
-    tx_stop: mpsc::Sender<()>,
-}
-
-impl Handle {
-    /// Stop the reassignment service gracefully
-    pub async fn stop(&self) {
-        if self.tx_stop.is_closed() {
-            return;
-        }
-
-        let _ = self.tx_stop.send(()).await;
-        self.tx_stop.closed().await;
-    }
-}
-
 /// Context required by the reassignment service
 pub struct Ctx<R, W, I> {
     /// Registry for querying indexing requests and what rules indexers out of a new offer
@@ -119,13 +102,13 @@ enum Pass {
 /// Create a new reassignment service
 ///
 /// Returns a handle for controlling the service and a future that must be spawned on a runtime.
-pub fn new<R, W, I>(ctx: Ctx<R, W, I>) -> (Handle, impl Future<Output = anyhow::Result<()>>)
+pub fn new<R, W, I>(ctx: Ctx<R, W, I>) -> (StopHandle, impl Future<Output = anyhow::Result<()>>)
 where
     R: IndexingRequestRegistry + AgreementRegistry + IndexerDenylistRegistry + Send + Sync,
     W: WorkerQueue + Send + Sync,
     I: CandidateSelection + Send + Sync,
 {
-    let (tx_stop, mut rx_stop) = mpsc::channel(1);
+    let (stop_handle, mut rx_stop) = StopHandle::new();
 
     let service = async move {
         let config = &ctx.config;
@@ -175,7 +158,7 @@ where
         Ok(())
     };
 
-    (Handle { tx_stop }, service)
+    (stop_handle, service)
 }
 
 /// Run the passes that are due, full first. Both run in this 1 task, so they never overlap.

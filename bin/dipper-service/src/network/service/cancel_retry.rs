@@ -6,7 +6,7 @@ use std::{future::Future, sync::Arc, time::Duration};
 
 use dipper_core::time::now_secs;
 use thegraph_core::alloy::primitives::B256;
-use tokio::{sync::mpsc, time::MissedTickBehavior};
+use tokio::time::MissedTickBehavior;
 
 use crate::{
     cancel_dispatch::{
@@ -18,6 +18,7 @@ use crate::{
         AgreementRegistry, CancelKind, CancellingAgreement, IndexingAgreement,
         IndexingAgreementStatus, IndexingRequestRegistry,
     },
+    stop_handle::StopHandle,
     worker::service::{JobPriority, WorkerQueue},
 };
 
@@ -63,23 +64,6 @@ const SETTLE_MINUTES: i32 = 8;
 /// record when and in which transaction it ended, before the retry marks it without them.
 const LISTENER_GRACE: time::Duration = time::Duration::HOUR;
 
-/// Handle for stopping the cancel retry.
-#[derive(Clone)]
-pub struct Handle {
-    tx_stop: mpsc::Sender<()>,
-}
-
-impl Handle {
-    /// Stop the cancel retry, cutting short a sweep in progress.
-    pub async fn stop(&self) {
-        if self.tx_stop.is_closed() {
-            return;
-        }
-        let _ = self.tx_stop.send(()).await;
-        self.tx_stop.closed().await;
-    }
-}
-
 /// What the cancel retry needs.
 pub struct Ctx<R, T, W> {
     pub registry: R,
@@ -90,14 +74,14 @@ pub struct Ctx<R, T, W> {
 }
 
 /// Create the cancel retry. Returns a handle plus a future to spawn, which sweeps at once and
-/// then every [`SWEEP_INTERVAL`].
-pub fn new<R, T, W>(ctx: Ctx<R, T, W>) -> (Handle, impl Future<Output = anyhow::Result<()>>)
+/// then every [`SWEEP_INTERVAL`]. A stop cuts short a sweep in progress.
+pub fn new<R, T, W>(ctx: Ctx<R, T, W>) -> (StopHandle, impl Future<Output = anyhow::Result<()>>)
 where
     R: AgreementRegistry + IndexingRequestRegistry + Send + Sync,
     T: ChainClient + Send + Sync,
     W: WorkerQueue + Send + Sync,
 {
-    let (tx_stop, mut rx_stop) = mpsc::channel(1);
+    let (stop_handle, mut rx_stop) = StopHandle::new();
     let Ctx {
         registry,
         chain_client,
@@ -128,7 +112,7 @@ where
         tracing::debug!("cancel retry service stopped");
         Ok(())
     };
-    (Handle { tx_stop }, service)
+    (stop_handle, service)
 }
 
 /// Queue the replacement of each agreement whose indexer stopped serving it once it has ended,

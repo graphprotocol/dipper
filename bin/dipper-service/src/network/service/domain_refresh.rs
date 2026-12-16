@@ -6,7 +6,7 @@ use std::{future::Future, time::Duration};
 
 use tokio::sync::mpsc;
 
-use crate::chain_client::ChainClientError;
+use crate::{chain_client::ChainClientError, stop_handle::StopHandle};
 
 /// A backstop on how long `stop` waits for the loop to acknowledge the signal.
 /// The loop drops an in-flight refresh as soon as it is told to stop, so
@@ -15,23 +15,14 @@ const STOP_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// Handle for controlling the domain refresh service.
 #[derive(Clone)]
-pub struct Handle {
-    tx_stop: mpsc::Sender<()>,
-}
+pub struct Handle(StopHandle);
 
 impl Handle {
     /// Stop the service gracefully, waiting up to [`STOP_TIMEOUT`] for the loop
     /// to exit. On expiry the rest of shutdown proceeds; the task tree still
     /// joins the task before the process exits.
     pub async fn stop(&self) {
-        if self.tx_stop.is_closed() {
-            return;
-        }
-        let _ = self.tx_stop.send(()).await;
-        if tokio::time::timeout(STOP_TIMEOUT, self.tx_stop.closed())
-            .await
-            .is_err()
-        {
+        if !self.0.stop_within(STOP_TIMEOUT).await {
             tracing::warn!(
                 timeout_secs = STOP_TIMEOUT.as_secs(),
                 "RCA domain refresh did not stop in time; continuing shutdown without it"
@@ -51,8 +42,8 @@ where
     F: FnMut() -> Fut,
     Fut: Future<Output = Result<bool, ChainClientError>>,
 {
-    let (tx_stop, rx_stop) = mpsc::channel(1);
-    (Handle { tx_stop }, run(interval, rx_stop, refresh))
+    let (stop_handle, rx_stop) = StopHandle::new();
+    (Handle(stop_handle), run(interval, rx_stop, refresh))
 }
 
 /// Runs the refresh until `stop_rx` fires, returning `Ok(())` on stop. A stop

@@ -65,6 +65,7 @@ use crate::{
         AgreementRegistry, CancelKind, IndexingAgreement, IndexingAgreementStatus,
         PendingCancellationRegistry, ReconciliationItem, SetAsideChange, SetAsideChangeRegistry,
     },
+    stop_handle::StopHandle,
     worker::service::{ChainAccept, JobPriority, WorkerQueue},
 };
 
@@ -176,24 +177,6 @@ const SWEEP_BATCH_SIZE: i64 = 1000;
 /// crash-recovery; the steady-state fan-out fires from finalize on a
 /// fresh accept, so per-poll execution is wasted DB work.
 const SWEEP_POLLS: u64 = 60;
-/// Handle for controlling the chain listener service lifecycle
-#[derive(Clone)]
-pub struct Handle {
-    tx_stop: mpsc::Sender<()>,
-}
-
-impl Handle {
-    /// Stop the chain listener service gracefully
-    pub async fn stop(&self) {
-        if self.tx_stop.is_closed() {
-            return;
-        }
-
-        let _ = self.tx_stop.send(()).await;
-        self.tx_stop.closed().await;
-    }
-}
-
 /// Context required by the chain listener service
 pub struct Ctx<R, E, T, W> {
     /// Registry for querying and updating agreements
@@ -243,7 +226,9 @@ pub struct ChainListenerState {
     clippy::too_many_lines,
     reason = "predates this lint; fix when next touched"
 )]
-pub fn new<R, E, T, W>(ctx: Ctx<R, E, T, W>) -> (Handle, impl Future<Output = anyhow::Result<()>>)
+pub fn new<R, E, T, W>(
+    ctx: Ctx<R, E, T, W>,
+) -> (StopHandle, impl Future<Output = anyhow::Result<()>>)
 where
     R: AgreementRegistry
         + ChainListenerStateRegistry
@@ -256,7 +241,7 @@ where
     W: WorkerQueue + Send + Sync,
     R: crate::registry::IndexingRequestRegistry,
 {
-    let (tx_stop, mut rx_stop) = mpsc::channel(1);
+    let (stop_handle, mut rx_stop) = StopHandle::new();
 
     let Ctx {
         registry,
@@ -511,7 +496,7 @@ where
         Ok(())
     };
 
-    (Handle { tx_stop }, service)
+    (stop_handle, service)
 }
 
 struct DrainOutcome {
@@ -2684,8 +2669,7 @@ mod tests {
 
     #[test]
     fn test_handle_clone() {
-        let (tx, _rx) = mpsc::channel(1);
-        let handle = Handle { tx_stop: tx };
+        let (handle, _rx) = StopHandle::new();
         let _cloned = handle.clone();
     }
 
