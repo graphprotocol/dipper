@@ -192,7 +192,6 @@ pub async fn main() -> anyhow::Result<()> {
         off.log();
     }
 
-    // TODO: Decouple the config file format from the internal representation
     let (agreement_conf, pricing_table) = conf.dips.into_runtime();
 
     // Clones for services that outlive the worker's move of `agreement_conf`;
