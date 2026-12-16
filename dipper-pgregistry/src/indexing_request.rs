@@ -4,8 +4,6 @@
 //! from indexers. The DIPs Gateway service (Dipper) is responsible for finding appropriate
 //! indexers to fulfill the request.
 
-use std::convert::Infallible;
-
 use dipper_core::{ids::IndexingRequestId, status::request as name};
 use thegraph_core::{
     DeploymentId,
@@ -126,19 +124,6 @@ impl std::fmt::Display for Status {
     }
 }
 
-impl std::str::FromStr for Status {
-    type Err = Infallible;
-
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
-        let status = match s {
-            name::OPEN => Status::Open,
-            name::CANCELED => Status::Canceled,
-            _ => Status::Unknown,
-        };
-        Ok(status)
-    }
-}
-
 /// What `set_indexing_target_candidates` actually did to the row.
 #[derive(Debug, Clone)]
 pub enum SetTargetOutcome {
@@ -179,12 +164,6 @@ mod tests {
         for (status, stored, name) in statuses {
             assert_eq!(status as i32, stored, "{status:?}");
             assert_eq!(status.to_string(), name, "{status:?}");
-            assert_eq!(name.parse(), Ok(status), "{status:?}");
         }
-        assert_eq!(
-            "open".parse(),
-            Ok(Status::Unknown),
-            "names are read as written"
-        );
     }
 }
