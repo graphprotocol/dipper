@@ -566,6 +566,57 @@ mod tests {
         assert_eq!(cache.read().await.len(), 1001);
     }
 
+    /// The error fetching the entity counts gives when the subgraph answers with `answer`.
+    async fn error_fetching(answer: wiremock::ResponseTemplate) -> String {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .respond_with(answer)
+            .mount(&server)
+            .await;
+        let endpoint: Url = server.uri().parse().unwrap();
+        fetch_all_entity_counts(&endpoint, None)
+            .await
+            .expect_err("the fetch fails")
+            .to_string()
+    }
+
+    #[tokio::test]
+    async fn test_each_failed_fetch_says_what_failed() {
+        //* Given
+        let refused = wiremock::ResponseTemplate::new(429);
+        let errors = wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "errors": [{ "message": "indexing error" }]
+        }));
+        let unreadable = wiremock::ResponseTemplate::new(200).set_body_string("not json");
+        let unreachable = crate::test_support::refused_url_with_key("secret-key");
+
+        //* When
+        let unreachable = fetch_all_entity_counts(&unreachable, None)
+            .await
+            .expect_err("the fetch fails")
+            .to_string();
+
+        //* Then
+        assert_eq!(
+            error_fetching(refused).await,
+            "entity counts page request failed: HTTP 429 Too Many Requests"
+        );
+        assert_eq!(
+            error_fetching(errors).await,
+            r#"entity counts page came back with no data, errors: [Object {"message": String("indexing error")}]"#
+        );
+        let unreadable = error_fetching(unreadable).await;
+        assert!(
+            unreadable
+                .starts_with("failed to decode entity counts page: error decoding response body"),
+            "{unreadable}"
+        );
+        assert!(
+            unreachable.starts_with("failed to query entity counts page: error sending request"),
+            "{unreachable}"
+        );
+    }
+
     #[tokio::test]
     async fn test_cache_stop_signal() {
         let cache = new_cache();

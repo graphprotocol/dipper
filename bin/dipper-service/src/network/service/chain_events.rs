@@ -1467,6 +1467,92 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn test_each_failed_query_keeps_its_kind_and_text() {
+        //* Given
+        let errors = |message: &str| {
+            wiremock::ResponseTemplate::new(200)
+                .set_body_json(serde_json::json!({ "errors": [{ "message": message }] }))
+        };
+        let cases = [
+            (
+                wiremock::ResponseTemplate::new(429),
+                "rate limited: HTTP error: 429 Too Many Requests",
+            ),
+            (
+                wiremock::ResponseTemplate::new(503),
+                "transient error: Server error: 503 Service Unavailable",
+            ),
+            (
+                wiremock::ResponseTemplate::new(404),
+                "permanent error: HTTP error: 404 Not Found",
+            ),
+            (
+                errors("indexing error"),
+                r#"permanent error: GraphQL errors: ["indexing error"]"#,
+            ),
+            (
+                errors("statement timeout"),
+                r#"transient error: GraphQL errors: ["statement timeout"]"#,
+            ),
+            (
+                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "data": { "_meta": { "block": { "number": 1 } } },
+                    "errors": [{ "message": "indexing error" }]
+                })),
+                r#"permanent error: GraphQL errors: ["indexing error"]"#,
+            ),
+            (
+                wiremock::ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({ "data": null })),
+                "permanent error: No data in response",
+            ),
+        ];
+
+        for (answer, expected) in cases {
+            let server = wiremock::MockServer::start().await;
+            wiremock::Mock::given(wiremock::matchers::method("POST"))
+                .respond_with(answer)
+                .mount(&server)
+                .await;
+
+            //* When
+            let err = query_meta(&event_source_at(server.uri().parse().unwrap(), 0))
+                .await
+                .expect_err("the query fails");
+
+            //* Then
+            assert_eq!(err.to_string(), expected);
+        }
+
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .respond_with(wiremock::ResponseTemplate::new(200).set_body_string("not json"))
+            .mount(&server)
+            .await;
+        let unreadable = query_meta(&event_source_at(server.uri().parse().unwrap(), 0))
+            .await
+            .expect_err("the query fails")
+            .to_string();
+        assert!(
+            unreadable.starts_with(
+                "permanent error: Failed to parse response: error decoding response body"
+            ),
+            "{unreadable}"
+        );
+        let unreachable = query_meta(&event_source_at(
+            crate::test_support::refused_url_with_key("secret-key"),
+            0,
+        ))
+        .await
+        .expect_err("the query fails")
+        .to_string();
+        assert!(
+            unreachable.starts_with("transient error: Network error: error sending request"),
+            "{unreachable}"
+        );
+    }
+
     /// The JSON the subgraph sends for [`valid_entity`], under `id`.
     fn entity_json(id: IndexingAgreementId) -> serde_json::Value {
         let entity = valid_entity();

@@ -409,6 +409,57 @@ mod tests {
         assert_eq!(key_wait.remaining(startup()), Some(HOUR));
     }
 
+    /// The error 1 read of the grant gives when the subgraph answers with `answer`.
+    async fn error_reading(answer: ResponseTemplate) -> String {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(answer)
+            .mount(&server)
+            .await;
+        let endpoint: Url = server.uri().parse().unwrap();
+        fetch_grant(&endpoint, None, ROLE, SIGNER, TEST_WAIT)
+            .await
+            .expect_err("the read fails")
+            .to_string()
+    }
+
+    #[tokio::test]
+    async fn each_failed_read_says_what_failed() {
+        //* Given
+        let failing = ResponseTemplate::new(500);
+        let errors = ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "errors": [{ "message": "indexing error" }]
+        }));
+        let unreadable = ResponseTemplate::new(200).set_body_string("not json");
+        let unreachable = crate::test_support::refused_url_with_key("secret-key");
+
+        //* When
+        let unreachable = fetch_grant(&unreachable, None, ROLE, SIGNER, TEST_WAIT)
+            .await
+            .expect_err("the read fails")
+            .to_string();
+
+        //* Then
+        assert_eq!(
+            error_reading(failing).await,
+            "role grant request failed: HTTP 500 Internal Server Error"
+        );
+        assert_eq!(
+            error_reading(errors).await,
+            r#"subgraph errors reading the role grant: Some(Array [Object {"message": String("indexing error")}])"#
+        );
+        let unreadable = error_reading(unreadable).await;
+        assert!(
+            unreadable.starts_with("failed to decode the role grant: error decoding response body"),
+            "{unreadable}"
+        );
+        assert!(
+            unreachable.starts_with("failed to query the role grant: error sending request"),
+            "{unreachable}"
+        );
+        assert!(!unreachable.contains("secret-key"), "{unreachable}");
+    }
+
     #[tokio::test]
     async fn with_no_subgraph_offers_are_not_held() {
         //* When

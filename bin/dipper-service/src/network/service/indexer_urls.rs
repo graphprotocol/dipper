@@ -653,6 +653,78 @@ mod tests {
         );
     }
 
+    /// The error reading the registered indexers gives when the subgraph answers with `answer`.
+    async fn error_reading(answer: wiremock::ResponseTemplate) -> String {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .respond_with(answer)
+            .mount(&server)
+            .await;
+        let endpoint: Url = server.uri().parse().unwrap();
+        fetch_snapshot(&reqwest::Client::new(), &endpoint, None)
+            .await
+            .expect_err("the read fails")
+            .to_string()
+    }
+
+    #[tokio::test]
+    async fn each_failed_read_says_what_failed() {
+        //* Given
+        let refused = wiremock::ResponseTemplate::new(429);
+        let errors = wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "errors": [{ "message": "indexing error" }]
+        }));
+        let unreadable = wiremock::ResponseTemplate::new(200).set_body_string("not json");
+        let unreachable = crate::test_support::refused_url_with_key("secret-key");
+
+        //* When
+        let unreachable = fetch_snapshot(&reqwest::Client::new(), &unreachable, None)
+            .await
+            .expect_err("the read fails")
+            .to_string();
+
+        //* Then
+        assert_eq!(
+            error_reading(refused).await,
+            "indexers page request failed: HTTP 429 Too Many Requests"
+        );
+        assert_eq!(
+            error_reading(errors).await,
+            r#"subgraph errors in indexers page: Some([Object {"message": String("indexing error")}])"#
+        );
+        let unreadable = error_reading(unreadable).await;
+        assert!(
+            unreadable.starts_with("failed to decode indexers page: error decoding response body"),
+            "{unreadable}"
+        );
+        assert!(
+            unreachable.starts_with("failed to query indexers page: error sending request"),
+            "{unreachable}"
+        );
+    }
+
+    /// A page the subgraph answers with errors beside its indexers is read, not refused.
+    #[tokio::test]
+    async fn a_page_with_indexers_and_errors_is_read() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "data": {"indexers": [{"id": INDEXER, "url": "https://indexer.example.com/"}]},
+                    "errors": [{ "message": "indexing error" }]
+                })),
+            )
+            .mount(&server)
+            .await;
+        let endpoint: Url = server.uri().parse().unwrap();
+
+        let snapshot = fetch_snapshot(&reqwest::Client::new(), &endpoint, None)
+            .await
+            .unwrap();
+
+        assert_eq!(snapshot.len(), 1);
+    }
+
     #[test]
     fn startup_blames_the_subgraph_only_when_no_indexer_is_registered() {
         let none_left = |refused| {
