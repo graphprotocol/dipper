@@ -40,24 +40,9 @@ use crate::{
 /// Default period to poll the queue for new jobs
 const DEFAULT_QUEUE_POLL_PERIOD: Duration = Duration::from_secs(1);
 
-/// Backstop timeout for processing a single job.
-///
-/// Every external call `process_job` makes is already individually bounded
-/// (IISA HTTP, indexer RPC, chain RPC + receipt polling), so the legitimate
-/// worst case is their sum, on the order of a couple of minutes. This timeout
-/// sits comfortably above that and only fires if a dependency accepts the
-/// connection but never responds, defeating the per-call timeouts. It also
-/// bounds how long a chain submission may retry across the RPC providers
-/// (see `derive_submit_deadline`): 4/5 of it must hold two walks of a
-/// 3-provider ring at the default 10s timeout and 3 retries. Critically,
-/// for the whole `process_job` call the job's `JobGuard` holds the row's
-/// `Running` lock (and the pgmq transaction behind it). An unbounded hang
-/// would therefore both wedge the worker loop and pin that row indefinitely.
-/// On elapse the in-flight `process_job` future is cancelled (dropped), which
-/// unblocks the loop, and the timeout is surfaced as a retryable error so the
-/// `JobGuard` reschedules the row and releases its lock. Recovery is
-/// idempotent (chain-as-source-of-truth), so re-running a job whose handler
-/// was cancelled mid-flight is safe.
+/// Backstop for a job whose dependency connects but never answers; each call has its own timeout.
+/// Chain submits retry within 4/5 of it, which must fit 2 walks of 3 providers at 10s, 3 retries.
+/// A running job holds its row's lock, so on elapse the job is dropped and retried, which is safe.
 pub(crate) const PROCESS_JOB_TIMEOUT: Duration = Duration::from_secs(420);
 
 /// Base backoff for a job rescheduled after hitting [`PROCESS_JOB_TIMEOUT`].
@@ -90,18 +75,9 @@ enum Tick {
     Poll { listener_failed: bool },
 }
 
-/// Whether the loop should try to re-open the notification subscription now.
-///
-/// Only when there is no listener and it did not just break on this tick. A
-/// `wait_for_notification` that fails fast, on a pool timeout say, returns
-/// immediately, so re-subscribing on the same tick and landing on another that
-/// fails just as fast would spin the loop at full CPU: fail, re-subscribe, pop,
-/// fail, with no poll-period sleep anywhere. Waiting one tick means the listener
-/// is already absent when the wait runs, so the wait falls through to the
-/// poll-period sleep and paces the retry.
-///
-/// Attempts are further spaced out by `backoff`, so a database that cannot hold
-/// the subscription is not asked once a second per loop indefinitely.
+/// Whether to re-open the notification subscription now: only with no listener and when it did not
+/// break on this tick, since a wait that fails fast would otherwise spin the loop at full CPU.
+/// `backoff` spaces attempts further, so a database that can't hold one isn't asked every second.
 fn should_resubscribe(
     listener_present: bool,
     listener_failed_this_tick: bool,
@@ -175,15 +151,9 @@ impl ResubscribeBackoff {
 /// How long to wait before repeating a warning about the same ongoing problem.
 const WARN_COOLDOWN: Duration = Duration::from_secs(60);
 
-/// Paces warnings about a notification connection that will not stay up, and
-/// remembers whether an operator was told, so the recovery can be reported at
-/// the same volume.
-///
-/// Counting failures does not work for this. A flapping connection that
-/// delivers the occasional notification resets any "consecutive" count, so
-/// every cycle looks like a first failure and warns, which is the noise this
-/// exists to prevent. It also makes the interval depend on how quickly attempts
-/// fail rather than on the clock. Time is the honest measure of "still broken".
+/// Paces warnings about a notification connection that won't stay up, and remembers whether an
+/// operator was told so recovery is reported alike. It goes by time, not a failure count, since a
+/// flapping connection that delivers the odd notification would reset a count and warn each cycle.
 #[derive(Debug, Default)]
 struct WarnPacer {
     last_warned: Option<Instant>,
@@ -220,30 +190,9 @@ impl WarnPacer {
     }
 }
 
-/// Waits for the next trigger to attempt a queue poll: a stop signal, a
-/// `LISTEN`/`NOTIFY` notification, or the poll-interval fallback.
-///
-/// On a listener error the listener is dropped (`*listener = None`) and the
-/// worker degrades to poll-only operation. This is correct, not a degraded
-/// state to be feared: `queue.pop()` is independent of `LISTEN`/`NOTIFY`, since
-/// the notification only wakes the loop earlier than the poll interval as a
-/// latency optimisation, so a listener fault never stops job processing and
-/// never leaves the worker in an uncertain state. The caller re-subscribes on a
-/// later poll.
-///
-/// Whichever branch does not win has its future dropped. In the steady state
-/// that future is suspended in sqlx's `recv_unchecked`, which is written to be
-/// cancel-safe: it leaves its read buffer untouched until a whole message has
-/// arrived. What makes that sufficient is that the buffer lives on the
-/// connection the listener owns rather than in the future, so a half-read
-/// message stays buffered for the next call, and a message that did finish
-/// arriving makes the branch ready, which returns from the select before the
-/// poll timer below is even polled.
-///
-/// Notifications are still lost whenever the connection goes down, cancellation
-/// or not, because PostgreSQL only holds them for sessions currently listening.
-/// The 1 second poll bounds that to added latency, never a dropped job, which is
-/// the property worth relying on here.
+/// Waits for a stop, a notification or the poll interval. A listener error drops the listener and
+/// the loop polls instead, as pop never needs it. Dropping the losing branch is safe: sqlx keeps a
+/// half-read message on the connection, and a lost notification costs at most 1 poll period.
 #[expect(
     clippy::cognitive_complexity,
     reason = "predates this lint; fix when next touched"
@@ -559,10 +508,9 @@ where
     (handle, fut)
 }
 
-/// One worker loop: drains jobs until the stop signal fires, or the cut-off ends
-/// the job it is running. Each loop owns its own queue notification listener
-/// because the underlying `LISTEN`/`NOTIFY` is per-connection and can't be shared
-/// across tasks.
+/// One worker loop: drains jobs until the stop signal fires, or the cut-off ends the job it is
+/// running. Each loop owns its own notification listener, because `LISTEN`/`NOTIFY` is
+/// per-connection and can't be shared across tasks.
 async fn run_loop<Q, R, C, I, T>(
     state: InnerCtx<R, WorkerQueueHandle<Q>, C, I, T>,
     queue: Q,
@@ -831,10 +779,9 @@ async fn remove_job(job: impl FinishedJob) -> bool {
     }
 }
 
-/// Re-queues a job that couldn't run now (the global reassess lock is busy, or pacing held it
-/// back) at a flat delay without counting a failed attempt. Logged at info so sustained
-/// contention is visible per job id.
-/// Returns whether the queue recorded the new time.
+/// Re-queues a job that couldn't run now (the reassess lock is busy, or pacing held it back) at a
+/// flat delay without counting a failed attempt, logged at info so sustained contention shows per
+/// job. Returns whether the queue recorded the new time.
 async fn defer_job(job: impl FinishedJob, delay: Duration) -> bool {
     let scheduled_for = OffsetDateTime::now_utc() + delay;
     tracing::info!(
@@ -853,9 +800,8 @@ async fn defer_job(job: impl FinishedJob, delay: Duration) -> bool {
 }
 
 /// Records a failed attempt, which queues the job to run again after a backoff unless that was its
-/// last allowed attempt.
-/// Returns the outcome to count it under: `retry`, `gave_up` when that was its last attempt, or
-/// `settle_failed` when the queue could not record it.
+/// last. Returns the outcome to count it under: `retry`, `gave_up` when that was its last attempt,
+/// or `settle_failed` when the queue could not record it.
 async fn retry_job(
     job: impl FinishedJob,
     err: &anyhow::Error,
@@ -1015,10 +961,9 @@ impl<Q> Handle<Q> {
         &self.worker_queue_handle
     }
 
-    /// Stops the worker: it takes no new job, and the loops finish the jobs they are running. A
-    /// job still running after `drain` is cut off, which rolls its queue transaction back so it
-    /// runs again on the next start; the loops then exit within [`CUT_OFF_WAIT`]. Returns once
-    /// every loop has exited.
+    /// Stops the worker: the loops take no new job and finish the ones they are running. A job
+    /// still running after `drain` is cut off, rolling its queue transaction back so it runs on
+    /// the next start; the loops then exit within [`CUT_OFF_WAIT`]. Returns once all have exited.
     pub async fn stop_within(self, drain: Duration) {
         if self.stop_tx.is_closed() {
             return;
@@ -1552,9 +1497,8 @@ mod tests {
         }
     }
 
-    /// A listener error must degrade to poll-only (drop the listener) and return
-    /// `Poll`, never panic or stop. This is the regression test for the worker
-    /// `panic!` that turned a recoverable listener fault into a silent total
+    /// A listener error must degrade to poll-only (drop the listener) and return `Poll`, never
+    /// panic or stop, since a `panic!` turns a recoverable listener fault into a silent total
     /// stall.
     #[tokio::test]
     async fn listener_error_degrades_to_poll_without_panicking() {
@@ -1845,10 +1789,9 @@ mod tests {
         );
     }
 
-    /// A job that hangs past the timeout must be turned into a retryable error
-    /// (so it reschedules and the open transaction rolls back), not awaited
-    /// indefinitely. Bounded by a test-level timeout so a regression fails fast
-    /// instead of hanging.
+    /// A job that hangs past the timeout must become a retryable error (so it reschedules and its
+    /// open transaction rolls back), not be awaited for ever. A test-level timeout makes a
+    /// regression fail fast instead of hanging.
     #[tokio::test]
     async fn hung_job_times_out_as_retryable() {
         let hung = future::pending::<super::JobResult<()>>();
