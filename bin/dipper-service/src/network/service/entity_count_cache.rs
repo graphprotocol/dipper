@@ -4,15 +4,13 @@
 
 use std::{collections::HashMap, future::Future, sync::Arc, time::Duration};
 
-use dipper_core::config::Hidden;
 use thegraph_core::{DeploymentId, IndexerId};
 use tokio::sync::{RwLock, mpsc};
-use url::Url;
 
 use crate::{stop_handle::StopHandle, subgraph};
 
 /// Timeout for subgraph queries.
-const QUERY_TIMEOUT: Duration = Duration::from_secs(30);
+pub const QUERY_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// How many entities a page holds, as the query asks for.
 const PAGE_SIZE: usize = 1000;
@@ -91,10 +89,8 @@ impl Claims {
 pub struct Ctx {
     /// The shared cache to populate.
     pub cache: EntityCountCache,
-    /// Subgraph endpoint URL.
-    pub endpoint: Url,
-    /// Bearer token for the endpoint (needed for gateway-served subgraphs).
-    pub api_key: Option<Hidden<String>>,
+    /// The indexing-payments subgraph.
+    pub subgraph: subgraph::Client,
     /// Refresh interval.
     pub interval: Duration,
 }
@@ -104,25 +100,24 @@ pub struct Ctx {
 pub fn new(ctx: Ctx) -> (StopHandle, impl Future<Output = anyhow::Result<()>>) {
     let (stop_handle, rx_stop) = StopHandle::new();
 
-    let fut = run(ctx.cache, ctx.endpoint, ctx.api_key, ctx.interval, rx_stop);
+    let fut = run(ctx.cache, ctx.subgraph, ctx.interval, rx_stop);
     (stop_handle, fut)
 }
 
 async fn run(
     cache: EntityCountCache,
-    endpoint: Url,
-    api_key: Option<Hidden<String>>,
+    subgraph: subgraph::Client,
     interval: Duration,
     mut rx_stop: mpsc::Receiver<()>,
 ) -> anyhow::Result<()> {
     tracing::info!(
         interval_secs = interval.as_secs(),
-        endpoint = %crate::config::endpoint_name(&endpoint),
+        endpoint = %crate::config::endpoint_name(subgraph.endpoint()),
         "entity count cache service starting"
     );
 
     // Fetch immediately on startup
-    refresh_cache(&cache, &endpoint, api_key.as_ref()).await;
+    refresh_cache(&cache, &subgraph).await;
 
     let mut timer = tokio::time::interval(interval);
     timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -136,16 +131,16 @@ async fn run(
                 return Ok(());
             }
             _ = timer.tick() => {
-                refresh_cache(&cache, &endpoint, api_key.as_ref()).await;
+                refresh_cache(&cache, &subgraph).await;
             }
         }
     }
 }
 
-async fn refresh_cache(cache: &EntityCountCache, endpoint: &Url, api_key: Option<&Hidden<String>>) {
+async fn refresh_cache(cache: &EntityCountCache, subgraph: &subgraph::Client) {
     tracing::debug!("refreshing entity count cache");
 
-    let counts = match fetch_all_entity_counts(endpoint, api_key).await {
+    let counts = match fetch_all_entity_counts(subgraph).await {
         Ok(counts) if !counts.is_empty() => counts,
         outcome => {
             let kept_entries = cache.read().await.len();
@@ -186,14 +181,8 @@ fn warn_refresh_empty(kept_entries: usize) {
 /// Fetch all IndexerDeploymentLatest entities from the subgraph with cursor-based pagination,
 /// failing if any page fails, so a refresh never replaces the cache with part of the claims.
 async fn fetch_all_entity_counts(
-    endpoint: &Url,
-    api_key: Option<&Hidden<String>>,
+    subgraph: &subgraph::Client,
 ) -> anyhow::Result<HashMap<EntityCountKey, Claim>> {
-    let http = reqwest::Client::builder()
-        .timeout(QUERY_TIMEOUT)
-        .build()
-        .unwrap_or_default();
-    let subgraph = subgraph::Client::new(http, endpoint.clone(), api_key.cloned());
     let pages = subgraph::Pages {
         what: "entity counts page",
         query: PAGINATED_QUERY,
@@ -278,7 +267,16 @@ impl subgraph::Entity for LatestEntity {
 
 #[cfg(test)]
 mod tests {
+    use dipper_core::config::Hidden;
+    use url::Url;
+
     use super::*;
+
+    /// The subgraph at `endpoint`, read with `api_key` when given.
+    fn subgraph_at(endpoint: &Url, api_key: Option<&str>) -> subgraph::Client {
+        let api_key = api_key.map(|key| Hidden(key.to_owned()));
+        subgraph::Client::new(endpoint.clone(), api_key, QUERY_TIMEOUT).unwrap()
+    }
 
     #[test]
     fn test_new_cache_is_empty() {
@@ -396,7 +394,7 @@ mod tests {
             .await;
         let endpoint: Url = server.uri().parse().unwrap();
 
-        let err = fetch_all_entity_counts(&endpoint, None)
+        let err = fetch_all_entity_counts(&subgraph_at(&endpoint, None))
             .await
             .expect_err("a 429 must fail the fetch")
             .to_string();
@@ -408,7 +406,7 @@ mod tests {
     async fn test_fetch_leaves_the_url_out_of_a_connection_error() {
         let endpoint = crate::test_support::refused_url_with_key("secret-key");
 
-        let err = fetch_all_entity_counts(&endpoint, None)
+        let err = fetch_all_entity_counts(&subgraph_at(&endpoint, None))
             .await
             .expect_err("a refused connection must fail the fetch")
             .to_string();
@@ -442,7 +440,7 @@ mod tests {
             .await;
         let endpoint: Url = server.uri().parse().unwrap();
 
-        let counts = fetch_all_entity_counts(&endpoint, Some(&Hidden("test-key".to_owned())))
+        let counts = fetch_all_entity_counts(&subgraph_at(&endpoint, Some("test-key")))
             .await
             .expect("a request carrying the key is answered");
 
@@ -511,7 +509,7 @@ mod tests {
             let cache = new_cache();
             *cache.write().await = Claims::new(HashMap::from([(key, previous)]));
 
-            refresh_cache(&cache, &server.uri().parse().unwrap(), None).await;
+            refresh_cache(&cache, &subgraph_at(&server.uri().parse().unwrap(), None)).await;
 
             let claims = cache.read().await;
             assert_eq!(claims.len(), 1, "{case}");
@@ -534,7 +532,7 @@ mod tests {
         let server = subgraph_with_second_page(second).await;
         let cache = new_cache();
 
-        refresh_cache(&cache, &server.uri().parse().unwrap(), None).await;
+        refresh_cache(&cache, &subgraph_at(&server.uri().parse().unwrap(), None)).await;
 
         assert_eq!(cache.read().await.len(), 1001);
     }
@@ -547,7 +545,7 @@ mod tests {
             .mount(&server)
             .await;
         let endpoint: Url = server.uri().parse().unwrap();
-        fetch_all_entity_counts(&endpoint, None)
+        fetch_all_entity_counts(&subgraph_at(&endpoint, None))
             .await
             .expect_err("the fetch fails")
             .to_string()
@@ -564,7 +562,7 @@ mod tests {
         let unreachable = crate::test_support::refused_url_with_key("secret-key");
 
         //* When
-        let unreachable = fetch_all_entity_counts(&unreachable, None)
+        let unreachable = fetch_all_entity_counts(&subgraph_at(&unreachable, None))
             .await
             .expect_err("the fetch fails")
             .to_string();
@@ -597,8 +595,7 @@ mod tests {
 
         let (handle, fut) = new(Ctx {
             cache: cache.clone(),
-            endpoint,
-            api_key: None,
+            subgraph: subgraph_at(&endpoint, None),
             interval: Duration::from_secs(3600),
         });
 

@@ -4,7 +4,6 @@
 
 use std::{collections::BTreeMap, future::Future, time::Duration};
 
-use dipper_core::config::Hidden;
 use thegraph_core::IndexerId;
 use tokio::{sync::watch, time::MissedTickBehavior};
 use url::Url;
@@ -16,7 +15,7 @@ use crate::{
 };
 
 /// Timeout for subgraph queries.
-const QUERY_TIMEOUT: Duration = Duration::from_secs(30);
+pub const QUERY_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// A snapshot of the registered indexers' URLs, keyed by indexer ID.
 pub type Snapshot = BTreeMap<IndexerId, Url>;
@@ -75,10 +74,8 @@ impl Stop for Handle {
 /// Configuration for the indexer URLs service.
 #[derive(Clone)]
 pub struct Ctx {
-    /// The indexing-payments subgraph query endpoint.
-    pub endpoint: Url,
-    /// Bearer token for the endpoint (needed for gateway-served subgraphs).
-    pub api_key: Option<Hidden<String>>,
+    /// The indexing-payments subgraph.
+    pub subgraph: subgraph::Client,
     /// Refresh interval.
     pub update_interval: Duration,
     /// The addresses dipper may call indexers at.
@@ -198,12 +195,6 @@ pub fn new(ctx: Ctx, init: Snapshot) -> (Handle, impl Future<Output = anyhow::Re
     let (tx_snapshot, rx_snapshot) = watch::channel(init);
 
     let service = async move {
-        let http = reqwest::Client::builder()
-            .timeout(QUERY_TIMEOUT)
-            .build()
-            .unwrap_or_default();
-        let subgraph = subgraph::Client::new(http, ctx.endpoint, ctx.api_key);
-
         let mut timer = tokio::time::interval(ctx.update_interval);
         timer.set_missed_tick_behavior(MissedTickBehavior::Skip);
         // Skip the first tick: startup already fetched the initial snapshot.
@@ -217,7 +208,7 @@ pub fn new(ctx: Ctx, init: Snapshot) -> (Handle, impl Future<Output = anyhow::Re
                 _ = timer.tick() => {},
             }
 
-            let snapshot = match fetch_allowed(&subgraph, ctx.addresses).await {
+            let snapshot = match fetch_allowed(&ctx.subgraph, ctx.addresses).await {
                 Ok(allowed) => allowed.snapshot,
                 Err(err) => {
                     tracing::warn!(error = %err, "failed to fetch indexer URLs update");
@@ -307,7 +298,7 @@ mod tests {
 
     /// The subgraph at `endpoint`, read with no API key.
     fn subgraph_at(endpoint: &Url) -> subgraph::Client {
-        subgraph::Client::new(reqwest::Client::new(), endpoint.clone(), None)
+        subgraph::Client::new(endpoint.clone(), None, QUERY_TIMEOUT).unwrap()
     }
 
     fn entry(id: &str, url: &str) -> IndexerEntity {
@@ -414,8 +405,9 @@ mod tests {
 
         let (handle, _service) = new(
             Ctx {
-                endpoint: "http://localhost:9999/subgraphs/name/test".parse().unwrap(),
-                api_key: None,
+                subgraph: subgraph_at(
+                    &"http://localhost:9999/subgraphs/name/test".parse().unwrap(),
+                ),
                 update_interval: Duration::from_secs(3600),
                 addresses: AddressRule::PublicOnly,
             },
@@ -433,8 +425,9 @@ mod tests {
     async fn test_stop_signal() {
         let (handle, fut) = new(
             Ctx {
-                endpoint: "http://localhost:9999/subgraphs/name/test".parse().unwrap(),
-                api_key: None,
+                subgraph: subgraph_at(
+                    &"http://localhost:9999/subgraphs/name/test".parse().unwrap(),
+                ),
                 update_interval: Duration::from_secs(3600),
                 addresses: AddressRule::PublicOnly,
             },
@@ -533,8 +526,7 @@ mod tests {
         let subgraph = subgraph_with_a_private_indexer().await;
         let (handle, service) = new(
             Ctx {
-                endpoint: subgraph.uri().parse().unwrap(),
-                api_key: None,
+                subgraph: subgraph_at(&subgraph.uri().parse().unwrap()),
                 update_interval: Duration::from_millis(50),
                 addresses: AddressRule::PublicOnly,
             },
