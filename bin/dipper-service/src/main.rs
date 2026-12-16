@@ -38,6 +38,7 @@ mod set_indexing_target;
 mod signing;
 mod startup;
 mod stop_handle;
+mod subgraph;
 mod supervisor;
 mod telemetry;
 #[cfg(test)]
@@ -342,7 +343,7 @@ pub async fn main() -> anyhow::Result<()> {
     //- The network services
     let (indexer_urls_handle, indexer_urls_service) = {
         let subgraph_endpoint = conf.indexer_urls.subgraph_endpoint;
-        let api_key = conf.indexer_urls.api_key.map(|key| key.into_inner());
+        let api_key = conf.indexer_urls.api_key;
 
         // Fetch the initial snapshot with bounded exponential-backoff retries.
         // The subgraph may be temporarily unavailable (e.g. during a chain halt).
@@ -351,16 +352,11 @@ pub async fn main() -> anyhow::Result<()> {
                 .timeout(std::time::Duration::from_secs(30))
                 .build()
                 .expect("failed to build HTTP client");
+            let subgraph =
+                subgraph::Client::new(client, subgraph_endpoint.clone(), api_key.clone());
             let mut attempt: u32 = 0;
             loop {
-                match network::service::indexer_urls::fetch_allowed(
-                    &client,
-                    &subgraph_endpoint,
-                    api_key.as_deref(),
-                    addresses,
-                )
-                .await
-                {
+                match network::service::indexer_urls::fetch_allowed(&subgraph, addresses).await {
                     Ok(allowed) if !allowed.snapshot.is_empty() => break allowed.snapshot,
                     Ok(allowed) if conf.indexer_urls.allow_empty_at_startup => {
                         tracing::warn!(
@@ -545,15 +541,13 @@ pub async fn main() -> anyhow::Result<()> {
     });
     //- Dipper sends no offers until indexers have had time to learn its key was granted.
     let new_key_wait = {
-        let api_key = running_chain_listener
-            .as_ref()
-            .and_then(|(cl_conf, _)| cl_conf.subgraph_api_key.clone())
-            .map(|key| key.into_inner());
         new_key_wait::read(
             running_chain_listener
                 .as_ref()
                 .map(|(_, endpoint)| endpoint),
-            api_key.as_deref(),
+            running_chain_listener
+                .as_ref()
+                .and_then(|(cl_conf, _)| cl_conf.subgraph_api_key.as_ref()),
             chain_client::agreement_manager_role(),
             wallet_signer.address(),
             conf.signer.new_key_wait,
@@ -567,7 +561,7 @@ pub async fn main() -> anyhow::Result<()> {
         network::service::entity_count_cache::new(network::service::entity_count_cache::Ctx {
             cache: entity_count_cache.clone(),
             endpoint: endpoint.clone(),
-            api_key: cl_conf.subgraph_api_key.clone().map(|key| key.into_inner()),
+            api_key: cl_conf.subgraph_api_key.clone(),
             // Entity counts change slowly (once per collection epoch).
             // Refresh hourly to balance freshness and query cost.
             interval: std::time::Duration::from_secs(3600),
@@ -683,10 +677,7 @@ pub async fn main() -> anyhow::Result<()> {
             // Create the subgraph event source
             let event_source_config = network::service::chain_events::SubgraphEventSourceConfig {
                 endpoint,
-                api_key: chain_listener_conf
-                    .subgraph_api_key
-                    .clone()
-                    .map(|key| key.into_inner()),
+                api_key: chain_listener_conf.subgraph_api_key.clone(),
                 payer_address: listener_payer_address,
                 request_timeout: chain_listener_conf.request_timeout,
                 max_retries: chain_listener_conf.max_retries,

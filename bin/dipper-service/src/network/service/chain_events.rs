@@ -37,13 +37,13 @@
 use std::time::Duration;
 
 use async_trait::async_trait;
-use dipper_core::{ids::IndexingAgreementId, time::now_secs};
+use dipper_core::{config::Hidden, ids::IndexingAgreementId, time::now_secs};
 use rand::Rng;
 use serde::Deserialize;
 use thegraph_core::alloy::primitives::Address;
 use url::Url;
 
-use crate::log_text::with_causes;
+use crate::{log_text::with_causes, subgraph};
 
 /// State of an agreement as recorded by the subgraph. Mirrors the
 /// `AgreementState` enum in the indexing-payments-subgraph schema.
@@ -248,7 +248,7 @@ pub struct SubgraphEventSourceConfig {
     /// The subgraph endpoint URL
     pub endpoint: Url,
     /// API key for authentication (optional for local/test subgraphs)
-    pub api_key: Option<String>,
+    pub api_key: Option<Hidden<String>>,
     /// The payer address to filter events by
     pub payer_address: Address,
     /// Request timeout
@@ -270,7 +270,7 @@ pub struct SubgraphEventSourceConfig {
 ///
 /// Queries a subgraph that indexes the aggregated `IndexingAgreement` entity.
 pub struct SubgraphEventSource {
-    client: reqwest::Client,
+    subgraph: subgraph::Client,
     config: SubgraphEventSourceConfig,
 }
 
@@ -338,12 +338,13 @@ impl SubgraphEventSource {
         reason = "predates this lint; fix when next touched"
     )]
     pub fn new(config: SubgraphEventSourceConfig) -> Self {
-        let client = reqwest::Client::builder()
+        let http = reqwest::Client::builder()
             .timeout(config.request_timeout)
             .build()
             .expect("Failed to build HTTP client");
+        let subgraph = subgraph::Client::new(http, config.endpoint.clone(), config.api_key.clone());
 
-        Self { client, config }
+        Self { subgraph, config }
     }
 
     /// Execute a query with exponential backoff retry.
@@ -389,67 +390,40 @@ impl SubgraphEventSource {
         query: &str,
         variables: &serde_json::Value,
     ) -> Result<T, ChainEventError> {
-        let body = serde_json::json!({
-            "query": query,
-            "variables": variables,
-        });
-
-        let mut request = self.client.post(self.config.endpoint.as_str()).json(&body);
-
-        if let Some(ref api_key) = self.config.api_key {
-            request = request.bearer_auth(api_key);
-        }
-
-        // The HTTP client names the URL in a failed request, and a gateway URL can carry the key.
-        // A request sent with no answer, as on a kept-open connection the server just closed, is
-        // retried at once on a fresh connection.
-        let response = request.send().await.map_err(|e| {
-            let e = e.without_url();
-            if e.is_timeout() || e.is_connect() || e.is_request() {
-                ChainEventError::Transient(format!("Network error: {}", with_causes(&e)))
-            } else {
-                ChainEventError::Permanent(format!("Request error: {}", with_causes(&e)))
-            }
-        })?;
-
-        if response.status() == reqwest::StatusCode::TOO_MANY_REQUESTS {
-            return Err(ChainEventError::RateLimited(format!(
-                "HTTP error: {}",
-                response.status()
-            )));
-        }
-
-        if response.status().is_server_error() {
-            return Err(ChainEventError::Transient(format!(
-                "Server error: {}",
-                response.status()
-            )));
-        }
-
-        if !response.status().is_success() {
-            return Err(ChainEventError::Permanent(format!(
-                "HTTP error: {}",
-                response.status()
-            )));
-        }
-
-        #[derive(Deserialize)]
-        struct GraphQLResponse<T> {
-            data: Option<T>,
-            errors: Option<Vec<GraphQLError>>,
-        }
-
         #[derive(Deserialize)]
         struct GraphQLError {
             message: String,
         }
 
-        let graphql_response: GraphQLResponse<T> = response.json().await.map_err(|e| {
-            ChainEventError::Permanent(format!(
-                "Failed to parse response: {}",
-                with_causes(&e.without_url())
-            ))
-        })?;
+        let graphql_response: subgraph::Response<T, Vec<GraphQLError>> = self
+            .subgraph
+            .query(query, variables)
+            .await
+            .map_err(|err| match err {
+                // A request sent with no answer, as on a kept-open connection the server just
+                // closed, is retried at once on a fresh connection.
+                subgraph::Error::Send(e) if e.is_timeout() || e.is_connect() || e.is_request() => {
+                    ChainEventError::Transient(format!("Network error: {}", with_causes(&e)))
+                }
+                subgraph::Error::Send(e) => {
+                    ChainEventError::Permanent(format!("Request error: {}", with_causes(&e)))
+                }
+                subgraph::Error::Status(status)
+                    if status == reqwest::StatusCode::TOO_MANY_REQUESTS =>
+                {
+                    ChainEventError::RateLimited(format!("HTTP error: {status}"))
+                }
+                subgraph::Error::Status(status) if status.is_server_error() => {
+                    ChainEventError::Transient(format!("Server error: {status}"))
+                }
+                subgraph::Error::Status(status) => {
+                    ChainEventError::Permanent(format!("HTTP error: {status}"))
+                }
+                subgraph::Error::Decode(e) => ChainEventError::Permanent(format!(
+                    "Failed to parse response: {}",
+                    with_causes(&e)
+                )),
+            })?;
 
         if let Some(errors) = graphql_response.errors {
             let messages: Vec<_> = errors.iter().map(|e| e.message.as_str()).collect();

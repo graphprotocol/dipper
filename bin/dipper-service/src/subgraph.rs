@@ -1,0 +1,380 @@
+//! Reads of a subgraph over GraphQL. Every read goes through [`Client`], which sends the API key as
+//! a bearer token and leaves the endpoint, whose URL can hold a key, out of every error.
+
+use dipper_core::config::Hidden;
+use serde::{Deserialize, de::DeserializeOwned};
+use url::Url;
+
+use crate::log_text::with_causes;
+
+/// A subgraph's endpoint, the API key it is sent, if any, and the HTTP client that sends each
+/// query, which sets limits such as how long a query may take.
+pub struct Client {
+    http: reqwest::Client,
+    endpoint: Url,
+    api_key: Option<Hidden<String>>,
+}
+
+/// A GraphQL answer: the data asked for, and the errors the subgraph reported beside or instead
+/// of it.
+#[derive(Debug, Deserialize)]
+pub struct Response<T, E = Vec<serde_json::Value>> {
+    pub data: Option<T>,
+    pub errors: Option<E>,
+}
+
+/// Why a query got no answer to read. None of them holds the endpoint's URL.
+#[derive(Debug)]
+pub enum Error {
+    /// The request got no answer, such as on a refused connection or one that took too long.
+    Send(reqwest::Error),
+    /// The subgraph answered with a status other than success.
+    Status(reqwest::StatusCode),
+    /// The answer could not be read as a GraphQL answer of the shape asked for.
+    Decode(reqwest::Error),
+}
+
+impl Error {
+    /// This error as a failed read of `what`, such as "indexers page".
+    fn reading(self, what: &str) -> anyhow::Error {
+        match self {
+            Self::Send(err) => anyhow::anyhow!("failed to query {what}: {}", with_causes(&err)),
+            Self::Status(status) => anyhow::anyhow!("{what} request failed: HTTP {status}"),
+            Self::Decode(err) => anyhow::anyhow!("failed to decode {what}: {}", with_causes(&err)),
+        }
+    }
+}
+
+/// A query that lists entities in order of their `id`, `page_size` at a time, each page starting
+/// after the `id` its variables name.
+pub struct Pages<'a> {
+    /// What a page holds, as its errors name it, such as "indexers page".
+    pub what: &'a str,
+    pub query: &'a str,
+    /// The variables that ask for the page after an `id`.
+    pub variables: fn(&str) -> serde_json::Value,
+    /// An `id` below every real one, so that the first page starts at the first entity.
+    pub first_id: &'a str,
+    /// How many entities the query asks for at a time. A shorter page is the last.
+    pub page_size: usize,
+}
+
+/// An entity read page by page: the next page starts after its `id`.
+pub trait Entity {
+    fn id(&self) -> &str;
+}
+
+impl Client {
+    /// A client for the subgraph at `endpoint`, sending `api_key` with each query when there is
+    /// one. `http` sends the queries.
+    pub fn new(http: reqwest::Client, endpoint: Url, api_key: Option<Hidden<String>>) -> Self {
+        Self {
+            http,
+            endpoint,
+            api_key,
+        }
+    }
+
+    /// Send `query` with `variables`, and read the answer whatever errors it reports.
+    pub async fn query<T, E>(
+        &self,
+        query: &str,
+        variables: &serde_json::Value,
+    ) -> Result<Response<T, E>, Error>
+    where
+        T: DeserializeOwned,
+        E: DeserializeOwned,
+    {
+        let body = serde_json::json!({ "query": query, "variables": variables });
+        let mut request = self.http.post(self.endpoint.as_str()).json(&body);
+        if let Some(key) = &self.api_key {
+            request = request.bearer_auth(key.as_ref());
+        }
+        // The HTTP client names the URL in its errors, and a gateway URL can hold the key.
+        let response = request
+            .send()
+            .await
+            .map_err(|err| Error::Send(err.without_url()))?;
+        let status = response.status();
+        if !status.is_success() {
+            return Err(Error::Status(status));
+        }
+        response
+            .json()
+            .await
+            .map_err(|err| Error::Decode(err.without_url()))
+    }
+
+    /// Read every page of `pages`, giving each entity in turn to `take`. `entities` takes a page's
+    /// entities out of its answer, or fails. The first page that fails fails the whole read, so
+    /// part of the entities is never taken for all of them.
+    pub async fn query_pages<T, R>(
+        &self,
+        pages: &Pages<'_>,
+        entities: impl Fn(Response<T>) -> anyhow::Result<Vec<R>>,
+        mut take: impl FnMut(R),
+    ) -> anyhow::Result<()>
+    where
+        T: DeserializeOwned,
+        R: Entity,
+    {
+        let mut last_id = pages.first_id.to_owned();
+        loop {
+            let response = self
+                .query(pages.query, &(pages.variables)(&last_id))
+                .await
+                .map_err(|err| err.reading(pages.what))?;
+            let page = entities(response)?;
+            let count = page.len();
+            for entity in page {
+                // Set before `take`, so an entity it can't use still moves the next page on.
+                last_id = entity.id().to_owned();
+                take(entity);
+            }
+            if count < pages.page_size {
+                return Ok(());
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+    use wiremock::{
+        Mock, MockServer, ResponseTemplate,
+        matchers::{body_json, body_partial_json, header, method},
+    };
+
+    use super::*;
+
+    #[derive(Debug, Deserialize)]
+    struct Row {
+        id: String,
+    }
+
+    impl Entity for Row {
+        fn id(&self) -> &str {
+            &self.id
+        }
+    }
+
+    #[derive(Debug, Deserialize)]
+    struct Rows {
+        rows: Vec<Row>,
+    }
+
+    fn client_at(endpoint: Url, api_key: Option<&str>) -> Client {
+        Client::new(
+            reqwest::Client::new(),
+            endpoint,
+            api_key.map(|key| Hidden(key.to_owned())),
+        )
+    }
+
+    fn client_for(server: &MockServer, api_key: Option<&str>) -> Client {
+        client_at(server.uri().parse().unwrap(), api_key)
+    }
+
+    fn rows(ids: &[&str]) -> ResponseTemplate {
+        let rows: Vec<_> = ids.iter().map(|id| json!({ "id": id })).collect();
+        ResponseTemplate::new(200).set_body_json(json!({ "data": { "rows": rows } }))
+    }
+
+    #[tokio::test]
+    async fn a_query_sends_its_variables_and_key_and_reads_both_data_and_errors() {
+        //* Given
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(header("authorization", "Bearer test-key"))
+            .and(body_json(
+                json!({ "query": "{ rows }", "variables": { "a": 1 } }),
+            ))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "data": { "rows": [{ "id": "x" }] },
+                "errors": [{ "message": "indexing error" }]
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        //* When
+        let response: Response<Rows> = client_for(&server, Some("test-key"))
+            .query("{ rows }", &json!({ "a": 1 }))
+            .await
+            .unwrap();
+
+        //* Then
+        assert_eq!(response.data.unwrap().rows[0].id, "x");
+        assert_eq!(
+            response.errors,
+            Some(vec![json!({ "message": "indexing error" })])
+        );
+    }
+
+    #[tokio::test]
+    async fn a_query_with_no_key_sends_no_authorization() {
+        //* Given
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(rows(&[]))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        //* When
+        let response: Response<Rows> = client_for(&server, None)
+            .query("{ rows }", &json!({}))
+            .await
+            .unwrap();
+
+        //* Then
+        assert!(response.errors.is_none());
+        let received = server.received_requests().await.unwrap();
+        assert!(!received[0].headers.contains_key("authorization"));
+    }
+
+    #[tokio::test]
+    async fn a_failed_query_says_why_and_leaves_the_url_out() {
+        //* Given
+        let refusing = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(503))
+            .mount(&refusing)
+            .await;
+        let unreadable = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200).set_body_string("not json"))
+            .mount(&unreadable)
+            .await;
+        let unreachable = client_at(
+            crate::test_support::refused_url_with_key("secret-key"),
+            None,
+        );
+        let query = |client: Client| async move {
+            client
+                .query::<Rows, Vec<serde_json::Value>>("{ rows }", &json!({}))
+                .await
+                .expect_err("the query fails")
+        };
+
+        //* When
+        let refused = query(client_for(&refusing, None)).await;
+        let unreadable = query(client_for(&unreadable, None)).await;
+        let unreachable = query(unreachable).await;
+
+        //* Then
+        assert!(
+            matches!(refused, Error::Status(status) if status.as_u16() == 503),
+            "{refused:?}"
+        );
+        assert!(
+            matches!(&unreadable, Error::Decode(err) if err.url().is_none()),
+            "{unreadable:?}"
+        );
+        assert!(
+            matches!(&unreachable, Error::Send(err) if err.url().is_none()),
+            "{unreachable:?}"
+        );
+        assert!(!format!("{unreachable:?}").contains("secret-key"));
+    }
+
+    /// Pages of up to 2 rows, read after the id given as `after`.
+    fn pages(what: &str) -> Pages<'_> {
+        Pages {
+            what,
+            query: "{ rows }",
+            variables: |last_id| json!({ "after": last_id }),
+            first_id: "",
+            page_size: 2,
+        }
+    }
+
+    /// Answer the query for the page after `after` with `answer`, exactly once.
+    async fn page_after(server: &MockServer, after: &str, answer: ResponseTemplate) {
+        Mock::given(method("POST"))
+            .and(body_partial_json(
+                json!({ "variables": { "after": after } }),
+            ))
+            .respond_with(answer)
+            .expect(1)
+            .mount(server)
+            .await;
+    }
+
+    #[tokio::test]
+    async fn pages_are_read_each_after_the_last_id_until_a_short_one() {
+        //* Given
+        let server = MockServer::start().await;
+        page_after(&server, "", rows(&["a", "b"])).await;
+        page_after(&server, "b", rows(&["c", "d"])).await;
+        page_after(&server, "d", rows(&["e"])).await;
+        let mut taken = Vec::new();
+
+        //* When
+        client_for(&server, None)
+            .query_pages(
+                &pages("rows page"),
+                |response: Response<Rows>| Ok(response.data.unwrap().rows),
+                |row| taken.push(row.id),
+            )
+            .await
+            .unwrap();
+
+        //* Then
+        assert_eq!(taken, ["a", "b", "c", "d", "e"]);
+    }
+
+    #[tokio::test]
+    async fn a_page_that_fails_fails_the_read_and_says_which_read() {
+        //* Given
+        let refusing = MockServer::start().await;
+        page_after(&refusing, "", rows(&["a", "b"])).await;
+        page_after(&refusing, "b", ResponseTemplate::new(429)).await;
+        let empty = MockServer::start().await;
+        page_after(
+            &empty,
+            "",
+            ResponseTemplate::new(200).set_body_json(json!({})),
+        )
+        .await;
+        let read = |server: &MockServer| {
+            let client = client_for(server, None);
+            async move {
+                client
+                    .query_pages(
+                        &pages("rows page"),
+                        |response: Response<Rows>| match response.data {
+                            Some(data) => Ok(data.rows),
+                            None => anyhow::bail!("no rows"),
+                        },
+                        |_| {},
+                    )
+                    .await
+                    .expect_err("the read fails")
+                    .to_string()
+            }
+        };
+
+        //* When
+        let refused = read(&refusing).await;
+        let empty = read(&empty).await;
+
+        //* Then
+        assert_eq!(
+            refused,
+            "rows page request failed: HTTP 429 Too Many Requests"
+        );
+        assert_eq!(empty, "no rows");
+    }
+
+    #[test]
+    fn each_failed_read_names_what_it_read() {
+        assert_eq!(
+            Error::Status(reqwest::StatusCode::BAD_GATEWAY)
+                .reading("rows page")
+                .to_string(),
+            "rows page request failed: HTTP 502 Bad Gateway"
+        );
+    }
+}
