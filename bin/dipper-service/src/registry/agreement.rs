@@ -21,6 +21,15 @@ use url::Url;
 
 use super::result::Result as RegistryResult;
 
+/// Agreements read together by id. A stored row this release can't read is listed apart, so a
+/// caller can hold back its work until a release that can read it runs, instead of taking the
+/// agreement for one that doesn't exist.
+#[derive(Debug, Default)]
+pub struct AgreementsById {
+    pub found: std::collections::HashMap<IndexingAgreementId, IndexingAgreement>,
+    pub unreadable: std::collections::HashSet<IndexingAgreementId>,
+}
+
 /// Parameters for registering a new indexing agreement.
 pub struct NewAgreementParams {
     pub agreement_id: IndexingAgreementId,
@@ -141,14 +150,21 @@ pub trait AgreementRegistry {
     async fn get_indexing_agreements_by_ids(
         &self,
         ids: &[IndexingAgreementId],
-    ) -> RegistryResult<std::collections::HashMap<IndexingAgreementId, IndexingAgreement>>
+    ) -> RegistryResult<AgreementsById>
     where
         Self: Sync,
     {
-        let mut out = std::collections::HashMap::with_capacity(ids.len());
+        let mut out = AgreementsById::default();
         for id in ids {
-            if let Some(agreement) = self.get_indexing_agreement_by_id(id).await? {
-                out.insert(*id, agreement);
+            match self.get_indexing_agreement_by_id(id).await {
+                Ok(Some(agreement)) => {
+                    out.found.insert(*id, agreement);
+                }
+                Ok(None) => {}
+                Err(super::result::Error::Unreadable(_)) => {
+                    out.unreadable.insert(*id);
+                }
+                Err(err) => return Err(err),
             }
         }
         Ok(out)
