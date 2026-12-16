@@ -24,7 +24,7 @@ fn subgraph_at(
     endpoint: Url,
     api_key: Option<dipper_core::config::Hidden<String>>,
 ) -> subgraph::Client {
-    subgraph::Client::new(endpoint, api_key, Duration::from_secs(30)).unwrap()
+    subgraph::Client::new(endpoint.into(), api_key, Duration::from_secs(30)).unwrap()
 }
 
 /// 20-byte hex address with `n` as its numeric value.

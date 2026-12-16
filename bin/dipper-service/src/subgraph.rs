@@ -5,16 +5,15 @@ use std::time::Duration;
 
 use dipper_core::config::Hidden;
 use serde::{Deserialize, de::DeserializeOwned};
-use url::Url;
 
-use crate::log_text::with_causes;
+use crate::{config::SecretUrl, log_text::with_causes};
 
 /// A subgraph's endpoint, the API key it is sent, if any, and the HTTP client that sends each
 /// query.
 #[derive(Clone)]
 pub struct Client {
     http: reqwest::Client,
-    endpoint: Url,
+    endpoint: SecretUrl,
     api_key: Option<Hidden<String>>,
 }
 
@@ -92,7 +91,7 @@ impl Client {
     /// A client for the subgraph at `endpoint`, sending `api_key` with each query when there is
     /// one, and giving each query up to `timeout`. Fails when the HTTP client can't be built.
     pub fn new(
-        endpoint: Url,
+        endpoint: SecretUrl,
         api_key: Option<Hidden<String>>,
         timeout: Duration,
     ) -> Result<Self, reqwest::Error> {
@@ -105,7 +104,7 @@ impl Client {
     }
 
     /// The subgraph's endpoint.
-    pub fn endpoint(&self) -> &Url {
+    pub fn endpoint(&self) -> &SecretUrl {
         &self.endpoint
     }
 
@@ -120,7 +119,7 @@ impl Client {
         E: DeserializeOwned,
     {
         let body = serde_json::json!({ "query": query, "variables": variables });
-        let mut request = self.http.post(self.endpoint.as_str()).json(&body);
+        let mut request = self.http.post(self.endpoint.expose().as_str()).json(&body);
         if let Some(key) = &self.api_key {
             request = request.bearer_auth(key.as_ref());
         }
@@ -185,6 +184,7 @@ impl Client {
 #[cfg(test)]
 mod tests {
     use serde_json::json;
+    use url::Url;
     use wiremock::{
         Mock, MockServer, ResponseTemplate,
         matchers::{body_json, body_partial_json, header, method},
@@ -210,7 +210,7 @@ mod tests {
 
     fn client_at(endpoint: Url, api_key: Option<&str>) -> Client {
         let api_key = api_key.map(|key| Hidden(key.to_owned()));
-        Client::new(endpoint, api_key, Duration::from_secs(5)).unwrap()
+        Client::new(endpoint.into(), api_key, Duration::from_secs(5)).unwrap()
     }
 
     fn client_for(server: &MockServer, api_key: Option<&str>) -> Client {
