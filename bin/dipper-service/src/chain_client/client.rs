@@ -2601,16 +2601,7 @@ mod tests {
                     // A made-up hash, so a client trusting the endpoint's answer is caught.
                     serde_json::json!(format!("{:#x}", B256::repeat_byte(0xab)))
                 }
-                "eth_getBlockByNumber" => serde_json::json!({
-                    "hash": zero, "parentHash": zero, "sha3Uncles": zero,
-                    "miner": format!("{:#x}", Address::ZERO), "stateRoot": zero,
-                    "transactionsRoot": zero, "receiptsRoot": zero,
-                    "logsBloom": format!("0x{}", "00".repeat(256)), "difficulty": "0x0",
-                    "number": "0x1", "gasLimit": "0x1c9c380", "gasUsed": "0x0",
-                    "timestamp": "0x1", "extraData": "0x", "mixHash": zero,
-                    "nonce": "0x0000000000000000", "baseFeePerGas": "0x1",
-                    "uncles": [], "transactions": [],
-                }),
+                "eth_getBlockByNumber" => block_1(),
                 "eth_getTransactionReceipt"
                     if body["params"][0].as_str()
                         != (*self.broadcast.lock().unwrap())
@@ -2629,6 +2620,54 @@ mod tests {
                     "logsBloom": format!("0x{}", "00".repeat(256)), "type": "0x2",
                     "status": if self.succeeded { "0x1" } else { "0x0" },
                 }),
+                other => panic!("unexpected method {other}"),
+            };
+            ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": body["id"],
+                "result": result,
+            }))
+        }
+    }
+
+    /// Block 1, with a base fee, as an endpoint answers `eth_getBlockByNumber`.
+    fn block_1() -> serde_json::Value {
+        let zero = format!("{:#x}", B256::ZERO);
+        serde_json::json!({
+            "hash": zero, "parentHash": zero, "sha3Uncles": zero,
+            "miner": format!("{:#x}", Address::ZERO), "stateRoot": zero,
+            "transactionsRoot": zero, "receiptsRoot": zero,
+            "logsBloom": format!("0x{}", "00".repeat(256)), "difficulty": "0x0",
+            "number": "0x1", "gasLimit": "0x1c9c380", "gasUsed": "0x0",
+            "timestamp": "0x1", "extraData": "0x", "mixHash": zero,
+            "nonce": "0x0000000000000000", "baseFeePerGas": "0x1",
+            "uncles": [], "transactions": [],
+        })
+    }
+
+    /// Answers every call a manager transaction makes, but never has a receipt for it, as for a
+    /// transaction the mempool dropped. Keeps the bytes of every broadcast, which all take nonce 7.
+    struct NeverMinedResponder {
+        broadcasts: Arc<std::sync::Mutex<Vec<Vec<u8>>>>,
+    }
+
+    impl Respond for NeverMinedResponder {
+        fn respond(&self, request: &Request) -> ResponseTemplate {
+            let body: serde_json::Value =
+                serde_json::from_slice(&request.body).expect("JSON-RPC request body");
+            let result = match body["method"].as_str().unwrap_or_default() {
+                "eth_estimateGas" => serde_json::json!("0x30000"),
+                "eth_maxPriorityFeePerGas" => serde_json::json!("0x1"),
+                "eth_getTransactionCount" => serde_json::json!("0x7"),
+                "eth_sendRawTransaction" => {
+                    let raw = body["params"][0].as_str().expect("raw tx");
+                    let bytes = thegraph_core::alloy::primitives::hex::decode(raw).expect("hex");
+                    let hash = thegraph_core::alloy::primitives::keccak256(&bytes);
+                    self.broadcasts.lock().unwrap().push(bytes);
+                    serde_json::json!(format!("{hash:#x}"))
+                }
+                "eth_getBlockByNumber" => block_1(),
+                "eth_getTransactionReceipt" => serde_json::Value::Null,
                 other => panic!("unexpected method {other}"),
             };
             ResponseTemplate::new(200).set_body_json(serde_json::json!({
@@ -3450,6 +3489,73 @@ mod tests {
             tx_hash,
             *broadcast.lock().unwrap(),
             "the hash of what was broadcast"
+        );
+    }
+
+    /// A cancel never seen to mine is reported as dropped, not done, and a transfer to itself
+    /// fills its nonce so later transactions are not stuck behind it. Real time, since pausing
+    /// it jumps the clock to the request timeout, so this waits out the 15s receipt poll.
+    #[tokio::test]
+    async fn a_cancel_never_seen_to_mine_is_dropped_and_its_nonce_filled() {
+        use thegraph_core::alloy::{
+            consensus::{Transaction as _, TxEnvelope},
+            eips::eip2718::Decodable2718 as _,
+        };
+
+        let recorder = crate::telemetry::recorder().unwrap();
+        let handle = recorder.handle();
+        let _local = metrics::set_default_local_recorder(&recorder);
+        let broadcasts = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(NeverMinedResponder {
+                broadcasts: broadcasts.clone(),
+            })
+            .mount(&server)
+            .await;
+        let client = client_over(vec![server.uri().parse().expect("provider URL")]);
+
+        let result = client
+            .cancel_via_manager(Address::repeat_byte(0x11), &[0xe0; 16], B256::ZERO, 0)
+            .await;
+
+        let broadcasts = broadcasts.lock().unwrap().clone();
+        let [cancel, fill] = broadcasts.as_slice() else {
+            panic!(
+                "expected the cancel and the nonce fill, got {} broadcasts",
+                broadcasts.len()
+            );
+        };
+        let cancel_hash = thegraph_core::alloy::primitives::keccak256(cancel);
+        assert!(
+            matches!(
+                result,
+                Err(ChainClientError::TxDropped { tx_hash, receipt_checked: true })
+                    if tx_hash == cancel_hash
+            ),
+            "got {result:?}"
+        );
+        let fill = TxEnvelope::decode_2718(&mut fill.as_slice()).expect("signed fill");
+        let cancel = TxEnvelope::decode_2718(&mut cancel.as_slice()).expect("signed cancel");
+        assert_eq!(
+            (cancel.nonce(), fill.nonce()),
+            (7, 7),
+            "the fill takes the cancel's nonce"
+        );
+        assert_eq!(
+            fill.to(),
+            Some(client.inner.signer.address()),
+            "a transfer to itself"
+        );
+        let rendered = handle.render();
+        assert_eq!(
+            crate::test_support::metric_value(
+                &rendered,
+                crate::telemetry::TRANSACTIONS,
+                &[("call", "cancel"), ("outcome", "dropped")],
+            ),
+            Some(1.0),
+            "{rendered}"
         );
     }
 
