@@ -284,113 +284,94 @@ impl HttpIisaClient {
         ceilings: PriceCeilings,
     ) -> Result<DipsIndexersResponse, SelectionError> {
         let url = format!("{}dips-indexers", self.endpoint);
-        let mut last_error = SelectionError::IisaServiceUnavailable;
-
-        for attempt in 0..=self.config.max_retries {
-            if attempt > 0 {
-                tokio::time::sleep(calculate_retry_delay(attempt)).await;
-            }
-            let mut req = self.client.get(&url).query(&[("chain", chain)]);
-            if let Some(max_grt) = ceilings.max_grt_per_30_days {
-                req = req.query(&[("max_grt_per_30_days", max_grt.to_string().as_str())]);
-            }
-            if let Some(max_entity_grt) = ceilings.max_grt_per_billion_entities_per_30_days {
-                req = req.query(&[(
-                    "max_grt_per_billion_entities_per_30_days",
-                    max_entity_grt.to_string().as_str(),
-                )]);
-            }
-            if let Some(token) = &self.config.push_token {
-                req = req.bearer_auth(token);
-            }
-            match req.send().await {
-                Ok(response) if response.status().is_success() => {
-                    return response.json().await.map_err(|e| {
-                        SelectionError::Error(anyhow::anyhow!(
-                            "Failed to parse /dips-indexers response: {}",
-                            e
-                        ))
-                    });
+        let response = self
+            .send_with_retry("/dips-indexers", || {
+                let mut req = self.client.get(&url).query(&[("chain", chain)]);
+                if let Some(max_grt) = ceilings.max_grt_per_30_days {
+                    req = req.query(&[("max_grt_per_30_days", max_grt.to_string().as_str())]);
                 }
-                Ok(response) if is_retryable_status(response.status()) => {
-                    last_error = SelectionError::IisaServiceUnavailable;
+                if let Some(max_entity_grt) = ceilings.max_grt_per_billion_entities_per_30_days {
+                    req = req.query(&[(
+                        "max_grt_per_billion_entities_per_30_days",
+                        max_entity_grt.to_string().as_str(),
+                    )]);
                 }
-                Ok(response) => return Err(rejection("/dips-indexers", response).await),
-                Err(e) if is_retryable_error(&e) => {
-                    last_error = SelectionError::IisaServiceUnavailable;
+                if let Some(token) = &self.config.push_token {
+                    req = req.bearer_auth(token);
                 }
-                Err(e) => return Err(SelectionError::Error(e.into())),
-            }
-        }
-        Err(last_error)
+                req
+            })
+            .await?;
+        response.json().await.map_err(|e| {
+            SelectionError::Error(anyhow::anyhow!(
+                "Failed to parse /dips-indexers response: {e}"
+            ))
+        })
     }
 
-    /// Execute an HTTP POST request with retry logic.
-    ///
-    /// Retries on:
-    /// - Network errors (timeout, connection failed)
-    /// - 5xx server errors
-    ///
-    /// Does not retry on:
-    /// - 4xx client errors
-    /// - Parse/deserialization errors
-    #[expect(
-        clippy::cognitive_complexity,
-        reason = "predates this lint; fix when next touched"
-    )]
+    /// POST a selection request to IISA, with retry/backoff.
     async fn post_with_retry<T: for<'de> Deserialize<'de>>(
         &self,
         url: &str,
         request: &SelectionRequest,
     ) -> Result<T, SelectionError> {
-        let mut last_error = SelectionError::IisaServiceUnavailable;
+        let response = self
+            .send_with_retry("/select-indexers", || self.client.post(url).json(request))
+            .await?;
+        response
+            .json()
+            .await
+            .map_err(|e| SelectionError::Error(anyhow::anyhow!("Failed to parse response: {e}")))
+    }
 
-        for attempt in 0..=self.config.max_retries {
-            if attempt > 0 {
-                let delay = calculate_retry_delay(attempt);
-                tracing::debug!(
-                    attempt = attempt,
-                    delay_ms = delay.as_millis(),
-                    "Retrying IISA request after delay"
-                );
-                tokio::time::sleep(delay).await;
-            }
-
-            match self.client.post(url).json(request).send().await {
-                Ok(response) if response.status().is_success() => {
-                    return response.json().await.map_err(|e| {
-                        SelectionError::Error(anyhow::anyhow!("Failed to parse response: {}", e))
-                    });
-                }
+    /// Sends the request `build` makes, again after a pause while IISA answers 5xx or can't be
+    /// reached, up to `max_retries` more times. Every failure is logged with its cause, so a
+    /// request that runs out of retries says why. A 4xx answer is never retried.
+    async fn send_with_retry(
+        &self,
+        endpoint: &'static str,
+        build: impl Fn() -> reqwest::RequestBuilder,
+    ) -> Result<reqwest::Response, SelectionError> {
+        let attempts = self.config.max_retries.saturating_add(1);
+        for attempt in 1..=attempts {
+            let failure = match build().send().await {
+                Ok(response) if response.status().is_success() => return Ok(response),
                 Ok(response) if is_retryable_status(response.status()) => {
-                    tracing::debug!(
-                        attempt = attempt,
-                        status = %response.status(),
-                        "Retryable HTTP status from IISA"
-                    );
-                    last_error = SelectionError::IisaServiceUnavailable;
+                    format!("HTTP status {}", response.status())
                 }
-                Ok(response) => return Err(rejection("/select-indexers", response).await),
-                Err(e) if is_retryable_error(&e) => {
-                    tracing::debug!(
-                        attempt = attempt,
-                        error = %e,
-                        "Retryable HTTP error from IISA"
-                    );
-                    last_error = SelectionError::IisaServiceUnavailable;
-                }
+                Ok(response) => return Err(rejection(endpoint, response).await),
+                Err(e) if is_retryable_error(&e) => format!("{:#}", anyhow::Error::from(e)),
                 Err(e) => {
-                    tracing::error!("IISA request failed with non-retryable error: {}", e);
-                    return Err(SelectionError::Error(e.into()));
+                    let e = anyhow::Error::from(e);
+                    tracing::error!(
+                        endpoint,
+                        error = %format_args!("{e:#}"),
+                        "IISA request failed with an error a retry can't fix"
+                    );
+                    return Err(SelectionError::Error(e));
                 }
+            };
+            if attempt == attempts {
+                tracing::error!(
+                    endpoint,
+                    attempts,
+                    error = %failure,
+                    "IISA request failed after all retries"
+                );
+                break;
             }
+            let delay = calculate_retry_delay(attempt);
+            tracing::info!(
+                endpoint,
+                attempt,
+                attempts,
+                delay_ms = delay.as_millis(),
+                error = %failure,
+                "IISA request failed; will retry"
+            );
+            tokio::time::sleep(delay).await;
         }
-
-        tracing::error!(
-            max_retries = self.config.max_retries,
-            "IISA request failed after all retries"
-        );
-        Err(last_error)
+        Err(SelectionError::IisaServiceUnavailable)
     }
 
     /// Format existing indexers from context for the HTTP request.
@@ -596,8 +577,12 @@ fn record_request<T>(endpoint: &'static str, result: &Result<T, SelectionError>)
 
 #[cfg(test)]
 mod tests {
-    use std::sync::atomic::{AtomicU32, Ordering};
+    use std::sync::{
+        Arc, Mutex, OnceLock,
+        atomic::{AtomicU32, Ordering},
+    };
 
+    use tracing::subscriber::Interest;
     use wiremock::{
         Mock, MockServer, ResponseTemplate,
         matchers::{method, path},
@@ -1598,5 +1583,134 @@ mod tests {
                 .is_empty()
         );
         assert_eq!(call_count.load(Ordering::SeqCst), 2);
+    }
+
+    /// What the client logs, at DEBUG and above, while `run` runs.
+    async fn logged(run: impl std::future::Future<Output = ()>) -> String {
+        struct Buffer(Arc<Mutex<Vec<u8>>>);
+        impl std::io::Write for Buffer {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(bytes);
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let lines = Arc::new(Mutex::new(Vec::new()));
+        let writer = Arc::clone(&lines);
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_max_level(tracing::Level::DEBUG)
+            .with_writer(move || Buffer(Arc::clone(&writer)))
+            .finish();
+        keep_every_log_line_askable();
+        let _logging = tracing::subscriber::set_default(subscriber);
+        run.await;
+        String::from_utf8(lines.lock().unwrap().clone()).unwrap()
+    }
+
+    /// Installs, once per test binary, a global subscriber that answers "ask each time" for every
+    /// log line and declines them all. Without it, a test on another thread that reaches a log line
+    /// first can make `tracing` cache that line as off for the whole process.
+    fn keep_every_log_line_askable() {
+        static INSTALLED: OnceLock<bool> = OnceLock::new();
+        let installed =
+            *INSTALLED.get_or_init(|| tracing::subscriber::set_global_default(Askable).is_ok());
+        assert!(installed, "capture logs only through `logged`");
+    }
+
+    /// Asks about every log line each time and declines them all, so it never sees a span.
+    struct Askable;
+
+    impl tracing::Subscriber for Askable {
+        fn register_callsite(&self, _: &'static tracing::Metadata<'static>) -> Interest {
+            Interest::sometimes()
+        }
+        fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
+            false
+        }
+        fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+            tracing::span::Id::from_u64(1)
+        }
+        fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+        fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+        fn event(&self, _: &tracing::Event<'_>) {}
+        fn enter(&self, _: &tracing::span::Id) {}
+        fn exit(&self, _: &tracing::span::Id) {}
+    }
+
+    /// A client that retries once, about 100ms after its first attempt fails.
+    fn client_retrying_once(uri: String) -> HttpIisaClient {
+        let config = HttpClientConfig {
+            max_retries: 1,
+            ..HttpClientConfig::default()
+        };
+        HttpIisaClient::with_config(uri, config)
+    }
+
+    #[tokio::test]
+    async fn a_dips_indexers_request_says_why_it_is_retried() {
+        let mock_server = MockServer::start().await;
+        let calls = Arc::new(AtomicU32::new(0));
+        let counted = calls.clone();
+        Mock::given(method("GET"))
+            .and(path("/dips-indexers"))
+            .respond_with(move |_: &wiremock::Request| {
+                if counted.fetch_add(1, Ordering::SeqCst) == 0 {
+                    ResponseTemplate::new(503)
+                } else {
+                    ResponseTemplate::new(200).set_body_json(serde_json::json!({"indexers": []}))
+                }
+            })
+            .mount(&mock_server)
+            .await;
+        let client = client_retrying_once(mock_server.uri());
+
+        let logs = logged(async {
+            client
+                .dips_accepting_indexers("mainnet", PriceCeilings::default())
+                .await
+                .unwrap();
+        })
+        .await;
+
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        assert!(
+            logs.lines().any(|line| line.contains("/dips-indexers")
+                && line.contains("503 Service Unavailable")
+                && line.contains("will retry")),
+            "{logs}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_dips_indexers_request_that_runs_out_of_retries_says_why_it_failed() {
+        let mock_server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/dips-indexers"))
+            .respond_with(ResponseTemplate::new(503))
+            .expect(2)
+            .mount(&mock_server)
+            .await;
+        let client = client_retrying_once(mock_server.uri());
+
+        let logs = logged(async {
+            let result = client
+                .dips_accepting_indexers("mainnet", PriceCeilings::default())
+                .await;
+            assert!(matches!(
+                result,
+                Err(SelectionError::IisaServiceUnavailable)
+            ));
+        })
+        .await;
+
+        assert!(
+            logs.lines().any(|line| line.contains("ERROR")
+                && line.contains("/dips-indexers")
+                && line.contains("503 Service Unavailable")),
+            "{logs}"
+        );
     }
 }
