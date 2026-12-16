@@ -1713,6 +1713,42 @@ async fn get_expired_created_agreements_returns_past_deadline() {
     );
 }
 
+/// The chain listener sets aside an on-chain change it kept failing to save, and that change may
+/// be the offer's accept, so the offer isn't expired while it waits.
+#[tokio::test]
+async fn get_expired_created_agreements_skips_agreements_with_a_set_aside_change() {
+    //* Given
+    let (db, _temp_db) = temp_registry_db().await;
+    run_fixture(
+        &db,
+        include_str!("fixtures/0003_multi_indexer_agreements.sql"),
+    )
+    .await
+    .expect("Failed to run fixture");
+    let registry = PgRegistry::new(db);
+    let set_aside =
+        IndexingAgreementId::from_bytes([0xaa, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]);
+    let waiting =
+        IndexingAgreementId::from_bytes([0xbb, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]);
+    registry
+        .record_set_aside_changes(&[SetAsideChange {
+            agreement_id: set_aside,
+            block: 10,
+        }])
+        .await
+        .expect("Failed to set the change aside");
+
+    //* When
+    let expired = registry
+        .get_expired_created_agreements(100, 1800000000)
+        .await
+        .expect("Failed to get expired agreements");
+
+    //* Then
+    let ids: Vec<_> = expired.iter().map(|a| a.id).collect();
+    assert_eq!(ids, vec![waiting]);
+}
+
 #[tokio::test]
 async fn get_expired_created_agreements_excludes_future_deadline() {
     //* Given
@@ -1929,7 +1965,13 @@ async fn update_chain_listener_state_creates_new_record() {
 
     //* When
     registry
-        .update_chain_listener_state(42161, 12345678, Some(cursor_id), Some(1700000000))
+        .update_chain_listener_state(
+            42161,
+            12345678,
+            Some(cursor_id),
+            Some(1700000000),
+            Some(1700000600),
+        )
         .await
         .expect("Should create state");
 
@@ -1954,6 +1996,11 @@ async fn update_chain_listener_state_creates_new_record() {
         Some(1700000000),
         "Timestamp should match"
     );
+    assert_eq!(
+        state.last_seen_block_timestamp,
+        Some(1700000600),
+        "Newest block time read should match"
+    );
 }
 
 #[tokio::test]
@@ -1964,14 +2011,20 @@ async fn update_chain_listener_state_upserts_existing() {
 
     // Create initial state
     registry
-        .update_chain_listener_state(42161, 1000, None, Some(1700000000))
+        .update_chain_listener_state(42161, 1000, None, Some(1700000000), Some(1700000000))
         .await
         .expect("Should create state");
 
     //* When
     let new_id = IndexingAgreementId::from_bytes([9u8; 16]);
     registry
-        .update_chain_listener_state(42161, 2000, Some(new_id), Some(1700001000))
+        .update_chain_listener_state(
+            42161,
+            2000,
+            Some(new_id),
+            Some(1700001000),
+            Some(1700001600),
+        )
         .await
         .expect("Should update state");
 
@@ -1994,6 +2047,11 @@ async fn update_chain_listener_state_upserts_existing() {
         state.last_processed_block_timestamp,
         Some(1700001000),
         "Timestamp should be updated"
+    );
+    assert_eq!(
+        state.last_seen_block_timestamp,
+        Some(1700001600),
+        "Newest block time read should be updated"
     );
 }
 

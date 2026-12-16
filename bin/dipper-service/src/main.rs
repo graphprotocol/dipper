@@ -661,6 +661,10 @@ pub async fn main() -> anyhow::Result<()> {
                 worker_queue: worker_handle.queue().clone(),
                 config: expiration_conf.clone(),
                 chain_id: conf.chain_listener.as_ref().map(|c| c.chain_id),
+                bypass_chain_clock_defenses: conf
+                    .chain_listener
+                    .as_ref()
+                    .is_some_and(|c| c.bypass_chain_clock_defenses),
             };
             let (handle, service) = network::service::expiration::new(ctx);
             Some((handle, service))

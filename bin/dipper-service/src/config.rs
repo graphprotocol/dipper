@@ -798,6 +798,9 @@ impl Default for AlertsConfig {
                 "chain_listener_changes_skipped",
                 "chain_listener_set_aside_change_gone",
                 "chain_listener_fetch_failing",
+                "chain_listener_set_aside_changes_failing",
+                "expiration_clock_stale",
+                "expiration_chain_time_behind",
                 "stale_agreement_uncancellable",
                 "liveness_abandonment_paused",
                 "studio_request_chain_refused",
@@ -4820,6 +4823,23 @@ mod tests {
         let debugged = format!("{config:?}");
         assert!(!debugged.contains("secret"), "{debugged}");
         assert!(debugged.contains("ipfs.example.com:5001"), "{debugged}");
+    }
+
+    /// Offers stop expiring while the chain listener's saved time is stuck, while a set-aside change
+    /// keeps failing, or while the subgraph has stalled, so those alerts go to Slack by default.
+    #[test]
+    fn the_alerts_for_offers_that_stop_expiring_are_on_by_default() {
+        let events = AlertsConfig::default().events;
+        for event in [
+            "expiration_clock_stale",
+            "chain_listener_set_aside_changes_failing",
+            "expiration_chain_time_behind",
+        ] {
+            assert!(
+                events.iter().any(|e| e == event),
+                "{event} isn't alerted on"
+            );
+        }
     }
 
     #[test]

@@ -49,3 +49,4 @@ A migration that a database has already run can't be edited, comments included: 
 | `20261130000003_check_stored_values` | Lists the rules stored values must keep for dipper to read them back. |
 | `20261130000004_correct_offer_tx_hash_comment` | Corrects the note on the transaction that put an offer on chain. |
 | `20261130000006_add_stored_value_checks` | Adds those rules as checks, except any that a row already stored breaks. |
+| `20261215000000_add_last_seen_block_timestamp` | Stores the time of the newest block read as well, so a gap between it and the time every change is saved up to shows changes failing to save. |
