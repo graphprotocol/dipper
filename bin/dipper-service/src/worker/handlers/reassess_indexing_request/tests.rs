@@ -2695,3 +2695,251 @@ mod deadline_clock_tests {
         }
     }
 }
+
+mod plan_tests {
+    use std::collections::{HashMap, HashSet};
+
+    use dipper_iisa::SelectedIndexer;
+    use thegraph_core::{IndexerId, alloy::primitives::Address};
+
+    use super::super::{Baseline, Changes, Pacing, pace_additions, plan_changes};
+
+    fn id(byte: u8) -> IndexerId {
+        IndexerId::from(Address::repeat_byte(byte))
+    }
+
+    fn ids(bytes: &[u8]) -> HashSet<IndexerId> {
+        bytes.iter().map(|byte| id(*byte)).collect()
+    }
+
+    fn picks(bytes: &[u8]) -> Vec<SelectedIndexer> {
+        bytes
+            .iter()
+            .map(|byte| SelectedIndexer {
+                id: id(*byte),
+                min_grt_per_30_days: None,
+                min_grt_per_billion_entities_per_30_days: None,
+            })
+            .collect()
+    }
+
+    fn offerable(bytes: &[u8]) -> HashMap<IndexerId, ()> {
+        bytes.iter().map(|byte| (id(*byte), ())).collect()
+    }
+
+    fn in_flight(per_indexer: &[(u8, u64)], total: u64) -> Baseline {
+        Baseline {
+            num_candidates: 0,
+            active_agreements: Vec::new(),
+            current_ids: HashSet::new(),
+            held: HashSet::new(),
+            in_flight_per_indexer: per_indexer
+                .iter()
+                .map(|(byte, count)| (id(*byte), *count))
+                .collect(),
+            global_in_flight: total,
+        }
+    }
+
+    fn adding(bytes: &[u8], diff_add_count: usize) -> Changes {
+        Changes {
+            to_add: ids(bytes),
+            to_cancel: HashSet::new(),
+            diff_add_count,
+        }
+    }
+
+    /// New offers go to the first picks dipper can offer to, in IISA's order, and only fill the
+    /// room the kept agreements and held slots leave.
+    #[test]
+    fn new_offers_fill_the_room_left_in_iisa_order() {
+        let changes = plan_changes(
+            &picks(&[1, 2, 3, 4, 5]),
+            &ids(&[1]),
+            1,
+            &offerable(&[3, 4, 5]),
+            &HashSet::new(),
+            3,
+        );
+
+        assert_eq!(changes, adding(&[3], 4));
+    }
+
+    /// An agreement leaving the target is cancelled, unless an offer in the target is set to
+    /// replace it once accepted.
+    #[test]
+    fn agreements_leaving_the_target_are_cancelled_unless_awaiting_replacement() {
+        let changes = plan_changes(
+            &picks(&[1, 2]),
+            &ids(&[1, 3, 4]),
+            0,
+            &offerable(&[2]),
+            &ids(&[4]),
+            2,
+        );
+
+        assert_eq!(
+            changes,
+            Changes {
+                to_add: ids(&[2]),
+                to_cancel: ids(&[3]),
+                diff_add_count: 1,
+            }
+        );
+    }
+
+    /// A request cancelled to 0 cancels every agreement and adds none.
+    #[test]
+    fn a_target_of_0_cancels_every_agreement() {
+        let changes = plan_changes(&[], &ids(&[1, 2]), 0, &offerable(&[]), &HashSet::new(), 0);
+
+        assert_eq!(
+            changes,
+            Changes {
+                to_add: HashSet::new(),
+                to_cancel: ids(&[1, 2]),
+                diff_add_count: 0,
+            }
+        );
+    }
+
+    /// Picks dipper can't offer to leave the agreements they would replace in place.
+    #[test]
+    fn picks_with_no_offer_keep_the_agreements_they_would_replace() {
+        let pacing = pace_additions(&adding(&[], 2), 3, false, &in_flight(&[], 0), None, None);
+
+        assert_eq!(
+            pacing,
+            Pacing {
+                allowed: HashSet::new(),
+                withheld: 0,
+                reserved: 2,
+            }
+        );
+    }
+
+    /// While dipper's key is too new to trust, every addition waits, and so does each agreement
+    /// it would replace.
+    #[test]
+    fn a_key_too_new_holds_every_addition() {
+        let pacing = pace_additions(&adding(&[1, 2], 2), 1, true, &in_flight(&[], 0), None, None);
+
+        assert_eq!(
+            pacing,
+            Pacing {
+                allowed: HashSet::new(),
+                withheld: 2,
+                reserved: 1,
+            }
+        );
+    }
+
+    /// The in-flight caps let through only what fits, and the agreements paired with the
+    /// additions held stay for a later pass.
+    #[test]
+    fn the_in_flight_caps_hold_what_does_not_fit() {
+        let global = pace_additions(
+            &adding(&[1, 2, 3], 3),
+            3,
+            false,
+            &in_flight(&[], 8),
+            None,
+            Some(10),
+        );
+        assert_eq!(
+            global,
+            Pacing {
+                allowed: ids(&[1, 2]),
+                withheld: 1,
+                reserved: 1,
+            }
+        );
+
+        let per_indexer = pace_additions(
+            &adding(&[1, 2], 2),
+            0,
+            false,
+            &in_flight(&[(1, 1)], 1),
+            Some(1),
+            None,
+        );
+        assert_eq!(
+            per_indexer,
+            Pacing {
+                allowed: ids(&[2]),
+                withheld: 1,
+                reserved: 0,
+            }
+        );
+    }
+}
+
+mod agreement_terms_tests {
+    use dipper_core::ids::IndexingRequestId;
+    use thegraph_core::{
+        IndexerId,
+        alloy::primitives::{Address, U256},
+    };
+
+    use super::super::{CONDITION_AGREEMENT_OWNER, Message, NewOffer, agreement_terms};
+    use crate::{
+        config::IndexingAgreementConfig, network::provider::Indexer,
+        worker::grt_per_30_days_to_wei_per_second,
+    };
+
+    /// Each field of the terms comes from the offer, the deployment or the config, with times
+    /// counted from `now`.
+    #[test]
+    fn the_terms_carry_the_offer_the_deployment_and_the_config() {
+        let conf = IndexingAgreementConfig {
+            recurring_agreement_manager: Address::repeat_byte(0xaa),
+            data_service: Address::repeat_byte(0xdd),
+            duration_seconds: 1_000,
+            deadline_seconds: 300,
+            min_seconds_per_collection: 10,
+            max_seconds_per_collection: 100,
+            max_agreement_grt_per_30_days: 5_000.0,
+            ..IndexingAgreementConfig::for_tests()
+        };
+        let msg = Message {
+            indexing_request_id: IndexingRequestId::new(),
+            deployment_id: "QmTXzATwNfgGVukV1fX2T6xw9f6LAYRVWpsdXyRWzUR2H9"
+                .parse()
+                .unwrap(),
+            deployment_chain_id: 1,
+            num_candidates: 3,
+        };
+        let offer = NewOffer {
+            indexer: Indexer {
+                id: IndexerId::from(Address::repeat_byte(0x11)),
+                url: "https://indexer.example".parse().unwrap(),
+            },
+            tokens_per_second: U256::from(7),
+            tokens_per_entity_per_second: U256::from(3),
+        };
+        let now = 1_700_000_000;
+
+        let terms = agreement_terms(&conf, 42161, &msg, &offer, now);
+
+        assert_eq!(terms.payer, Address::repeat_byte(0xaa));
+        assert_eq!(terms.service_provider, Address::repeat_byte(0x11));
+        assert_eq!(terms.data_service, Address::repeat_byte(0xdd));
+        assert_eq!(terms.deadline, now + 300);
+        assert_eq!(terms.ends_at, now + 1_000);
+        assert_eq!(terms.max_initial_tokens, U256::ZERO);
+        assert_eq!(
+            terms.max_ongoing_tokens_per_second,
+            grt_per_30_days_to_wei_per_second(5_000.0)
+        );
+        assert_eq!(terms.min_seconds_per_collection, 10);
+        assert_eq!(terms.max_seconds_per_collection, 100);
+        assert_eq!(terms.conditions, CONDITION_AGREEMENT_OWNER);
+        let metadata = &terms.metadata;
+        assert_eq!(metadata.tokens_per_second, U256::from(7));
+        assert_eq!(metadata.tokens_per_entity_per_second, U256::from(3));
+        assert_eq!(metadata.subgraph_deployment_id, msg.deployment_id);
+        assert_eq!(metadata.protocol_network, 42161);
+        assert_eq!(metadata.chain_id, 1);
+        assert_eq!(metadata.proposed_at, now);
+    }
+}
