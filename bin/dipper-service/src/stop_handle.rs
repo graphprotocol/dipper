@@ -97,6 +97,21 @@ mod tests {
         assert!(handle.stop_within(Duration::ZERO).await);
     }
 
+    #[tokio::test]
+    async fn a_copy_of_a_handle_stops_the_same_service() {
+        let (handle, mut rx_stop) = StopHandle::new();
+        let service = tokio::spawn(async move {
+            rx_stop.recv().await;
+        });
+
+        tokio::time::timeout(Duration::from_secs(1), handle.clone().stop())
+            .await
+            .expect("the copy did not stop the service");
+
+        service.await.unwrap();
+        assert!(handle.stop_within(Duration::ZERO).await);
+    }
+
     #[tokio::test(start_paused = true)]
     async fn a_bounded_stop_gives_up_on_a_service_that_never_stops() {
         let (handle, _rx_stop) = StopHandle::new();

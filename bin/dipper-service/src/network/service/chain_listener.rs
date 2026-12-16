@@ -2667,12 +2667,6 @@ mod tests {
         assert_eq!(logged, expected);
     }
 
-    #[test]
-    fn test_handle_clone() {
-        let (handle, _rx) = StopHandle::new();
-        let _cloned = handle.clone();
-    }
-
     // Mock registry for testing
     #[derive(Clone, Default)]
     struct MockRegistry {
