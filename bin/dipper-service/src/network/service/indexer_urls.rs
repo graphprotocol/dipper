@@ -60,17 +60,13 @@ impl Handle {
         let (_tx_snapshot, rx_snapshot) = watch::channel(snapshot);
         Self { rx_snapshot, stop }
     }
-
-    /// Signal the service to stop and wait for it to shut down; returns
-    /// immediately if it is already stopped.
-    pub async fn stop(&self) {
-        self.stop.stop().await;
-    }
 }
 
 impl Stop for Handle {
-    fn stop(&self) -> impl Future<Output = ()> + Send {
-        Handle::stop(self)
+    /// Signal the service to stop and wait for it to shut down; returns
+    /// immediately if it is already stopped.
+    async fn stop(&self) {
+        self.stop.stop().await;
     }
 }
 

@@ -20,23 +20,17 @@ const STOP_TIMEOUT: Duration = Duration::from_secs(15);
 #[derive(Clone)]
 pub struct Handle(StopHandle);
 
-impl Handle {
+impl Stop for Handle {
     /// Stop the service gracefully, waiting up to [`STOP_TIMEOUT`] for the loop
     /// to exit. On expiry the rest of shutdown proceeds; the task tree still
     /// joins the task before the process exits.
-    pub async fn stop(&self) {
+    async fn stop(&self) {
         if !self.0.stop_within(STOP_TIMEOUT).await {
             tracing::warn!(
                 timeout_secs = STOP_TIMEOUT.as_secs(),
                 "RCA domain refresh did not stop in time; continuing shutdown without it"
             );
         }
-    }
-}
-
-impl Stop for Handle {
-    fn stop(&self) -> impl Future<Output = ()> + Send {
-        Handle::stop(self)
     }
 }
 
