@@ -57,6 +57,17 @@ impl Error {
     }
 }
 
+/// Errors the subgraph sent with a page's data. The data is still used, so they are only logged.
+fn warn_errors_beside_data(what: &str, errors: &[serde_json::Value]) {
+    let errors = serde_json::to_string(errors).unwrap_or_default();
+    tracing::warn!(
+        event = "subgraph_errors_beside_data",
+        read = what,
+        errors = %crate::log_text::untrusted(&errors),
+        "the subgraph sent errors beside the data; using the data"
+    );
+}
+
 /// A query that lists entities in order of their `id`, `page_size` at a time, each page starting
 /// after the `id` its variables name.
 pub struct Pages<'a> {
@@ -145,10 +156,18 @@ impl Client {
     {
         let mut last_id = pages.first_id.to_owned();
         loop {
-            let response = self
+            let response: Response<T> = self
                 .query(pages.query, &(pages.variables)(&last_id))
                 .await
                 .map_err(|err| err.reading(pages.what))?;
+            if response.data.is_some()
+                && let Some(errors) = response
+                    .errors
+                    .as_deref()
+                    .filter(|errors| !errors.is_empty())
+            {
+                warn_errors_beside_data(pages.what, errors);
+            }
             let page = entities(response)?;
             let count = page.len();
             for entity in page {
@@ -372,6 +391,45 @@ mod tests {
 
         //* Then
         assert_eq!(taken, ["a", "b", "c", "d", "e"]);
+    }
+
+    #[tokio::test]
+    async fn errors_beside_a_page_are_logged_and_its_entities_still_taken() {
+        //* Given
+        let server = MockServer::start().await;
+        page_after(
+            &server,
+            "",
+            ResponseTemplate::new(200).set_body_json(json!({
+                "data": { "rows": [{ "id": "a" }] },
+                "errors": [{ "message": "indexing error" }]
+            })),
+        )
+        .await;
+        let mut taken = Vec::new();
+
+        //* When
+        let logs = crate::test_support::logged(async {
+            client_for(&server, None)
+                .query_pages(
+                    &pages("rows page"),
+                    |response: Response<Rows>| Ok(response.data.unwrap().rows),
+                    |row| taken.push(row.id),
+                )
+                .await
+                .unwrap();
+        })
+        .await;
+
+        //* Then
+        assert_eq!(taken, ["a"]);
+        let line = logs
+            .lines()
+            .find(|line| line.contains(r#"event="subgraph_errors_beside_data""#))
+            .unwrap_or_else(|| panic!("no warning in {logs}"));
+        assert!(line.contains("WARN"), "{line}");
+        assert!(line.contains(r#"read="rows page""#), "{line}");
+        assert!(line.contains("indexing error"), "{line}");
     }
 
     #[tokio::test]
