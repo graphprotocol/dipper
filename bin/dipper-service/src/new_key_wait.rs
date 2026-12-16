@@ -8,9 +8,8 @@ use dipper_core::config::Hidden;
 use serde::Deserialize;
 use thegraph_core::alloy::primitives::{Address, B256, hex};
 use time::OffsetDateTime;
-use url::Url;
 
-use crate::subgraph;
+use crate::{config::SecretUrl, subgraph};
 
 /// How long 1 read of the grant may take.
 const QUERY_TIMEOUT: Duration = Duration::from_secs(10);
@@ -55,7 +54,7 @@ impl KeyWait {
 /// of `role` in the subgraph at `endpoint`. No wait when there is no subgraph, or it doesn't show
 /// the grant within `read_wait`.
 pub async fn read(
-    endpoint: Option<&Url>,
+    endpoint: Option<&SecretUrl>,
     api_key: Option<&Hidden<String>>,
     role: B256,
     signer: Address,
@@ -79,7 +78,7 @@ pub async fn read(
 
 /// [`read`] from the subgraph at `endpoint`.
 async fn read_from(
-    endpoint: &Url,
+    endpoint: &SecretUrl,
     api_key: Option<&Hidden<String>>,
     role: B256,
     signer: Address,
@@ -140,7 +139,7 @@ struct RoleAssignment {
 /// When `signer` was last granted `role`. Not showing it holding the role is an error, so a grant
 /// the subgraph has yet to read is asked for again.
 async fn fetch_grant(
-    endpoint: &Url,
+    endpoint: &SecretUrl,
     api_key: Option<&Hidden<String>>,
     role: B256,
     signer: Address,
@@ -154,12 +153,9 @@ async fn fetch_grant(
             crate::log_text::with_causes(&err.without_url())
         )
     };
-    let http = reqwest::Client::builder()
-        .timeout(timeout)
-        .build()
-        .map_err(|err| failed("failed to build the subgraph client", err))?;
     let response: subgraph::Response<GrantData, serde_json::Value> =
-        subgraph::Client::new(http, endpoint.clone(), api_key.cloned())
+        subgraph::Client::new(endpoint.clone(), api_key.cloned(), timeout)
+            .map_err(|err| failed("failed to build the subgraph client", err))?
             .query(GRANT_QUERY, &serde_json::json!({ "id": id }))
             .await
             .map_err(|err| match err {
@@ -167,7 +163,11 @@ async fn fetch_grant(
                 subgraph::Error::Status(status) => {
                     anyhow::anyhow!("role grant request failed: HTTP {status}")
                 }
-                subgraph::Error::Decode(err) => failed("failed to decode the role grant", err),
+                subgraph::Error::Body(err) => failed("failed to decode the role grant", err),
+                subgraph::Error::Decode(err) => anyhow::anyhow!(
+                    "failed to decode the role grant: {}",
+                    crate::log_text::with_causes(&err)
+                ),
             })?;
     let Some(data) = response.data else {
         anyhow::bail!(
@@ -240,7 +240,7 @@ mod tests {
     }
 
     async fn read_from(server: &MockServer) -> KeyWait {
-        let endpoint: Url = server.uri().parse().unwrap();
+        let endpoint: SecretUrl = server.uri().parse().unwrap();
         read(Some(&endpoint), None, ROLE, SIGNER, HOUR, TEST_WAIT).await
     }
 
@@ -256,7 +256,7 @@ mod tests {
             )
             .mount(&server)
             .await;
-        let endpoint: Url = server.uri().parse().unwrap();
+        let endpoint: SecretUrl = server.uri().parse().unwrap();
 
         //* When
         let key_wait = read(
@@ -329,7 +329,7 @@ mod tests {
             .respond_with(ResponseTemplate::new(200).set_body_json(granted(startup())))
             .mount(&server)
             .await;
-        let endpoint: Url = server.uri().parse().unwrap();
+        let endpoint: SecretUrl = server.uri().parse().unwrap();
 
         //* When
         let key_wait = read(
@@ -383,7 +383,7 @@ mod tests {
             .respond_with(ResponseTemplate::new(200).set_body_json(granted(startup())))
             .mount(&server)
             .await;
-        let endpoint: Url = server.uri().parse().unwrap();
+        let endpoint: SecretUrl = server.uri().parse().unwrap();
 
         //* When
         let key_wait = read(
@@ -407,7 +407,7 @@ mod tests {
             .respond_with(answer)
             .mount(&server)
             .await;
-        let endpoint: Url = server.uri().parse().unwrap();
+        let endpoint: SecretUrl = server.uri().parse().unwrap();
         fetch_grant(&endpoint, None, ROLE, SIGNER, TEST_WAIT)
             .await
             .expect_err("the read fails")
@@ -425,7 +425,7 @@ mod tests {
         let unreachable = crate::test_support::refused_url_with_key("secret-key");
 
         //* When
-        let unreachable = fetch_grant(&unreachable, None, ROLE, SIGNER, TEST_WAIT)
+        let unreachable = fetch_grant(&unreachable.into(), None, ROLE, SIGNER, TEST_WAIT)
             .await
             .expect_err("the read fails")
             .to_string();
@@ -469,7 +469,7 @@ mod tests {
             .expect(0)
             .mount(&server)
             .await;
-        let endpoint: Url = server.uri().parse().unwrap();
+        let endpoint: SecretUrl = server.uri().parse().unwrap();
 
         //* When
         let key_wait = read(
