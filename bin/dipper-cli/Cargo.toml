@@ -15,7 +15,7 @@ graph-networks-registry = { version = "0.7", default-features = false }
 indoc = "2.0"
 jsonrpsee = { workspace = true, features = ["http-client"] }
 # rustls with built-in root certificates: the CLI image has no OpenSSL or CA bundle.
-reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
+reqwest = { version = "0.13", default-features = false, features = ["rustls-tls"] }
 serde.workspace = true
 serde_json.workspace = true
 serde_with.workspace = true
