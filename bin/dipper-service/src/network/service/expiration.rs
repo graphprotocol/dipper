@@ -44,6 +44,9 @@ pub struct Ctx<R, W> {
     pub config: ExpirationConfig,
     /// Chain ID for reading block timestamps. `None` = stay dormant.
     pub chain_id: Option<u64>,
+    /// Set on a local test network, whose chain can sit idle for hours, so the alert on chain time
+    /// falling behind the wall clock is off.
+    pub bypass_chain_clock_defenses: bool,
 }
 
 /// Create a new expiration service: a control handle plus a future to spawn
@@ -70,6 +73,7 @@ where
         worker_queue,
         config,
         chain_id,
+        bypass_chain_clock_defenses,
     } = ctx;
 
     let service = async move {
@@ -92,9 +96,13 @@ where
         // alerts on its own, the saved time means changes are failing to save and offers have
         // stopped expiring.
         const STALE_CLOCK_ALERT_AFTER: Duration = Duration::from_secs(15 * 60);
+        // A subgraph stalled this long is unlikely to move again by itself, as after an indexing
+        // error, while a shorter stall catches up once it does.
+        const CHAIN_TIME_BEHIND_ALERT_AFTER: Duration = Duration::from_secs(60 * 60);
 
         let mut dormant_cycles: u32 = 0;
         let mut clock_stale = false;
+        let mut chain_time_behind = false;
 
         loop {
             tokio::select! {
@@ -154,6 +162,34 @@ where
                 );
             }
             clock_stale = stale;
+
+            // A stalled subgraph, or a listener that can't save, freezes both times, so the gap
+            // above stays at 0 while offers stop expiring.
+            let behind_wall_clock_secs = dipper_core::time::now_secs().saturating_sub(seen_ts);
+            let behind = !bypass_chain_clock_defenses
+                && behind_wall_clock_secs > CHAIN_TIME_BEHIND_ALERT_AFTER.as_secs();
+            if behind && !chain_time_behind {
+                tracing::error!(
+                    event = "expiration_chain_time_behind",
+                    behind_secs = behind_wall_clock_secs,
+                    "The newest block the chain listener read has fallen behind the wall clock, so \
+                     offers past their deadline aren't expiring; the subgraph may have stalled, or \
+                     the listener can't save its state"
+                );
+            } else if behind {
+                tracing::warn!(
+                    behind_secs = behind_wall_clock_secs,
+                    "The newest block the chain listener read is still behind the wall clock; \
+                     offers aren't expiring"
+                );
+            } else if chain_time_behind {
+                tracing::info!(
+                    behind_secs = behind_wall_clock_secs,
+                    "The newest block the chain listener read caught up with the wall clock; \
+                     offers expire again"
+                );
+            }
+            chain_time_behind = behind;
 
             // Expire only agreements whose deadline is at least `grace` behind chain time, so an
             // accept made by the deadline has that long to flip the row to `AcceptedOnChain` before
@@ -700,6 +736,7 @@ mod tests {
                 grace: Duration::from_secs(0),
             },
             chain_id: Some(1337),
+            bypass_chain_clock_defenses: false,
         };
 
         let (handle, service) = new(ctx);
@@ -723,7 +760,7 @@ mod tests {
     #[tokio::test]
     async fn test_alerts_once_while_the_saved_time_trails_the_newest_block_read() {
         const SAVED: u64 = 1_700_000_000;
-        let stalled = scans_logged(SAVED, SAVED + 20 * 60).await;
+        let stalled = scans_logged(SAVED, SAVED + 20 * 60, false).await;
         assert_eq!(
             stalled.matches("expiration_clock_stale").count(),
             1,
@@ -731,13 +768,43 @@ mod tests {
         );
 
         // An idle chain, such as a local test network, leaves both times far behind the wall clock.
-        let idle = scans_logged(SAVED, SAVED).await;
+        let idle = scans_logged(SAVED, SAVED, true).await;
         assert!(!idle.contains("expiration_clock_stale"), "{idle}");
     }
 
+    /// The newest block read over an hour behind the wall clock means the subgraph has stalled for
+    /// good or the listener can't save, so it raises 1 tagged error. A shorter stall doesn't, and
+    /// nor does a local test network, whose chain can sit idle.
+    #[tokio::test]
+    async fn test_alerts_once_while_the_newest_block_read_trails_the_wall_clock() {
+        const OLD: u64 = 1_700_000_000;
+        let frozen = scans_logged(OLD, OLD, false).await;
+        assert_eq!(
+            frozen.matches("expiration_chain_time_behind").count(),
+            1,
+            "{frozen}"
+        );
+
+        let local = scans_logged(OLD, OLD, true).await;
+        assert!(!local.contains("expiration_chain_time_behind"), "{local}");
+
+        let now = dipper_core::time::now_secs();
+        let short_stall = scans_logged(now - 30 * 60, now - 30 * 60, false).await;
+        assert!(
+            !short_stall.contains("expiration_chain_time_behind"),
+            "{short_stall}"
+        );
+
+        let current = scans_logged(now, now, false).await;
+        assert!(
+            !current.contains("expiration_chain_time_behind"),
+            "{current}"
+        );
+    }
+
     /// The log of a few scans with the chain listener's saved time at `saved` and the newest block
-    /// it read at `seen`.
-    async fn scans_logged(saved: u64, seen: u64) -> String {
+    /// it read at `seen`, on a local test network if `local_network`.
+    async fn scans_logged(saved: u64, seen: u64, local_network: bool) -> String {
         let registry = MockExpirationRegistry::new();
         registry.set_chain_state(Some(ChainListenerState {
             _chain_id: 1337,
@@ -756,6 +823,7 @@ mod tests {
                 grace: Duration::from_secs(0),
             },
             chain_id: Some(1337),
+            bypass_chain_clock_defenses: local_network,
         });
         crate::test_support::logged(async {
             let stop = async {
@@ -795,6 +863,7 @@ mod tests {
                 grace: Duration::from_secs(GRACE),
             },
             chain_id: Some(1337),
+            bypass_chain_clock_defenses: false,
         };
 
         let (handle, service) = new(ctx);
@@ -834,6 +903,7 @@ mod tests {
                 grace: Duration::from_secs(0),
             },
             chain_id: Some(1337),
+            bypass_chain_clock_defenses: false,
         };
 
         let (handle, service) = new(ctx);
@@ -865,6 +935,7 @@ mod tests {
                 grace: Duration::from_secs(0),
             },
             chain_id: None,
+            bypass_chain_clock_defenses: false,
         };
 
         let (handle, service) = new(ctx);
@@ -893,6 +964,7 @@ mod tests {
                 grace: Duration::from_secs(0),
             },
             chain_id: Some(1337),
+            bypass_chain_clock_defenses: false,
         };
 
         let (handle, service) = new(ctx);
@@ -929,6 +1001,7 @@ mod tests {
                 grace: Duration::from_secs(0),
             },
             chain_id: Some(1337),
+            bypass_chain_clock_defenses: false,
         };
 
         let (handle, service) = new(ctx);
@@ -963,6 +1036,7 @@ mod tests {
                 grace: Duration::from_secs(0),
             },
             chain_id: Some(1337),
+            bypass_chain_clock_defenses: false,
         };
 
         let (handle, service) = new(ctx);
