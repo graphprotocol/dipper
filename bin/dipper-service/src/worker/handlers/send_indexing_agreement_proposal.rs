@@ -40,14 +40,9 @@ pub struct Message {
     pub deployment_chain_id: ChainId,
 }
 
-/// Send an indexing agreement proposal to the indexer.
-///
-/// This function sends a SignedRCA to the indexer and processes the response:
-/// - `Accept`: The indexer received the proposal and may accept on-chain before the deadline.
-///   Agreement stays in `Created` until an on-chain acceptance event is observed.
-/// - `Reject`: The indexer explicitly rejected the proposal. Agreement is marked
-///   `Rejected` and the indexing request is reassessed to find replacement indexers.
-/// - Network error / no response: Agreement is marked `Unresponsive` and reassessed.
+/// Sends a SignedRCA to the indexer. On `Accept` the agreement stays `Created` until the chain
+/// shows it accepted; on `Reject` it is marked `Rejected`, and with no answer `Unresponsive`,
+/// and either way its request is reassessed to find a replacement.
 #[expect(
     clippy::cognitive_complexity,
     clippy::too_many_lines,
@@ -295,10 +290,8 @@ where
     Ok(())
 }
 
-/// Mark an agreement as rejected and queue reassessment.
-///
-/// The indexer rejected the proposal off-chain. We mark as Rejected and find a replacement.
-/// If the indexer later accepts on-chain anyway, the chain listener will cancel it.
+/// Mark an agreement the indexer rejected off-chain as rejected and queue a reassessment to find
+/// a replacement. If the indexer accepts on-chain anyway, the chain listener cancels it.
 async fn mark_rejected_and_reassess<R, W, C>(
     ctx: &Ctx<R, W, C>,
     agreement_id: &IndexingAgreementId,
@@ -323,8 +316,8 @@ where
         .await
         .map_err(|err| JobError::Fatal(err.into()))?;
 
-    // Clean up pending cancellations: the replacement failed, so the old
-    // agreement should stay active (not be cancelled).
+    // This offer won't replace anything, so drop the cancellations waiting on it and leave the
+    // agreements it would have replaced active.
     ctx.registry
         .delete_pending_cancellations_by_new_agreement(*agreement_id)
         .await

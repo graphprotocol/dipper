@@ -1,21 +1,6 @@
-//! Submit an RCA offer on-chain after the indexer has accepted the proposal.
-//!
-//! This handler runs after `send_indexing_agreement_proposal` receives an
-//! Accept response from the indexer. The worker pipeline is:
-//!
-//! 1. `reassess_indexing_request` selects indexers via IISA and registers
-//!    each agreement in the DB.
-//! 2. `send_indexing_agreement_proposal` sends the gRPC proposal to the
-//!    indexer, which validates pricing/metadata/networks and responds
-//!    Accept or Reject.
-//! 3. On Accept, `submit_offer` (this handler) posts the RCA offer on-chain
-//!    through the RecurringAgreementManager's `offerAgreement`, which hands it
-//!    to the RecurringCollector. The indexer-agent then calls
-//!    `acceptIndexingAgreement` — the contract checks `rcaOffers`.
-//!
-//! Nothing here is idempotent across a crash: a re-run submits the offer again. The
-//! `rcaOffers` mapping on `RecurringCollector` sits in an ERC-7201 namespaced storage
-//! struct with no public getter, so the chain cannot cheaply be asked what already landed.
+//! Submits an RCA offer on-chain once the indexer has accepted the proposal off-chain, through the
+//! RecurringAgreementManager, so the indexer-agent's `acceptIndexingAgreement` finds it. A re-run
+//! submits again, as the collector stores offers with no getter to ask what already landed.
 
 use std::{sync::Arc, time::Duration};
 
