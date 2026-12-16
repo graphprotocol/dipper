@@ -679,8 +679,8 @@ where
     T: ChainClient + Send + Sync,
 {
     /// Run 1 drain cycle: read new agreement snapshots page by page, apply them, and save the
-    /// cursor and times after each page. The outcome carries only stats. `Err(())` means the
-    /// subgraph fetch failed, so the outer loop skips the heartbeat.
+    /// cursor and times after each page. `Err(())` means the subgraph fetch failed, and the run
+    /// loop then skips the rest of that cycle: the heartbeat and the event and cancellation sweeps.
     #[expect(
         clippy::cast_possible_wrap,
         reason = "predates this lint; fix when next touched"
