@@ -41,12 +41,6 @@ pub trait WorkerQueue {
         Ok(HashSet::new())
     }
 
-    /// The agreements an offer submission job is queued, waiting to retry or running for.
-    /// Default: none, so mocks need not override.
-    async fn queued_offers(&self) -> anyhow::Result<HashSet<IndexingAgreementId>> {
-        Ok(HashSet::new())
-    }
-
     /// Check on-chain an agreement dipper rejected or cancelled that was accepted anyway, and
     /// move it back into `Cancelling` if it is live, recording `accept`.
     async fn cancel_rejected_agreement_on_chain(
@@ -155,19 +149,6 @@ where
             .into_iter()
             .filter_map(|msg| match msg {
                 Message::ReassessIndexingRequest(job) => Some(job.indexing_request_id),
-                _ => None,
-            })
-            .collect())
-    }
-
-    async fn queued_offers(&self) -> anyhow::Result<HashSet<IndexingAgreementId>> {
-        Ok(self
-            .queue
-            .unfinished()
-            .await?
-            .into_iter()
-            .filter_map(|msg| match msg {
-                Message::SubmitOffer(job) => Some(job.agreement_id),
                 _ => None,
             })
             .collect())
@@ -308,38 +289,6 @@ mod tests {
         let queued = queue.queued_reassessments().await.unwrap();
 
         assert_eq!(queued, HashSet::from([request]));
-    }
-
-    /// Only offer jobs count, whatever else is waiting in the queue.
-    #[tokio::test]
-    async fn lists_the_agreements_an_offer_is_queued_for() {
-        let deployment = deployment_id!("QmUzRg2HHMpbgf6Q4VHKNDbtBEJnyp5JWCh2gUX9AV6jXv");
-        let agreement = IndexingAgreementId::from_bytes([1; 16]);
-        let queue = WorkerQueueHandle::new(
-            RecordingQueue {
-                unfinished: vec![
-                    Message::SubmitOffer(SubmitOffer {
-                        agreement_id: agreement,
-                        indexing_request_id: IndexingRequestId::new(),
-                        indexer_url: "https://indexer.example.com".parse().unwrap(),
-                        deployment_id: deployment,
-                        deployment_chain_id: 421_614,
-                    }),
-                    Message::ReassessIndexingRequest(ReassessIndexingRequest {
-                        indexing_request_id: IndexingRequestId::new(),
-                        deployment_id: deployment,
-                        deployment_chain_id: 421_614,
-                        num_candidates: 3,
-                    }),
-                ],
-                ..RecordingQueue::default()
-            },
-            RetryBudgets::default(),
-        );
-
-        let queued = queue.queued_offers().await.unwrap();
-
-        assert_eq!(queued, HashSet::from([agreement]));
     }
 
     fn handle(max_retries: u32) -> WorkerQueueHandle<RecordingQueue> {

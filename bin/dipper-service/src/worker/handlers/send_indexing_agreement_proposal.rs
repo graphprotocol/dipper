@@ -161,7 +161,7 @@ pub async fn handle<R, W, C>(
 ) -> JobResult<()>
 where
     R: IndexingRequestRegistry + AgreementRegistry + PendingCancellationRegistry,
-    W: WorkerQueue + Sync,
+    W: WorkerQueue,
     C: IndexerClient,
 {
     let job_started = Instant::now();
@@ -241,53 +241,28 @@ where
                     "Indexer accepted proposal off-chain; submitting offer on-chain (agreement stays CREATED until the chain listener observes on-chain acceptance)"
                 );
 
-                // Indexer accepted the terms. Submit the on-chain offer so
-                // the contract has the RCA hash when the indexer-agent calls
-                // acceptIndexingAgreement later.
-                let (queue, indexer_url) = (&ctx.queue, &indexer_url);
-                let mut tried = false;
-                let queued = after_send(
-                    "queue the on-chain offer",
-                    agreement_id,
-                    job_started,
-                    || {
-                        let retry = std::mem::replace(&mut tried, true);
-                        async move {
-                            // A push whose reply was lost may have queued the offer already, and a
-                            // second would send it on-chain twice.
-                            if retry
-                                && queue
-                                    .queued_offers()
-                                    .await
-                                    .map_err(queue_error)?
-                                    .contains(agreement_id)
-                            {
-                                return Ok(());
-                            }
-                            queue
-                                .submit_offer(
-                                    *agreement_id,
-                                    *indexing_request_id,
-                                    indexer_url.clone(),
-                                    *deployment_id,
-                                    *deployment_chain_id,
-                                    // Background: a follow-up proposal-pipeline job (see JobPriority).
-                                    JobPriority::Background,
-                                )
-                                .await
-                                .map(drop)
-                                .map_err(queue_error)
-                        }
-                    },
-                )
-                .await;
-                if let Err(err) = queued {
+                // The indexer accepted, so queue the offer the contract needs before the
+                // indexer-agent calls acceptIndexingAgreement. A failed push isn't retried: its
+                // reply may be all that was lost, and a second would send the offer twice.
+                if let Err(err) = ctx
+                    .queue
+                    .submit_offer(
+                        *agreement_id,
+                        *indexing_request_id,
+                        indexer_url.clone(),
+                        *deployment_id,
+                        *deployment_chain_id,
+                        // Background: a follow-up proposal-pipeline job (see JobPriority).
+                        JobPriority::Background,
+                    )
+                    .await
+                {
                     tracing::error!(
                         agreement_id = %agreement_id,
                         error = %err,
                         "Failed to queue task: 'submit_offer' after Accept"
                     );
-                    return Err(err);
+                    return Err(JobError::Fatal(err));
                 }
             }
             Some(Outcome::Rejected(rejected)) => {
@@ -606,10 +581,7 @@ where
 
 #[cfg(test)]
 mod tests {
-    use std::{
-        collections::HashSet,
-        sync::{Arc, Mutex},
-    };
+    use std::sync::{Arc, Mutex};
 
     use async_trait::async_trait;
     use dipper_core::ids::IndexingRequestId;
@@ -1079,10 +1051,6 @@ mod tests {
             unimplemented!()
         }
 
-        async fn queued_offers(&self) -> anyhow::Result<HashSet<IndexingAgreementId>> {
-            Ok(self.state.lock().unwrap().offers.iter().copied().collect())
-        }
-
         async fn submit_offer(
             &self,
             agreement_id: IndexingAgreementId,
@@ -1508,29 +1476,16 @@ mod tests {
         assert_eq!(case.registry.lock().unwrap().write_attempts, 1);
     }
 
-    /// An offer the queue can't take at first is queued on a later try, so an accepted proposal
-    /// still reaches the chain.
+    /// An offer push that fails is not tried again in place: it may have stored the job with its
+    /// reply lost, and once that job has run a second would send the offer on-chain twice.
     #[tokio::test(start_paused = true)]
-    async fn an_offer_the_queue_cant_take_at_first_is_queued_on_a_later_try() {
-        let case = follow_up_case(MockIndexerClient::accepting());
-        case.queue.lock().unwrap().push_failures = 1;
-
-        let result = handle(case.ctx, &case.message).await;
-
-        assert!(result.is_ok(), "{result:?}");
-        assert_eq!(case.queue.lock().unwrap().offers.len(), 1);
-    }
-
-    /// An offer push that was stored but lost its reply is found queued on the retry, rather than
-    /// queued a second time and sent on-chain twice.
-    #[tokio::test(start_paused = true)]
-    async fn an_offer_queued_with_its_reply_lost_is_not_queued_twice() {
+    async fn an_offer_push_whose_reply_was_lost_is_not_pushed_again() {
         let case = follow_up_case(MockIndexerClient::accepting());
         case.queue.lock().unwrap().lost_push_replies = 1;
 
         let result = handle(case.ctx, &case.message).await;
 
-        assert!(result.is_ok(), "{result:?}");
+        assert!(matches!(result, Err(JobError::Fatal(_))), "{result:?}");
         assert_eq!(case.queue.lock().unwrap().offers.len(), 1);
     }
 
