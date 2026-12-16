@@ -1,14 +1,6 @@
-//! HTTP Client for IISA (Indexing Indexer Selection Algorithm)
-//!
-//! This module implements a Rust HTTP client for communicating with the IISA container service.
-//! The client sends indexer selection requests and receives the selected indexer IDs.
-//!
-//! The IISA container handles:
-//! - Fetching performance data from BigQuery
-//! - GeoIP resolution for geographic diversity
-//! - Calculating weighted scores for each candidate
-//! - Running the selection algorithm
-//! - Candidate filtering (internally, using its own scores data)
+//! HTTP client for IISA (Indexing Indexer Selection Algorithm), which picks indexers for a
+//! deployment. The IISA container scores candidates from BigQuery performance data and GeoIP
+//! diversity, filters them, and runs the selection; this client sends requests and reads answers.
 
 use std::{
     collections::{BTreeSet, HashMap},
@@ -33,10 +25,7 @@ pub struct HttpClientConfig {
     pub request_timeout: Duration,
     /// Timeout for TCP connection establishment
     pub connect_timeout: Duration,
-    /// Maximum number of retry attempts for transient failures.
-    ///
-    /// This is the number of *additional* attempts after the initial request fails.
-    /// For example, `max_retries = 3` means up to 4 total attempts (1 initial + 3 retries).
+    /// Retries after the first attempt fails, so `max_retries = 3` allows up to 4 attempts.
     pub max_retries: u32,
 
     /// Bearer token for the authenticated `GET /dips-indexers` endpoint. `None`
@@ -113,10 +102,8 @@ struct SelectionRequest {
     max_agreement_grt_per_30_days: Option<f64>,
 }
 
-/// Response from the /select-indexers endpoint.
-///
-/// Supports both legacy format (flat list of indexer ID strings) and new format
-/// (list of objects with pricing).
+/// Response from the /select-indexers endpoint, in the legacy format (a flat list of indexer ID
+/// strings) or the new one (a list of objects with pricing).
 #[derive(Debug, Deserialize)]
 struct SelectionResponse {
     /// The deployment ID (echoed back, not used by client)
@@ -129,11 +116,8 @@ struct SelectionResponse {
     indexers: Vec<IndexerEntry>,
 }
 
-/// An indexer entry in the IISA response.
-///
-/// Supports both formats:
-/// - Legacy: a plain string ID like `"0xABC..."`
-/// - New: an object like `{"id": "0xABC...", "min_grt_per_30_days": 450.0}`
+/// An indexer entry in the IISA response: either a legacy plain string ID like `"0xABC..."`, or an
+/// object like `{"id": "0xABC...", "min_grt_per_30_days": 450.0}`.
 #[derive(Debug, Deserialize)]
 #[serde(untagged)]
 enum IndexerEntry {
@@ -156,15 +140,9 @@ struct DipsIndexersResponse {
     indexers: Vec<String>,
 }
 
-/// Check if an HTTP error is retryable.
-///
-/// Retries on:
-/// - `is_timeout()`: Request timed out waiting for response
-/// - `is_connect()`: Failed to establish TCP connection
-/// - `is_body()`: Error reading response body (connection reset, chunked encoding errors)
-/// - `is_request()`: Request building/sending failed. While these are often deterministic
-///   (e.g., serialization errors), we include them defensively to handle transient cases
-///   like system resource pressure. These errors are rare in practice.
+/// Whether an HTTP error is worth retrying: a timeout, a failed connect, a broken response body, or
+/// a failed send. Failed sends are often permanent, but are retried in case they are transient,
+/// such as under resource pressure; they are rare in practice.
 fn is_retryable_error(err: &reqwest::Error) -> bool {
     err.is_timeout() || err.is_connect() || err.is_body() || err.is_request()
 }
@@ -203,10 +181,8 @@ async fn rejection(endpoint: &str, response: reqwest::Response) -> SelectionErro
     SelectionError::IisaRejected { status, body }
 }
 
-/// Calculate retry delay with exponential backoff and jitter.
-///
-/// Base delay is 100ms, capped at 5s. Jitter adds +/- 25% variance to prevent
-/// thundering herd problems when multiple clients retry simultaneously.
+/// Retry delay with exponential backoff from 100ms, capped at 5s. Jitter of +/- 25% keeps many
+/// clients from retrying at the same moment.
 fn calculate_retry_delay(attempt: u32) -> Duration {
     const BASE_MS: u64 = 100;
     const MAX_MS: u64 = 5000;
@@ -228,19 +204,14 @@ fn calculate_retry_delay(attempt: u32) -> Duration {
 }
 
 impl HttpIisaClient {
-    /// Create a new HTTP client for the IISA service with default configuration.
-    ///
-    /// # Arguments
-    /// * `endpoint` - Base URL of the IISA service (e.g., "http://iisa-service:8080")
+    /// Creates a client for the IISA service at `endpoint` (e.g. "http://iisa-service:8080") with
+    /// the default configuration.
     pub fn new(endpoint: String) -> Self {
         Self::with_config(endpoint, HttpClientConfig::default())
     }
 
-    /// Create a new HTTP client for the IISA service with custom configuration.
-    ///
-    /// # Arguments
-    /// * `endpoint` - Base URL of the IISA service (e.g., "http://iisa-service:8080")
-    /// * `config` - Client configuration for timeouts and retries
+    /// Creates a client for the IISA service at `endpoint` (e.g. "http://iisa-service:8080") with
+    /// the given timeouts and retries.
     #[expect(
         clippy::expect_used,
         reason = "predates this lint; fix when next touched"
@@ -391,13 +362,9 @@ impl HttpIisaClient {
         }
     }
 
-    /// Format pending agreements for the HTTP request as 1 entry, under the deployment being
-    /// selected for.
-    ///
-    /// IISA pools the indexers of every entry into 1 set it will not pick and never reads which
-    /// deployment they were listed under, so each indexer is sent once rather than once for every
-    /// deployment it holds an agreement on, which grew the request with dipper's workload.
-    /// Returns `None` when there are no indexers, to skip serialization.
+    /// Pending agreements for the HTTP request, as 1 entry under the deployment being selected for.
+    /// IISA pools every entry into 1 set it won't pick, so each indexer is sent once rather than once
+    /// per deployment, which grew the request with dipper's workload. `None` when empty.
     fn format_pending_agreements(
         deployment_id: DeploymentId,
         context: &SelectionContext,
@@ -434,10 +401,8 @@ impl HttpIisaClient {
         }
     }
 
-    /// Format optimistic DIPs fees from context for the HTTP request.
-    ///
-    /// Converts `IndexerId` keys to lowercase hex strings.
-    /// Returns `None` if the map is empty to skip serialization.
+    /// Optimistic DIPs fees for the HTTP request, keyed by lowercase hex indexer ID. `None` when
+    /// empty, to skip serialization.
     fn format_optimistic_dips_fees(context: &SelectionContext) -> Option<HashMap<String, f64>> {
         if context.optimistic_dips_fees.is_empty() {
             None
@@ -452,11 +417,9 @@ impl HttpIisaClient {
         }
     }
 
-    /// Format the declined indexers of the deployment being selected for, for the HTTP request.
-    ///
-    /// IISA reads only that deployment's entry, so the others are left out: sending them grew the
-    /// request with every deployment any indexer had recently declined. Returns `None` when the
-    /// entry is missing or empty, to skip serialization.
+    /// The declined indexers of the deployment being selected for. IISA reads only that entry, and
+    /// sending every deployment's grew the request with each recent decline. `None` when the entry
+    /// is missing or empty, to skip serialization.
     fn format_declined_indexers(
         deployment_id: DeploymentId,
         context: &SelectionContext,
