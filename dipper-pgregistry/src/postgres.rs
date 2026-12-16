@@ -19,6 +19,7 @@ pub struct NewAgreementParams {
     pub indexer_id: IndexerId,
     pub indexer_url: Url,
     pub terms: crate::IndexingAgreementTerms,
+    /// EIP-712 terms hash for the protocol-managed cancel path.
     pub terms_version_hash: Option<Vec<u8>>,
 }
 
@@ -98,7 +99,8 @@ pub struct ChainListenerStateRow {
 }
 
 /// An on-chain change to an agreement the chain listener set aside after it kept failing to apply:
-/// the agreement, and the block the change was seen at.
+/// the agreement, and the block the change was seen at, as a state read from before it predates
+/// the change.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SetAsideChange {
     pub agreement_id: IndexingAgreementId,

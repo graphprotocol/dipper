@@ -2696,7 +2696,6 @@ dependencies = [
  "dipper-pgregistry",
  "dipper-producer",
  "dipper-rpc",
- "fake",
  "futures-lite",
  "graph-networks-registry 0.7.0",
  "hyper-util",
