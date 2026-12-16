@@ -160,9 +160,8 @@ struct Streaming {
     producer: Reconnecting<KafkaProducer>,
     /// Bounded channel for the best-effort diagnostic tier.
     queue: mpsc::Sender<QueuedSubgraphIndexingAgreementEvent>,
-    /// Cumulative diagnostic events dropped (queue full, or the broker was
-    /// disconnected). Surfaced in the warn logs since there is no metrics stack.
-    dropped: Arc<AtomicU64>,
+    /// Diagnostic events dropped so far, shown in the warn logs and counted in the metric.
+    dropped: Dropped,
     /// Signals the drain task to flush what is buffered and exit (used by `flush`
     /// on shutdown). `notify_one` stores a permit, so the signal is not lost if
     /// the drain task is mid-send when it fires.
@@ -181,7 +180,7 @@ impl SubgraphIndexingAgreementsEventsEmitter {
     /// unreachable and connecting again when sends keep failing, so this never blocks and never
     /// stays disabled after a broker outage or a change of brokers.
     pub fn enabled(config: KafkaConfig, capacity: usize) -> Self {
-        let dropped = Arc::new(AtomicU64::new(0));
+        let dropped = Dropped::default();
         let shutdown = Arc::new(Notify::new());
         let (tx, mut rx) = mpsc::channel::<QueuedSubgraphIndexingAgreementEvent>(capacity);
 
@@ -223,8 +222,7 @@ impl SubgraphIndexingAgreementsEventsEmitter {
                                             dropped_now += 1;
                                         }
                                         let total =
-                                            dropped.fetch_add(dropped_now, Ordering::Relaxed)
-                                                + dropped_now;
+                                            dropped.add(dropped_now, DropReason::Shutdown);
                                         tracing::warn!(
                                             dropped_now,
                                             dropped_total = total,
@@ -263,11 +261,11 @@ impl SubgraphIndexingAgreementsEventsEmitter {
     /// which must not wait for a connect.
     async fn drain_one(
         producer: &Reconnecting<KafkaProducer>,
-        dropped: &AtomicU64,
+        dropped: &Dropped,
         event: QueuedSubgraphIndexingAgreementEvent,
     ) {
         let Some(handle) = producer.current() else {
-            let total = dropped.fetch_add(1, Ordering::Relaxed) + 1;
+            let total = dropped.add(1, DropReason::Shutdown);
             tracing::warn!(
                 dropped_total = total,
                 "event broker not connected; dropping diagnostic event"
@@ -433,12 +431,13 @@ impl SubgraphIndexingAgreementsEventsEmitter {
 
         let event_type = event.payload.event_type();
         if let Err(err) = streaming.queue.try_send(event) {
-            let total = streaming.dropped.fetch_add(1, Ordering::Relaxed) + 1;
-            let (reason, label) = match err {
-                mpsc::error::TrySendError::Full(_) => ("event queue full", "queue_full"),
-                mpsc::error::TrySendError::Closed(_) => ("event queue closed", "queue_closed"),
+            let (reason, drop_reason) = match err {
+                mpsc::error::TrySendError::Full(_) => ("event queue full", DropReason::QueueFull),
+                mpsc::error::TrySendError::Closed(_) => {
+                    ("event queue closed", DropReason::QueueClosed)
+                }
             };
-            metrics::counter!(crate::METRIC_KAFKA_EVENTS_DROPPED, "reason" => label).increment(1);
+            let total = streaming.dropped.add(1, drop_reason);
             tracing::warn!(
                 event_type = %event_type,
                 dropped_total = total,
@@ -544,6 +543,40 @@ impl SubgraphIndexingAgreementsEventsEmitter {
             the_graph_network: metadata.the_graph_network.to_string(),
             payload: Some(payload),
         }
+    }
+}
+
+/// Why a diagnostic event was dropped before it was sent, the `reason` label of
+/// [`crate::METRIC_KAFKA_EVENTS_DROPPED`].
+#[derive(Debug, Clone, Copy)]
+enum DropReason {
+    QueueFull,
+    QueueClosed,
+    /// Dipper shut down while the brokers could not be reached.
+    Shutdown,
+}
+
+impl DropReason {
+    fn label(self) -> &'static str {
+        match self {
+            Self::QueueFull => "queue_full",
+            Self::QueueClosed => "queue_closed",
+            Self::Shutdown => "shutdown",
+        }
+    }
+}
+
+/// Diagnostic events dropped before they were sent. [`Self::add`] is the only way to count one,
+/// and it records the metric too, so the total in the logs and the metric can't disagree.
+#[derive(Clone, Default)]
+struct Dropped(Arc<AtomicU64>);
+
+impl Dropped {
+    /// Counts `count` more dropped events and returns the total so far.
+    fn add(&self, count: u64, reason: DropReason) -> u64 {
+        metrics::counter!(crate::METRIC_KAFKA_EVENTS_DROPPED, "reason" => reason.label())
+            .increment(count);
+        self.0.fetch_add(count, Ordering::Relaxed) + count
     }
 }
 
@@ -822,6 +855,63 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(2), emitter.flush())
             .await
             .expect("flush must not wait for a broker that never connects");
+    }
+
+    /// A local metrics recorder for 1 test, and the handle that renders what it recorded. The
+    /// emitter's tasks run on the test's thread, so they record into it too.
+    fn local_metrics() -> (
+        metrics_exporter_prometheus::PrometheusRecorder,
+        metrics_exporter_prometheus::PrometheusHandle,
+    ) {
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let handle = recorder.handle();
+        (recorder, handle)
+    }
+
+    #[tokio::test]
+    async fn events_dropped_at_shutdown_are_counted_in_the_metric() {
+        let (recorder, handle) = local_metrics();
+        let _local = metrics::set_default_local_recorder(&recorder);
+        let emitter = SubgraphIndexingAgreementsEventsEmitter::enabled(never_connects_config(), 8);
+
+        for _ in 0..3 {
+            emitter.produce_subgraph_indexing_agreement_request_received(
+                deployment_id(),
+                CHAIN_ID,
+                proto::SubgraphIndexingAgreementRequestReceived::default(),
+            );
+        }
+        emitter.flush().await;
+
+        let rendered = handle.render();
+        assert!(
+            rendered.contains(r#"dipper_kafka_events_dropped_total{reason="shutdown"} 3"#),
+            "{rendered}"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_event_flushed_with_no_broker_connected_is_counted_in_the_metric() {
+        let (recorder, handle) = local_metrics();
+        let _local = metrics::set_default_local_recorder(&recorder);
+        let producer = Reconnecting::spawn("test", Duration::from_secs(30), || async {
+            KafkaProducer::new(&never_connects_config()).await
+        });
+        let dropped = Dropped::default();
+        let event = QueuedSubgraphIndexingAgreementEvent {
+            metadata: metadata(),
+            payload: EventPayload::RequestReceived(
+                proto::SubgraphIndexingAgreementRequestReceived::default(),
+            ),
+        };
+
+        SubgraphIndexingAgreementsEventsEmitter::drain_one(&producer, &dropped, event).await;
+
+        let rendered = handle.render();
+        assert!(
+            rendered.contains(r#"dipper_kafka_events_dropped_total{reason="shutdown"} 1"#),
+            "{rendered}"
+        );
     }
 
     /// Stands in for the producer, numbered by the connect attempt that made it.

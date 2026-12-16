@@ -2651,6 +2651,7 @@ dependencies = [
  "dipper-core",
  "fs-err",
  "metrics",
+ "metrics-exporter-prometheus",
  "prost 0.14.4",
  "prost-build",
  "rskafka",
