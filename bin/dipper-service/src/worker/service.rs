@@ -193,10 +193,6 @@ impl WarnPacer {
 /// Waits for a stop, a notification or the poll interval. A listener error drops the listener and
 /// the loop polls instead, as pop never needs it. Dropping the losing branch is safe: sqlx keeps a
 /// half-read message on the connection, and a lost notification costs at most 1 poll period.
-#[expect(
-    clippy::cognitive_complexity,
-    reason = "predates this lint; fix when next touched"
-)]
 async fn await_next_tick<N: JobNotifications>(
     stop_rx: &mut watch::Receiver<bool>,
     listener: &mut Option<N>,
@@ -328,10 +324,6 @@ impl<N: JobNotifications> Subscription<N> {
 
     /// Re-opens the subscription. A failure here keeps us in poll-only mode,
     /// which processes every job just as reliably, only later.
-    #[expect(
-        clippy::cognitive_complexity,
-        reason = "predates this lint; fix when next touched"
-    )]
     async fn resubscribe<Q: Queue<Message, Listener = N>>(&mut self, queue: &Q) {
         match queue.subscribe().await {
             Ok(l) => {
@@ -1329,7 +1321,7 @@ mod tests {
             }
             Ok(self
                 .ready
-                .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+                .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
                 .ok())
         }
     }

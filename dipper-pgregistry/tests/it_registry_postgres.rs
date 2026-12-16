@@ -670,6 +670,41 @@ async fn register_new_and_get_indexing_agreement_by_id() {
     );
 }
 
+/// An agreement stored with a status this release doesn't know, as a newer release could store,
+/// reads as Unknown by id and in a batch, rather than failing the read for every row in it.
+#[tokio::test]
+async fn indexing_agreement_with_an_unknown_status_reads_as_unknown() {
+    //* Given
+    let (db, _temp_db) = temp_registry_db().await;
+    run_fixture(&db, include_str!("fixtures/0002_indexing_agreements.sql"))
+        .await
+        .expect("Failed to run fixture");
+    let registry = PgRegistry::new(db);
+    let agreement_id = |n: u8| {
+        let mut bytes = [0; 16];
+        bytes[15] = n;
+        IndexingAgreementId::from_bytes(bytes)
+    };
+    // Indexing agreement #7 is stored with status 666; #1 with a status this release knows.
+    let (unknown, known) = (agreement_id(7), agreement_id(1));
+
+    //* When
+    let by_id = registry
+        .get_indexing_agreement_by_id(&unknown)
+        .await
+        .expect("the read by id succeeds");
+    let batch = registry
+        .get_indexing_agreements_by_ids(&[unknown, known])
+        .await
+        .expect("the batch read succeeds");
+
+    //* Then
+    let by_id = by_id.expect("the agreement is there");
+    assert_eq!(by_id.status, IndexingAgreementStatus::Unknown);
+    assert_eq!(batch[&unknown].status, IndexingAgreementStatus::Unknown);
+    assert!(batch.contains_key(&known));
+}
+
 #[tokio::test]
 async fn get_indexing_agreements_by_indexing_request_id() {
     //* Given
