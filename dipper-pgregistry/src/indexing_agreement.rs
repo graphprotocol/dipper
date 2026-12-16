@@ -159,8 +159,8 @@ pub struct IndexingAgreement {
     PartialOrd,
     Hash,
     Default,
-    sqlx::Type,
     num_derive::FromPrimitive,
+    num_derive::ToPrimitive,
 )]
 #[repr(i32)]
 pub enum Status {
