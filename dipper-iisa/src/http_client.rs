@@ -181,6 +181,38 @@ async fn rejection(endpoint: &str, response: reqwest::Response) -> SelectionErro
     SelectionError::IisaRejected { status, body }
 }
 
+/// What came of 1 attempt at an IISA request.
+enum Attempt {
+    /// An answer to return as it is: a success, or a failure a retry can't fix.
+    Done(Result<reqwest::Response, SelectionError>),
+    /// A failure a retry may fix, described for the log.
+    Failed(String),
+}
+
+/// Sends `request` once to IISA's `endpoint` and sorts the outcome for [`HttpIisaClient`]'s
+/// retry loop.
+async fn send_once(endpoint: &'static str, request: reqwest::RequestBuilder) -> Attempt {
+    match request.send().await {
+        Ok(response) if response.status().is_success() => Attempt::Done(Ok(response)),
+        Ok(response) if is_retryable_status(response.status()) => {
+            Attempt::Failed(format!("HTTP status {}", response.status()))
+        }
+        Ok(response) => Attempt::Done(Err(rejection(endpoint, response).await)),
+        Err(e) if is_retryable_error(&e) => {
+            Attempt::Failed(format!("{:#}", anyhow::Error::from(e)))
+        }
+        Err(e) => {
+            let e = anyhow::Error::from(e);
+            tracing::error!(
+                endpoint,
+                error = %format_args!("{e:#}"),
+                "IISA request failed with an error a retry can't fix"
+            );
+            Attempt::Done(Err(SelectionError::Error(e)))
+        }
+    }
+}
+
 /// Retry delay with exponential backoff from 100ms, capped at 5s. Jitter of +/- 25% keeps many
 /// clients from retrying at the same moment.
 fn calculate_retry_delay(attempt: u32) -> Duration {
@@ -305,22 +337,9 @@ impl HttpIisaClient {
     ) -> Result<reqwest::Response, SelectionError> {
         let attempts = self.config.max_retries.saturating_add(1);
         for attempt in 1..=attempts {
-            let failure = match build().send().await {
-                Ok(response) if response.status().is_success() => return Ok(response),
-                Ok(response) if is_retryable_status(response.status()) => {
-                    format!("HTTP status {}", response.status())
-                }
-                Ok(response) => return Err(rejection(endpoint, response).await),
-                Err(e) if is_retryable_error(&e) => format!("{:#}", anyhow::Error::from(e)),
-                Err(e) => {
-                    let e = anyhow::Error::from(e);
-                    tracing::error!(
-                        endpoint,
-                        error = %format_args!("{e:#}"),
-                        "IISA request failed with an error a retry can't fix"
-                    );
-                    return Err(SelectionError::Error(e));
-                }
+            let failure = match send_once(endpoint, build()).await {
+                Attempt::Done(result) => return result,
+                Attempt::Failed(failure) => failure,
             };
             if attempt == attempts {
                 tracing::error!(
@@ -363,8 +382,8 @@ impl HttpIisaClient {
     }
 
     /// Pending agreements for the HTTP request, as 1 entry under the deployment being selected for.
-    /// IISA pools every entry into 1 set it won't pick, so each indexer is sent once rather than once
-    /// per deployment, which grew the request with dipper's workload. `None` when empty.
+    /// IISA pools every entry into 1 set it won't pick, so each indexer goes once, not once per
+    /// deployment, which grew the request with dipper's workload. `None` when empty.
     fn format_pending_agreements(
         deployment_id: DeploymentId,
         context: &SelectionContext,
