@@ -1,7 +1,6 @@
-//! Expires `Created` agreements whose RCA deadline has passed on-chain.
-//!
-//! Compares deadlines against the chain_listener's block timestamp, not wall
-//! clock time. Stays dormant when no chain time is available.
+//! Expires `Created` agreements whose RCA deadline has passed on-chain, judged by the chain
+//! listener's saved block time rather than the wall clock. Stays dormant when no chain time is
+//! available.
 
 use std::{future::Future, time::Duration};
 
@@ -89,8 +88,12 @@ where
         const DB_UPDATE_TIMEOUT: Duration = Duration::from_secs(10);
         const QUEUE_PUSH_TIMEOUT: Duration = Duration::from_secs(10);
         const DORMANT_WARN_CYCLES: u32 = 10;
+        // Further behind the wall clock than the chain listener's 10-minute hold, which alerts on
+        // its own, the saved time means offers past their deadline have stopped expiring.
+        const STALE_CLOCK_ALERT_AFTER: Duration = Duration::from_secs(15 * 60);
 
         let mut dormant_cycles: u32 = 0;
+        let mut clock_stale = false;
 
         loop {
             tokio::select! {
@@ -100,7 +103,8 @@ where
 
             tracing::debug!("starting expiration scan");
 
-            // Fetch chain time from chain_listener state
+            // The chain listener's saved time: every change up to it is saved, or set aside and
+            // skipped by the expiry query, so an accept read but not saved can't expire its offer.
             let chain_ts = match chain_id {
                 None => None,
                 Some(cid) => match registry.get_chain_listener_state(cid).await {
@@ -126,13 +130,31 @@ where
 
             dormant_cycles = 0;
 
-            // Hold expiration back by the configured grace period: only agreements
-            // whose deadline is at least `grace` seconds behind chain time are
-            // considered expired. This lets the chain_listener sync a
-            // within-deadline on-chain accept (flipping the row to
-            // `AcceptedOnChain`) before we mark it `Expired`, so a lagging local
-            // row can't produce a premature `expired` that contradicts a later
-            // `accepted`.
+            let behind_secs = dipper_core::time::now_secs().saturating_sub(chain_ts);
+            let stale = behind_secs > STALE_CLOCK_ALERT_AFTER.as_secs();
+            if stale && !clock_stale {
+                tracing::error!(
+                    event = "expiration_clock_stale",
+                    behind_secs,
+                    "Chain listener's saved time has fallen behind, so offers past their deadline \
+                     aren't expiring; it moves only once every change before it is saved"
+                );
+            } else if stale {
+                tracing::warn!(
+                    behind_secs,
+                    "Chain listener's saved time is still behind; offers aren't expiring"
+                );
+            } else if clock_stale {
+                tracing::info!(
+                    behind_secs,
+                    "Chain listener's saved time caught up; offers expire again"
+                );
+            }
+            clock_stale = stale;
+
+            // Expire only agreements whose deadline is at least `grace` behind chain time, so an
+            // accept made by the deadline has that long to flip the row to `AcceptedOnChain` before
+            // an `expired` could contradict it.
             let expiry_threshold = chain_ts.saturating_sub(config.grace.as_secs());
 
             // Query expired agreements using chain time (with timeout)
@@ -193,11 +215,9 @@ where
                             "agreement state transition"
                         );
 
-                        // The `request.expired` event is NOT emitted here. The row
-                        // is now `Expired`; `sweep_pending_expired_events` on the
-                        // chain_listener tick announces it durably -- and skips any
-                        // row recovered to `AcceptedOnChain` in the meantime, so a
-                        // premature expiry never contradicts a later `accepted`.
+                        // `request.expired` isn't emitted here: the chain listener's sweep
+                        // announces it from the row, skipping any recovered to `AcceptedOnChain`
+                        // since, so an early expiry never contradicts a later accept.
 
                         // Clean up pending cancellations: the replacement expired
                         // before on-chain acceptance, so old agreements stay active.
@@ -638,10 +658,9 @@ mod tests {
 
     #[tokio::test]
     async fn test_marks_expired_agreement_once() {
-        // The expiration service marks the agreement `Expired`; the chain_listener
-        // sweep emits `request.expired` from the row. Assert the mark happened
-        // exactly once. (The `request_proposed_at`/`request_expired_at` derivation
-        // moved to `PendingExpiredEvent::from_row` and is covered there.)
+        // The service marks the agreement `Expired` exactly once. The chain listener's sweep
+        // emits `request.expired` from the row, and `PendingExpiredEvent::from_row` covers how
+        // its times are derived.
         const CHAIN_TS: u64 = 1_700_000_000;
         let deployment: DeploymentId = "QmTXzATwNfgGVukV1fX2T6xw9f6LAYRVWpsdXyRWzUR2H9"
             .parse()
@@ -692,6 +711,52 @@ mod tests {
             vec![agr_id],
             "exactly one agreement marked Expired"
         );
+    }
+
+    /// A saved chain time far behind the wall clock means offers have stopped expiring, so it
+    /// raises 1 tagged error for an alert, not 1 per scan.
+    #[tokio::test]
+    async fn test_alerts_once_while_the_chain_time_is_stale() {
+        let stale = scans_logged(1_700_000_000).await;
+        assert_eq!(
+            stale.matches("expiration_clock_stale").count(),
+            1,
+            "{stale}"
+        );
+
+        let current = scans_logged(dipper_core::time::now_secs()).await;
+        assert!(!current.contains("expiration_clock_stale"), "{current}");
+    }
+
+    /// The log of a few scans with the chain listener's saved time at `chain_ts`.
+    async fn scans_logged(chain_ts: u64) -> String {
+        let registry = MockExpirationRegistry::new();
+        registry.set_chain_state(Some(ChainListenerState {
+            _chain_id: 1337,
+            last_processed_block: 500,
+            last_processed_id: None,
+            last_processed_block_timestamp: Some(chain_ts),
+        }));
+        let (handle, service) = new(Ctx {
+            registry,
+            worker_queue: MockWorkerQueue,
+            config: ExpirationConfig {
+                enabled: true,
+                interval: Duration::from_millis(10),
+                batch_size: 100,
+                grace: Duration::from_secs(0),
+            },
+            chain_id: Some(1337),
+        });
+        crate::test_support::logged(async {
+            let stop = async {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                handle.stop().await;
+            };
+            let (served, ()) = tokio::join!(service, stop);
+            served.expect("the service stops cleanly");
+        })
+        .await
     }
 
     #[tokio::test]

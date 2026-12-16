@@ -176,6 +176,9 @@ pub struct ChangedAgreementsResult {
     /// (caller's `cursor > previous` guard turns that into "don't advance"
     /// rather than "reset to genesis").
     pub cursor: Cursor,
+    /// Whether the page holds every change up to `latest_block`: false when the page cap was hit
+    /// or a malformed entity was dropped, as changes up to that block are still to be read then.
+    pub reaches_head: bool,
 }
 
 /// What a read of agreements by id found.
@@ -640,6 +643,9 @@ impl ChainEventSource for SubgraphEventSource {
             return Err(err);
         }
 
+        let reaches_head = unlocatable_failures == 0
+            && earliest_failure.is_none()
+            && response.indexing_agreements.len() < SUBGRAPH_PAGE_SIZE;
         let cursor = if unlocatable_failures > 0 {
             // Failure with no parseable position — hold at the input cursor.
             since.clone()
@@ -688,6 +694,7 @@ impl ChainEventSource for SubgraphEventSource {
             latest_block,
             latest_block_timestamp: response.meta.block.timestamp,
             cursor,
+            reaches_head,
         })
     }
 
@@ -1108,18 +1115,16 @@ pub mod mock {
                 Cursor::at_block(latest_block.saturating_add(1))
             };
 
-            let cursor = self
-                .cursor_override
-                .lock()
-                .unwrap()
-                .clone()
-                .unwrap_or(derived_cursor);
+            let cursor_override = self.cursor_override.lock().unwrap().clone();
+            let reaches_head = !truncated_at_cap && cursor_override.is_none();
+            let cursor = cursor_override.unwrap_or(derived_cursor);
 
             Ok(ChangedAgreementsResult {
                 snapshots,
                 latest_block,
                 latest_block_timestamp,
                 cursor,
+                reaches_head,
             })
         }
 
@@ -1492,6 +1497,47 @@ mod tests {
                 "_meta": { "block": { "number": block } },
             }
         }))
+    }
+
+    /// Whether the subgraph source takes a page of `entities` as reaching the latest block.
+    async fn page_reaches_head(entities: Vec<serde_json::Value>) -> bool {
+        let server = wiremock::MockServer::start().await;
+        expect_single_query(&server, agreements_response(entities)).await;
+        event_source_for(&server)
+            .get_changed_agreements(&Cursor::genesis(), None)
+            .await
+            .expect("the page is read")
+            .reaches_head
+    }
+
+    /// A page reaches the latest block only when it holds every change up to it: not when it's
+    /// full, as more may follow, nor when a malformed entity was dropped from it.
+    #[tokio::test]
+    async fn test_get_changed_agreements_reaches_the_head_only_with_every_change_read() {
+        let entity = |n: u16| {
+            let mut id = [0; 16];
+            id[14..].copy_from_slice(&n.to_be_bytes());
+            entity_json(IndexingAgreementId::from_bytes(id))
+        };
+        let full_page = u16::try_from(SUBGRAPH_PAGE_SIZE).expect("a page fits in u16");
+        let mut malformed = entity(2);
+        malformed["state"] = serde_json::json!("Garbage");
+        let mut unlocatable = malformed.clone();
+        unlocatable["lastStateChangeBlock"] = serde_json::json!("not-a-number");
+
+        assert!(page_reaches_head(vec![entity(1)]).await, "a short page");
+        assert!(
+            !page_reaches_head((1..=full_page).map(entity).collect()).await,
+            "a full page"
+        );
+        assert!(
+            !page_reaches_head(vec![entity(1), malformed]).await,
+            "a malformed entity at a known block"
+        );
+        assert!(
+            !page_reaches_head(vec![entity(1), unlocatable]).await,
+            "a malformed entity at no known block"
+        );
     }
 
     /// Reading agreements by id asks for those ids of the payer and the block it is answered at,
