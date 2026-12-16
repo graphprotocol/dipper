@@ -46,7 +46,7 @@ where
     let agreements = registry
         .get_indexing_agreements_by_deployment_id(deployment_id)
         .await
-        .map_err(|err| JobError::Fatal(err.into()))?;
+        .map_err(JobError::registry)?;
     let existing_indexers = agreements
         .iter()
         .filter(|a| is_active_agreement(&a.status))
@@ -57,7 +57,7 @@ where
     let pending_agreements = registry
         .get_pending_agreement_indexers_by_deployment(&existing_indexers)
         .await
-        .map_err(|err| JobError::Fatal(err.into()))?;
+        .map_err(JobError::registry)?;
 
     // Get indexers that declined within their respective lookback periods
     let mut declined_indexers = registry
@@ -68,14 +68,14 @@ where
             uncertain_rejection_lookback_days,
         )
         .await
-        .map_err(|err| JobError::Fatal(err.into()))?;
+        .map_err(JobError::registry)?;
     exclude_cancelling_indexers(&mut declined_indexers, *deployment_id, &agreements);
 
     // Get denied indexers that should be excluded from selection
     let indexer_denylist = registry
         .get_indexer_denylist()
         .await
-        .map_err(|err| JobError::Fatal(err.into()))?;
+        .map_err(JobError::registry)?;
 
     // Recently-unresponsive indexers for this chain, deduped against the base denylist.
     // Returned to the caller (not merged here) so the per-chain breaker can apply this
@@ -84,7 +84,7 @@ where
     let unresponsive_indexers: Vec<IndexerId> = registry
         .get_unresponsive_indexers(unresponsive_indexer_lookback_days, deployment_chain_id)
         .await
-        .map_err(|err| JobError::Fatal(err.into()))?
+        .map_err(JobError::registry)?
         .into_iter()
         .filter(|id| !already_denied.contains(id))
         .collect();
@@ -94,7 +94,7 @@ where
     let withheld = registry
         .get_indexers_to_withhold_offers_from(non_accepting_test_interval_minutes)
         .await
-        .map_err(|err| JobError::Fatal(err.into()))?;
+        .map_err(JobError::registry)?;
     let withheld: Vec<IndexerId> = withheld_unless_dipper_fault(withheld)
         .into_iter()
         .filter(|id| !already_denied.contains(id))
@@ -113,7 +113,7 @@ where
     let untrusting = registry
         .get_indexers_benched_for_not_trusting_dipper()
         .await
-        .map_err(|err| JobError::Fatal(err.into()))?;
+        .map_err(JobError::registry)?;
     hold_back_new_offers(
         &mut declined_indexers,
         *deployment_id,
@@ -127,7 +127,7 @@ where
     let busy = registry
         .get_indexers_benched_for_being_busy()
         .await
-        .map_err(|err| JobError::Fatal(err.into()))?;
+        .map_err(JobError::registry)?;
     hold_back_new_offers(
         &mut declined_indexers,
         *deployment_id,
@@ -167,7 +167,7 @@ where
     let rates = registry
         .get_agreement_fee_rates()
         .await
-        .map_err(|err| JobError::Fatal(err.into()))?;
+        .map_err(JobError::registry)?;
 
     let claims = entity_count_cache.read().await;
     let (optimistic_dips_fees, priced) = sum_fee_rates(&rates, &claims);

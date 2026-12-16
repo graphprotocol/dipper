@@ -209,7 +209,7 @@ async fn next_step<R: AgreementRegistry>(
     let agreement = registry
         .get_indexing_agreement_by_id(agreement_id)
         .await
-        .map_err(|err| JobError::Fatal(err.into()))?;
+        .map_err(JobError::registry)?;
     Ok(match agreement {
         None => {
             tracing::error!(
@@ -335,6 +335,8 @@ mod tests {
         agreement: SharedAgreement,
         /// When set, every read after the first fails.
         later_reads_fail: bool,
+        /// When set, every read fails as if the database were down.
+        reads_fail: bool,
         reads: AtomicU32,
     }
 
@@ -344,6 +346,11 @@ mod tests {
             &self,
             _id: &IndexingAgreementId,
         ) -> crate::registry::Result<Option<IndexingAgreement>> {
+            if self.reads_fail {
+                return Err(crate::registry::Error::BackendError(
+                    dipper_pgregistry::Error::DbError(sqlx::Error::PoolTimedOut),
+                ));
+            }
             if self.reads.fetch_add(1, Ordering::SeqCst) > 0 && self.later_reads_fail {
                 return Err(crate::registry::Error::NoRecordsUpdated);
             }
@@ -510,6 +517,7 @@ mod tests {
             registry: MockRegistry {
                 agreement: Arc::new(Mutex::new(Some(agreement))),
                 later_reads_fail: false,
+                reads_fail: false,
                 reads: AtomicU32::new(0),
             },
             chain_client: MockChainClient {
@@ -525,6 +533,20 @@ mod tests {
 
     fn test_agreement_conf() -> crate::config::IndexingAgreementConfig {
         crate::config::IndexingAgreementConfig::for_tests()
+    }
+
+    /// A failed read of the agreement, before any offer is sent, is retried later rather than
+    /// dropping the job, since the database may answer next time.
+    #[tokio::test]
+    async fn a_failed_read_before_offering_is_retried_not_dropped() {
+        let agreement = make_test_agreement();
+        let message = make_message(agreement.id);
+        let mut ctx = ctx_with(agreement, None);
+        ctx.registry.reads_fail = true;
+
+        let result = handle(ctx, &message).await;
+
+        assert!(matches!(result, Err(JobError::Retryable(..))), "{result:?}");
     }
 
     #[tokio::test]

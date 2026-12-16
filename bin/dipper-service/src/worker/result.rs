@@ -36,6 +36,9 @@ pub fn retries_within_window(window: Duration, base_delay: Duration) -> u32 {
     MAX_RETRIES_PER_WINDOW
 }
 
+/// Base delay before a job runs again after a database call failed.
+const REGISTRY_RETRY_BASE_DELAY: Duration = Duration::from_secs(5);
+
 /// The error type for job processing.
 #[derive(Debug, thiserror::Error)]
 pub enum JobError {
@@ -58,9 +61,45 @@ pub enum JobError {
     Fatal(#[source] anyhow::Error),
 }
 
+impl JobError {
+    /// The job error for a failed registry call: run the job again later when the database may
+    /// answer then, or drop it when a retry can't help.
+    pub fn registry(err: crate::registry::Error) -> Self {
+        use crate::registry::Error;
+        match err {
+            Error::BackendError(_) => Self::Retryable(err.into(), REGISTRY_RETRY_BASE_DELAY),
+            Error::NoRecordsUpdated | Error::TooLarge { .. } | Error::Unreadable(_) => {
+                Self::Fatal(err.into())
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_registry_error_is_retried_only_when_the_database_may_answer_later() {
+        let down = crate::registry::Error::BackendError(dipper_pgregistry::Error::DbError(
+            sqlx::Error::PoolTimedOut,
+        ));
+        assert!(matches!(
+            JobError::registry(down),
+            JobError::Retryable(_, REGISTRY_RETRY_BASE_DELAY)
+        ));
+
+        for permanent in [
+            crate::registry::Error::NoRecordsUpdated,
+            crate::registry::Error::TooLarge {
+                field: "num_candidates",
+                value: usize::MAX,
+            },
+            crate::registry::Error::Unreadable(anyhow::anyhow!("unknown status")),
+        ] {
+            assert!(matches!(JobError::registry(permanent), JobError::Fatal(_)));
+        }
+    }
 
     #[test]
     fn test_backoff_exponential_phase() {

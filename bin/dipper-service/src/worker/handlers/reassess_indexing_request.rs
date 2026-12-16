@@ -138,7 +138,7 @@ where
         .registry
         .get_indexing_request_by_id(indexing_request_id)
         .await
-        .map_err(|err| JobError::Fatal(err.into()))?
+        .map_err(JobError::registry)?
     {
         Some(request) if request.status == IndexingRequestStatus::Open => request.num_candidates,
         Some(_) => 0,
@@ -158,7 +158,7 @@ where
         .registry
         .get_active_indexing_agreements_by_indexing_request_id(indexing_request_id)
         .await
-        .map_err(|err| JobError::Fatal(err.into()))?;
+        .map_err(JobError::registry)?;
 
     let current_ids: HashSet<IndexerId> = active_agreements
         .iter()
@@ -172,7 +172,7 @@ where
         .registry
         .get_abandoned_indexers_holding_slots(indexing_request_id)
         .await
-        .map_err(|err| JobError::Fatal(err.into()))?
+        .map_err(JobError::registry)?
         .into_iter()
         .collect();
 
@@ -182,7 +182,7 @@ where
         .registry
         .count_created_agreements_by_indexer()
         .await
-        .map_err(|err| JobError::Fatal(err.into()))?;
+        .map_err(JobError::registry)?;
     let global_cap = ctx.agreement_conf.max_in_flight_offers_total();
 
     // When the in-flight window is known-full a top-up can't proceed, so defer
@@ -1196,6 +1196,10 @@ mod lifecycle_event_tests {
         pending_cancellations: HashMap<IndexingAgreementId, Vec<IndexingAgreementId>>,
         /// When true, reading an offer's pending cancellations fails.
         pending_lookup_fails: bool,
+        /// When true, reading the request fails as if the database were down.
+        request_read_fails: bool,
+        /// When true, reading the denylist fails as if the database were down.
+        denylist_read_fails: bool,
     }
 
     #[async_trait]
@@ -1221,6 +1225,11 @@ mod lifecycle_event_tests {
             &self,
             id: &IndexingRequestId,
         ) -> RegistryResult<Option<IndexingRequest>> {
+            if self.request_read_fails {
+                return Err(crate::registry::Error::BackendError(
+                    dipper_pgregistry::Error::DbError(sqlx::Error::PoolTimedOut),
+                ));
+            }
             Ok(self.request.clone().filter(|request| request.id == *id))
         }
         async fn get_indexing_requests_by_deployment_id(
@@ -1374,6 +1383,11 @@ mod lifecycle_event_tests {
     impl IndexerDenylistRegistry for MockRegistry {
         // gather_selection_context: empty denylist.
         async fn get_indexer_denylist(&self) -> RegistryResult<Vec<IndexerId>> {
+            if self.denylist_read_fails {
+                return Err(crate::registry::Error::BackendError(
+                    dipper_pgregistry::Error::DbError(sqlx::Error::PoolTimedOut),
+                ));
+            }
             Ok(Vec::new())
         }
     }
@@ -1613,6 +1627,24 @@ mod lifecycle_event_tests {
             snapshot,
         );
         (ctx, queue)
+    }
+
+    /// A database read that fails, of the request or of what selection needs, is retried later
+    /// rather than dropping the job, since the database may answer next time.
+    #[tokio::test]
+    async fn a_failed_database_read_is_retried_not_dropped() {
+        for fail in [
+            (|registry: &mut MockRegistry| registry.request_read_fails = true) as fn(&mut _),
+            |registry: &mut MockRegistry| registry.denylist_read_fails = true,
+        ] {
+            let (mut ctx, queue) = ctx_picking(indexer_id(0x82));
+            fail(&mut ctx.registry);
+
+            let result = run(ctx, 1).await;
+
+            assert!(matches!(result, Err(JobError::Retryable(..))), "{result:?}");
+            assert!(queue.proposals.lock().unwrap().is_empty());
+        }
     }
 
     /// A job queued while its request wanted indexers but run after the request was cancelled

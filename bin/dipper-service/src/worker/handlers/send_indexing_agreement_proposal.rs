@@ -82,7 +82,7 @@ where
         .registry
         .get_indexing_agreement_by_id(agreement_id)
         .await
-        .map_err(|err| JobError::Fatal(err.into()))?
+        .map_err(JobError::registry)?
     {
         None => {
             tracing::error!(
@@ -435,6 +435,8 @@ mod tests {
 
     #[derive(Default)]
     struct MockRegistryState {
+        /// When true, reading the agreement fails as if the database were down.
+        agreement_read_fails: bool,
         agreement: Option<IndexingAgreement>,
         request: Option<IndexingRequest>,
         marked_rejected: Vec<(IndexingAgreementId, Option<String>)>,
@@ -458,7 +460,13 @@ mod tests {
             &self,
             _id: &IndexingAgreementId,
         ) -> crate::registry::Result<Option<IndexingAgreement>> {
-            Ok(self.state.lock().unwrap().agreement.clone())
+            let state = self.state.lock().unwrap();
+            if state.agreement_read_fails {
+                return Err(crate::registry::Error::BackendError(
+                    dipper_pgregistry::Error::DbError(sqlx::Error::PoolTimedOut),
+                ));
+            }
+            Ok(state.agreement.clone())
         }
 
         async fn get_indexing_agreements_by_deployment_id(
@@ -1057,6 +1065,43 @@ mod tests {
         assert!(state.marked_failed.is_empty());
         assert!(state.marked_rejected.is_empty());
         assert!(queue_state.lock().unwrap().reassess_calls.is_empty());
+    }
+
+    /// A failed read of the agreement, before anything is sent, is retried later rather than
+    /// dropping the job, since the database may answer next time.
+    #[tokio::test]
+    async fn a_failed_read_before_sending_is_retried_not_dropped() {
+        let agreement_id = IndexingAgreementId::from_bytes(rand::random());
+        let request_id = IndexingRequestId::new();
+        let registry_state = Arc::new(Mutex::new(MockRegistryState {
+            agreement_read_fails: true,
+            agreement: Some(make_test_agreement(
+                agreement_id,
+                IndexingAgreementStatus::Created,
+            )),
+            request: Some(make_test_request(request_id)),
+            ..Default::default()
+        }));
+        let queue_state = Arc::new(Mutex::new(MockQueueState::default()));
+        let ctx = Ctx {
+            registry: MockRegistry::new(registry_state.clone()),
+            queue: MockQueue::new(queue_state.clone()),
+            indexer_client: MockIndexerClient::accepting(),
+            new_key_wait: KeyWait::NONE,
+        };
+        let message = Message {
+            indexer_url: "https://indexer.example.com".parse().unwrap(),
+            agreement_id,
+            indexing_request_id: request_id,
+            deployment_id: deployment_id!("QmUzRg2HHMpbgf6Q4VHKNDbtBEJnyp5JWCh2gUX9AV6jXv"),
+            deployment_chain_id: 1,
+        };
+
+        let result = handle(ctx, &message).await;
+
+        assert!(matches!(result, Err(JobError::Retryable(..))), "{result:?}");
+        let state = registry_state.lock().unwrap();
+        assert!(state.marked_rejected.is_empty() && state.marked_failed.is_empty());
     }
 
     #[tokio::test]
