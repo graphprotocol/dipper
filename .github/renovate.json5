@@ -89,8 +89,8 @@
     },
     {
       // Hold reqwest at 0.12: alloy 1, which thegraph-core uses, only takes a 0.12 client. Drop this
-      // rule once thegraph-core moves to alloy 2. The CLI then needs built-in root certificates
-      // passed in, since 0.13 trusts only the system's and the CLI image ships none.
+      // rule once `cargo tree -i reqwest@0.12` stops listing alloy. The CLI then needs built-in root
+      // certificates passed in, since 0.13 trusts only the system's and the CLI image ships none.
       matchManagers: [
         'cargo',
       ],
