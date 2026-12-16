@@ -6503,6 +6503,99 @@ mod tests {
         assert!(hold.is_some(), "the hold lasts until the page is passed");
     }
 
+    /// A subgraph head that stays put warns once at the 5th poll that reads it again and alerts
+    /// once at the 15th. A head of 0 never counts as stalled.
+    #[test]
+    fn a_head_that_stays_put_warns_then_alerts_once_each() {
+        let mut stall = Stall::default();
+        assert_eq!(track_stall(&mut stall, 0), StallChange::Quiet);
+        assert_eq!(track_stall(&mut stall, 0), StallChange::Quiet);
+        assert_eq!(stall.polls, 0, "a head of 0 is not a stall");
+        assert_eq!(track_stall(&mut stall, 100), StallChange::Quiet);
+
+        for poll in 1..=16u32 {
+            let expected = match poll {
+                STALL_WARN_THRESHOLD => StallChange::Warn { polls: poll },
+                STALL_ERROR_THRESHOLD => StallChange::Error { polls: poll },
+                _ => StallChange::Quiet,
+            };
+            assert_eq!(track_stall(&mut stall, 100), expected, "poll {poll}");
+        }
+    }
+
+    /// A head that moves on ends the stall, naming where it stood and for how many polls. A head
+    /// that goes back leaves the count as it is.
+    #[test]
+    fn a_head_that_moves_on_ends_the_stall() {
+        let mut stall = Stall {
+            last_head: 100,
+            polls: 3,
+        };
+        assert_eq!(track_stall(&mut stall, 90), StallChange::Quiet);
+        assert_eq!(
+            stall,
+            Stall {
+                last_head: 90,
+                polls: 3
+            },
+            "a head that goes back"
+        );
+        assert_eq!(
+            track_stall(&mut stall, 120),
+            StallChange::Recovered {
+                previous_head: 90,
+                polls: 3
+            }
+        );
+        assert_eq!(
+            stall,
+            Stall {
+                last_head: 120,
+                polls: 0
+            }
+        );
+        assert_eq!(track_stall(&mut stall, 130), StallChange::Quiet);
+    }
+
+    /// The time saved for expiration only goes up: a subgraph that reads an earlier time, or none,
+    /// leaves the saved time as it is.
+    #[test]
+    fn the_saved_chain_time_never_goes_back() {
+        let now = 1_700_000_000u64;
+        assert_eq!(
+            ratchet_timestamp(Some(now - 60), Some(now), now, 10, false),
+            Some(now)
+        );
+        assert_eq!(
+            ratchet_timestamp(None, Some(now), now, 10, false),
+            Some(now)
+        );
+        assert_eq!(ratchet_timestamp(None, None, now, 10, false), None);
+    }
+
+    /// A later time moves the saved time up, held to the wall clock plus the drift allowed, and so
+    /// is the first time ever read, unless the clock defenses are bypassed.
+    #[test]
+    fn a_later_chain_time_moves_the_saved_time_up_to_the_wall_clock() {
+        let now = 1_700_000_000u64;
+        assert_eq!(
+            ratchet_timestamp(Some(now + 5), Some(now - 60), now, 10, false),
+            Some(now + 5)
+        );
+        assert_eq!(
+            ratchet_timestamp(Some(now + 500), Some(now), now, 10, false),
+            Some(now + 10)
+        );
+        assert_eq!(
+            ratchet_timestamp(Some(now + 500), None, now, 10, false),
+            Some(now + 10)
+        );
+        assert_eq!(
+            ratchet_timestamp(Some(now + 500), None, now, 10, true),
+            Some(now + 500)
+        );
+    }
+
     #[test]
     fn lists_at_most_20_agreement_ids_in_their_0x_form() {
         let ids: Vec<IndexingAgreementId> = (0..25u8)
