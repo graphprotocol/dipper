@@ -417,10 +417,6 @@ fn hex_id(id: &[u8; 16]) -> String {
 
 /// Call `reconcileAgreement` for each ended agreement, so the manager drops it and starts
 /// releasing its escrow. One failure never aborts the rest; a later sweep finds it again.
-#[expect(
-    clippy::cognitive_complexity,
-    reason = "predates this lint; fix when next touched"
-)]
 async fn release_agreements<T>(
     chain_client: &T,
     rx_stop: &mut mpsc::Receiver<()>,
