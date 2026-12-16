@@ -19,7 +19,7 @@ pub struct NewAgreementParams {
     pub indexer_id: IndexerId,
     pub indexer_url: Url,
     pub terms: crate::IndexingAgreementTerms,
-    /// EIP-712 terms hash for the protocol-managed cancel path.
+    /// EIP-712 terms hash for the protocol-managed cancel path. `None` only for pre-migration rows.
     pub terms_version_hash: Option<Vec<u8>>,
 }
 
