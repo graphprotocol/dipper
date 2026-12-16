@@ -129,9 +129,9 @@ impl Client {
         serde_json::from_slice(&body).map_err(|err| Error::Decode(DecodeError(err)))
     }
 
-    /// Read every page of `pages`, giving each entity in turn to `take`. `entities` takes a page's
-    /// entities out of its answer, or fails. The first page that fails fails the whole read, so
-    /// part of the entities is never taken for all of them.
+    /// Read every page of `pages`, giving each entity to `take` as its page arrives. `entities`
+    /// takes a page's entities out of its answer, or fails. A page that fails ends the read with
+    /// its error, after `take` has had every entity of the pages before it.
     pub async fn query_pages<T, R>(
         &self,
         pages: &Pages<'_>,
