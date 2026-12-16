@@ -2410,93 +2410,9 @@ pub struct IndexingAgreementChainPrices {
 }
 
 impl IndexingAgreementConfig {
-    pub fn data_service(&self) -> Address {
-        self.data_service
-    }
-
-    pub fn recurring_collector(&self) -> Address {
-        self.recurring_collector
-    }
-
-    pub fn recurring_agreement_manager(&self) -> Address {
-        self.recurring_agreement_manager
-    }
-
-    pub fn max_agreement_grt_per_30_days(&self) -> f64 {
-        self.max_agreement_grt_per_30_days
-    }
-
-    pub fn max_seconds_per_collection(&self) -> u32 {
-        self.max_seconds_per_collection
-    }
-
-    pub fn min_seconds_per_collection(&self) -> u32 {
-        self.min_seconds_per_collection
-    }
-
-    pub fn duration_seconds(&self) -> u64 {
-        self.duration_seconds
-    }
-
-    pub fn deadline_seconds(&self) -> u64 {
-        self.deadline_seconds
-    }
-
     /// The base-price ceiling for a chain: its own entry, or the fallback when it has none.
     pub fn max_grt_per_30_days_for(&self, chain: &str) -> f64 {
         self.base_price_ceilings.for_chain(chain)
-    }
-
-    pub fn max_grt_per_billion_entities_per_30_days(&self) -> f64 {
-        self.max_grt_per_billion_entities_per_30_days
-    }
-
-    pub fn declined_indexer_lookback_days(&self) -> i32 {
-        self.declined_indexer_lookback_days
-    }
-
-    pub fn price_rejection_lookback_days(&self) -> i32 {
-        self.price_rejection_lookback_days
-    }
-
-    pub fn transient_rejection_lookback_minutes(&self) -> i32 {
-        self.transient_rejection_lookback_minutes
-    }
-
-    pub fn uncertain_rejection_lookback_days(&self) -> i32 {
-        self.uncertain_rejection_lookback_days
-    }
-
-    pub fn unresponsive_indexer_lookback_days(&self) -> i32 {
-        self.unresponsive_indexer_lookback_days
-    }
-
-    pub fn non_accepting_test_interval_minutes(&self) -> i32 {
-        self.non_accepting_test_interval_minutes
-    }
-
-    pub fn mass_unresponsive_trip_fraction(&self) -> f64 {
-        self.mass_unresponsive_trip_fraction
-    }
-
-    pub fn mass_unresponsive_reset_fraction(&self) -> f64 {
-        self.mass_unresponsive_reset_fraction
-    }
-
-    pub fn dips_accepting_snapshot_max_age_hours(&self) -> i64 {
-        self.dips_accepting_snapshot_max_age_hours
-    }
-
-    pub fn dips_accepting_cache_ttl_seconds(&self) -> u64 {
-        self.dips_accepting_cache_ttl_seconds
-    }
-
-    pub fn max_in_flight_offers_per_indexer(&self) -> Option<u32> {
-        self.max_in_flight_offers_per_indexer
-    }
-
-    pub fn max_in_flight_offers_total(&self) -> Option<u32> {
-        self.max_in_flight_offers_total
     }
 }
 
@@ -3375,21 +3291,21 @@ mod tests {
             Arc<BTreeMap<u64, IndexingAgreementChainPrices>>,
         )>::from(config);
         assert_eq!(
-            agreement_config.duration_seconds(),
+            agreement_config.duration_seconds,
             u64::MAX,
             "duration_seconds None should convert to u64::MAX"
         );
         assert_eq!(
-            agreement_config.max_in_flight_offers_per_indexer(),
+            agreement_config.max_in_flight_offers_per_indexer,
             Some(5),
             "per-indexer cap should survive the From conversion"
         );
         assert_eq!(
-            agreement_config.max_in_flight_offers_total(),
+            agreement_config.max_in_flight_offers_total,
             Some(100),
             "total cap should survive the From conversion"
         );
-        assert_eq!(agreement_config.non_accepting_test_interval_minutes(), 60);
+        assert_eq!(agreement_config.non_accepting_test_interval_minutes, 60);
     }
 
     /// With no time between test offers, an indexer that stopped accepting would never be held

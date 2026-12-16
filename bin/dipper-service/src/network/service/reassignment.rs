@@ -276,10 +276,10 @@ where
 
     let conf = &ctx.agreement_conf;
     let mut declined = db(ctx.registry.get_declined_indexers_by_deployment(
-        conf.declined_indexer_lookback_days(),
-        conf.price_rejection_lookback_days(),
-        conf.transient_rejection_lookback_minutes(),
-        conf.uncertain_rejection_lookback_days(),
+        conf.declined_indexer_lookback_days,
+        conf.price_rejection_lookback_days,
+        conf.transient_rejection_lookback_minutes,
+        conf.uncertain_rejection_lookback_days,
     ))
     .await?;
     let denylist = db(ctx.registry.get_indexer_denylist()).await?;
@@ -287,7 +287,7 @@ where
     let withheld = withheld_unless_dipper_fault(
         db(ctx
             .registry
-            .get_indexers_to_withhold_offers_from(conf.non_accepting_test_interval_minutes()))
+            .get_indexers_to_withhold_offers_from(conf.non_accepting_test_interval_minutes))
         .await?,
     );
     // Benched on every subgraph, as selection treats them, for not trusting dipper's key.
@@ -383,8 +383,7 @@ where
     let ceilings = PriceCeilings {
         max_grt_per_30_days: Some(ctx.agreement_conf.max_grt_per_30_days_for(&chain)),
         max_grt_per_billion_entities_per_30_days: Some(
-            ctx.agreement_conf
-                .max_grt_per_billion_entities_per_30_days(),
+            ctx.agreement_conf.max_grt_per_billion_entities_per_30_days,
         ),
     };
     let Some(dips) = ctx
@@ -399,7 +398,7 @@ where
         return Ok(None);
     };
     let unresponsive = db(ctx.registry.get_unresponsive_indexers(
-        ctx.agreement_conf.unresponsive_indexer_lookback_days(),
+        ctx.agreement_conf.unresponsive_indexer_lookback_days,
         chain_id,
     ))
     .await?;

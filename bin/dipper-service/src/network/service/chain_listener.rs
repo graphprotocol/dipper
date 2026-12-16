@@ -2306,7 +2306,7 @@ where
         let terminated_by = p
             .canceled_by
             .clone()
-            .unwrap_or_else(|| config.recurring_agreement_manager().to_string());
+            .unwrap_or_else(|| config.recurring_agreement_manager.to_string());
 
         let event = proto::SubgraphIndexingAgreementTerminated {
             agreement_id: p.agreement_id.to_string(),

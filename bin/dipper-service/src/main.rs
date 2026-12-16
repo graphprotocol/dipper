@@ -484,7 +484,7 @@ pub async fn main() -> anyhow::Result<()> {
     let suggested_minimums_service = (conf.suggested_minimums.enabled && follows).then(|| {
         network::service::suggested_minimums::new(network::service::suggested_minimums::Ctx {
             ceilings: Arc::clone(&agreement_conf.base_price_ceilings),
-            max_agreement_grt_per_30_days: agreement_conf.max_agreement_grt_per_30_days(),
+            max_agreement_grt_per_30_days: agreement_conf.max_agreement_grt_per_30_days,
             url: conf.suggested_minimums.url.clone(),
             interval: conf.suggested_minimums.interval,
             table_prices_above_ceilings: Box::new(table_prices_above_ceilings),
@@ -506,7 +506,7 @@ pub async fn main() -> anyhow::Result<()> {
             cfg,
             chain_id,
             recurring_collector,
-            agreement_conf.recurring_agreement_manager(),
+            agreement_conf.recurring_agreement_manager,
             &secret_bytes,
             Arc::new(writer::WriterGate::new(
                 db::broadcast_check_pool(&db_conn),
@@ -526,7 +526,7 @@ pub async fn main() -> anyhow::Result<()> {
     //  the manager; without it every offer and cancel reverts on-chain. Fail fast at
     //  startup instead of discovering the missing grant one reverted offer at a time.
     if let Some(cfg) = conf.chain_client.as_ref().filter(|cfg| cfg.enabled) {
-        let manager = agreement_conf.recurring_agreement_manager();
+        let manager = agreement_conf.recurring_agreement_manager;
         chain_client::verify_signer_has_agreement_manager_role(
             cfg,
             manager,
@@ -589,7 +589,7 @@ pub async fn main() -> anyhow::Result<()> {
 
     // IISA's DIPs-accepting set per chain, shared by reassessments and the reassignment top-up.
     let dips_accepting_cache = worker::DipsAcceptingCache::new(std::time::Duration::from_secs(
-        agreement_conf.dips_accepting_cache_ttl_seconds(),
+        agreement_conf.dips_accepting_cache_ttl_seconds,
     ));
     let reassignment_networks = (networks_registry.clone(), additional_networks.clone());
 
@@ -679,8 +679,7 @@ pub async fn main() -> anyhow::Result<()> {
         Some((chain_listener_conf, endpoint)) => {
             // The subgraph filters agreements by on-chain payer, which is the
             // RecurringAgreementManager contract.
-            let listener_payer_address =
-                chain_listener_agreement_conf.recurring_agreement_manager();
+            let listener_payer_address = chain_listener_agreement_conf.recurring_agreement_manager;
 
             // Create the subgraph event source
             let event_source_config = network::service::chain_events::SubgraphEventSourceConfig {
@@ -768,7 +767,7 @@ pub async fn main() -> anyhow::Result<()> {
         let ctx = network::service::escrow_reconciler::Ctx {
             chain_client: alloy_chain_client.clone(),
             config: er_conf,
-            collector: escrow_reconciler_agreement_conf.recurring_collector(),
+            collector: escrow_reconciler_agreement_conf.recurring_collector,
         };
         let (handle, service) = network::service::escrow_reconciler::new(ctx);
         Some((handle, service))
