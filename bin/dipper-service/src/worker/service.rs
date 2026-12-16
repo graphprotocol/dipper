@@ -42,7 +42,7 @@ const DEFAULT_QUEUE_POLL_PERIOD: Duration = Duration::from_secs(1);
 
 /// Backstop for a job whose dependency connects but never answers; each call has its own timeout.
 /// Chain submits retry within 4/5 of it, which must fit 2 walks of 3 providers at 10s, 3 retries.
-/// A running job holds its row's lock, so on elapse the job is dropped and retried, which is safe.
+/// A running job holds its row's lock, so on elapse the job is cancelled and queued to run again.
 pub(crate) const PROCESS_JOB_TIMEOUT: Duration = Duration::from_secs(420);
 
 /// Base backoff for a job rescheduled after hitting [`PROCESS_JOB_TIMEOUT`].
