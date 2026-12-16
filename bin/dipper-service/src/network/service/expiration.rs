@@ -96,13 +96,11 @@ where
         // alerts on its own, the saved time means changes are failing to save and offers have
         // stopped expiring.
         const STALE_CLOCK_ALERT_AFTER: Duration = Duration::from_secs(15 * 60);
-        // A subgraph stalled this long is unlikely to move again by itself, as after an indexing
-        // error, while a shorter stall catches up once it does.
-        const CHAIN_TIME_BEHIND_ALERT_AFTER: Duration = Duration::from_secs(60 * 60);
 
         let mut dormant_cycles: u32 = 0;
         let mut clock_stale = false;
-        let mut chain_time_behind = false;
+        let mut chain_time_watch = (!bypass_chain_clock_defenses)
+            .then(|| ChainTimeWatch::new(dipper_core::time::now_secs()));
 
         loop {
             tokio::select! {
@@ -165,31 +163,9 @@ where
 
             // A stalled subgraph, or a listener that can't save, freezes both times, so the gap
             // above stays at 0 while offers stop expiring.
-            let behind_wall_clock_secs = dipper_core::time::now_secs().saturating_sub(seen_ts);
-            let behind = !bypass_chain_clock_defenses
-                && behind_wall_clock_secs > CHAIN_TIME_BEHIND_ALERT_AFTER.as_secs();
-            if behind && !chain_time_behind {
-                tracing::error!(
-                    event = "expiration_chain_time_behind",
-                    behind_secs = behind_wall_clock_secs,
-                    "The newest block the chain listener read has fallen behind the wall clock, so \
-                     offers past their deadline aren't expiring; the subgraph may have stalled, or \
-                     the listener can't save its state"
-                );
-            } else if behind {
-                tracing::warn!(
-                    behind_secs = behind_wall_clock_secs,
-                    "The newest block the chain listener read is still behind the wall clock; \
-                     offers aren't expiring"
-                );
-            } else if chain_time_behind {
-                tracing::info!(
-                    behind_secs = behind_wall_clock_secs,
-                    "The newest block the chain listener read caught up with the wall clock; \
-                     offers expire again"
-                );
+            if let Some(watch) = chain_time_watch.as_mut() {
+                watch.check(dipper_core::time::now_secs(), seen_ts);
             }
-            chain_time_behind = behind;
 
             // Expire only agreements whose deadline is at least `grace` behind chain time, so an
             // accept made by the deadline has that long to flip the row to `AcceptedOnChain` before
@@ -376,6 +352,57 @@ where
     };
 
     (Handle { tx_stop }, service)
+}
+
+/// A subgraph stalled this long is unlikely to move again by itself, as after an indexing error,
+/// while a shorter stall catches up once it does.
+const CHAIN_TIME_BEHIND_ALERT_AFTER: Duration = Duration::from_secs(60 * 60);
+
+/// Alerts once the newest block the chain listener read stays behind the wall clock for
+/// `CHAIN_TIME_BEHIND_ALERT_AFTER`, counted from this service's start at the earliest, so a
+/// restart after downtime gives the listener time to catch up first.
+struct ChainTimeWatch {
+    started_secs: u64,
+    behind: bool,
+}
+
+impl ChainTimeWatch {
+    fn new(started_secs: u64) -> Self {
+        Self {
+            started_secs,
+            behind: false,
+        }
+    }
+
+    /// Logs a tagged error when the newest block read at `seen_ts` first counts as behind, a
+    /// warning on each check it stays behind, and a note once it catches up.
+    fn check(&mut self, now_secs: u64, seen_ts: u64) {
+        let behind_secs = now_secs.saturating_sub(seen_ts);
+        let watched_secs = now_secs.saturating_sub(seen_ts.max(self.started_secs));
+        let behind = watched_secs > CHAIN_TIME_BEHIND_ALERT_AFTER.as_secs();
+        if behind && !self.behind {
+            tracing::error!(
+                event = "expiration_chain_time_behind",
+                behind_secs,
+                "The newest block the chain listener read has fallen behind the wall clock, so \
+                 offers past their deadline aren't expiring; the subgraph may have stalled, or the \
+                 listener can't save its state"
+            );
+        } else if behind {
+            tracing::warn!(
+                behind_secs,
+                "The newest block the chain listener read is still behind the wall clock; offers \
+                 aren't expiring"
+            );
+        } else if self.behind {
+            tracing::info!(
+                behind_secs,
+                "The newest block the chain listener read caught up with the wall clock; offers \
+                 expire again"
+            );
+        }
+        self.behind = behind;
+    }
 }
 
 #[cfg(test)]
@@ -772,33 +799,58 @@ mod tests {
         assert!(!idle.contains("expiration_clock_stale"), "{idle}");
     }
 
-    /// The newest block read over an hour behind the wall clock means the subgraph has stalled for
-    /// good or the listener can't save, so it raises 1 tagged error. A shorter stall doesn't, and
-    /// nor does a local test network, whose chain can sit idle.
+    /// Right after a start, an old newest block read doesn't alert, as the listener may not have
+    /// polled since the downtime; nor does a local test network, whose chain can sit idle.
     #[tokio::test]
-    async fn test_alerts_once_while_the_newest_block_read_trails_the_wall_clock() {
+    async fn test_does_not_alert_on_an_old_newest_block_right_after_a_start() {
         const OLD: u64 = 1_700_000_000;
-        let frozen = scans_logged(OLD, OLD, false).await;
+        for local_network in [false, true] {
+            let logged = scans_logged(OLD, OLD, local_network).await;
+            assert!(!logged.contains("expiration_chain_time_behind"), "{logged}");
+        }
+    }
+
+    /// A newest block read that stays over an hour behind raises 1 tagged error, not 1 per scan,
+    /// and a shorter stall raises none.
+    #[tokio::test]
+    async fn test_chain_time_watch_alerts_once_after_an_hour_behind() {
+        const OLD: u64 = 1_700_000_000;
+        let logged = crate::test_support::logged(async {
+            let mut watch = ChainTimeWatch::new(OLD);
+            watch.check(OLD + 30 * 60, OLD);
+            watch.check(OLD + 2 * 60 * 60, OLD);
+            watch.check(OLD + 2 * 60 * 60 + 90, OLD);
+        })
+        .await;
         assert_eq!(
-            frozen.matches("expiration_chain_time_behind").count(),
+            logged.matches("expiration_chain_time_behind").count(),
             1,
-            "{frozen}"
+            "{logged}"
+        );
+    }
+
+    /// After a restart the hour counts from the start, so it alerts only if the listener still
+    /// hasn't caught up an hour later.
+    #[tokio::test]
+    async fn test_chain_time_watch_counts_the_hour_from_a_restart() {
+        const OLD: u64 = 1_700_000_000;
+        const STARTED: u64 = OLD + 2 * 60 * 60;
+        let just_started = crate::test_support::logged(async {
+            ChainTimeWatch::new(STARTED).check(STARTED + 60, OLD);
+        })
+        .await;
+        assert!(
+            !just_started.contains("expiration_chain_time_behind"),
+            "{just_started}"
         );
 
-        let local = scans_logged(OLD, OLD, true).await;
-        assert!(!local.contains("expiration_chain_time_behind"), "{local}");
-
-        let now = dipper_core::time::now_secs();
-        let short_stall = scans_logged(now - 30 * 60, now - 30 * 60, false).await;
+        let an_hour_on = crate::test_support::logged(async {
+            ChainTimeWatch::new(STARTED).check(STARTED + 61 * 60, OLD);
+        })
+        .await;
         assert!(
-            !short_stall.contains("expiration_chain_time_behind"),
-            "{short_stall}"
-        );
-
-        let current = scans_logged(now, now, false).await;
-        assert!(
-            !current.contains("expiration_chain_time_behind"),
-            "{current}"
+            an_hour_on.contains("expiration_chain_time_behind"),
+            "{an_hour_on}"
         );
     }
 
