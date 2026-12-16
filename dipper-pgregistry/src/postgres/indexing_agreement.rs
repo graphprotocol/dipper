@@ -1,9 +1,13 @@
-//! Postgres data conversion for the `indexing_agreement` table.
-//!
-//! Data conversion between the database and the Rust types is done using the `FromRow` trait from
-//! the `sqlx` crate.
+//! Postgres data conversion for the `indexing_agreement` table, through `sqlx`'s `FromRow`
+//! and the status's own reader and writer.
 
-use sqlx::{Row, postgres::PgRow};
+use num_traits::ToPrimitive;
+use sqlx::{
+    Postgres, Row,
+    encode::IsNull,
+    error::BoxDynError,
+    postgres::{PgArgumentBuffer, PgRow, PgTypeInfo, PgValueRef},
+};
 
 use super::common::{PgIndexerId, PgUrl};
 use crate::indexing_agreement::{Indexer, IndexingAgreement, Status};
@@ -47,6 +51,30 @@ impl sqlx::FromRow<'_, PgRow> for IndexingAgreement {
 impl From<i32> for Status {
     fn from(value: i32) -> Self {
         num_traits::FromPrimitive::from_i32(value).unwrap_or(Status::Unknown)
+    }
+}
+
+impl sqlx::Type<Postgres> for Status {
+    fn type_info() -> PgTypeInfo {
+        <i32 as sqlx::Type<Postgres>>::type_info()
+    }
+}
+
+impl sqlx::Encode<'_, Postgres> for Status {
+    fn encode_by_ref(&self, buf: &mut PgArgumentBuffer) -> Result<IsNull, BoxDynError> {
+        let value: i32 = self.to_i32().ok_or(sqlx::Error::Encode(
+            "enum variant value out of range for i32".into(),
+        ))?;
+        <i32 as sqlx::Encode<Postgres>>::encode_by_ref(&value, buf)
+    }
+}
+
+/// A status this release doesn't know, as a newer release could store, reads as `Unknown`
+/// rather than failing the read, so a caller can tell the row is there but unreadable.
+impl<'r> sqlx::Decode<'r, Postgres> for Status {
+    fn decode(value: PgValueRef<'r>) -> Result<Self, BoxDynError> {
+        let value: i32 = sqlx::Decode::<Postgres>::decode(value)?;
+        Ok(Self::from(value))
     }
 }
 
