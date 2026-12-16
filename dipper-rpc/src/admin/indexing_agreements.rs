@@ -158,19 +158,21 @@ impl<'de> serde::Deserialize<'de> for Status {
         D: serde::Deserializer<'de>,
     {
         let status = String::deserialize(deserializer)?;
-        let status = match status.to_uppercase().as_str() {
-            name::CREATED => Status::Created,
-            name::UNRESPONSIVE => Status::Unresponsive,
-            name::CANCELED_BY_REQUESTER => Status::CanceledByRequester,
-            name::CANCELED_BY_INDEXER => Status::CanceledByIndexer,
-            name::EXPIRED => Status::Expired,
-            name::ACCEPTED_ON_CHAIN => Status::AcceptedOnChain,
-            name::REJECTED => Status::Rejected,
-            name::ABANDONED_BY_INDEXER => Status::AbandonedByIndexer,
-            name::CANCELLING => Status::Cancelling,
-            _ => Status::Unknown,
-        };
-        Ok(status)
+        let named = [
+            (name::CREATED, Status::Created),
+            (name::UNRESPONSIVE, Status::Unresponsive),
+            (name::CANCELED_BY_REQUESTER, Status::CanceledByRequester),
+            (name::CANCELED_BY_INDEXER, Status::CanceledByIndexer),
+            (name::EXPIRED, Status::Expired),
+            (name::ACCEPTED_ON_CHAIN, Status::AcceptedOnChain),
+            (name::REJECTED, Status::Rejected),
+            (name::ABANDONED_BY_INDEXER, Status::AbandonedByIndexer),
+            (name::CANCELLING, Status::Cancelling),
+        ];
+        Ok(named
+            .into_iter()
+            .find(|(name, _)| status.eq_ignore_ascii_case(name))
+            .map_or(Status::Unknown, |(_, status)| status))
     }
 }
 
@@ -203,5 +205,12 @@ mod tests {
         }
         let other = serde_json::from_str::<Status>(r#""PENDING""#).unwrap();
         assert_eq!(other, Status::Unknown);
+    }
+
+    /// Only ASCII letters match in any case, as for a request's status: a dotless "ı" is not "i".
+    #[test]
+    fn a_status_read_in_another_case_matches_only_ascii_letters() {
+        let read = serde_json::from_str::<Status>("\"exp\u{131}red\"").unwrap();
+        assert_eq!(read, Status::Unknown);
     }
 }

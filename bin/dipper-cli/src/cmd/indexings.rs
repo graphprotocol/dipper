@@ -1,7 +1,7 @@
 use std::str::FromStr;
 
 use clap::{Command, arg, command, value_parser};
-use dipper_core::ids::IndexingRequestId;
+use dipper_core::{ids::IndexingRequestId, status::request as name};
 use dipper_rpc::admin::indexing_requests::{
     DEFAULT_PAGE_SIZE, IndexingRequestStatus, SetIndexingTargetCandidates,
 };
@@ -157,12 +157,15 @@ impl JsonArray {
 
 /// Parses the status to list requests by.
 fn parse_status(s: &str) -> std::result::Result<IndexingRequestStatus, anyhow::Error> {
-    match s.to_ascii_lowercase().as_str() {
-        "open" => Ok(IndexingRequestStatus::Open),
-        "canceled" | "cancelled" => Ok(IndexingRequestStatus::Canceled),
-        _ => Err(anyhow::anyhow!(
+    // "cancelled" is the British spelling, taken as well.
+    if s.eq_ignore_ascii_case(name::OPEN) {
+        Ok(IndexingRequestStatus::Open)
+    } else if s.eq_ignore_ascii_case(name::CANCELED) || s.eq_ignore_ascii_case("cancelled") {
+        Ok(IndexingRequestStatus::Canceled)
+    } else {
+        Err(anyhow::anyhow!(
             "Invalid status '{s}': expected open or canceled"
-        )),
+        ))
     }
 }
 
