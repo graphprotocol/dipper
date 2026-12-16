@@ -2,7 +2,7 @@
 
 use std::{future::Future, time::Duration};
 
-use tokio::sync::mpsc;
+use tokio::sync::mpsc::{self, error::TrySendError};
 
 /// Stops a background service. The service listens on the receiver [`StopHandle::new`] returns
 /// and drops it once it has stopped, which is what a stop waits for.
@@ -20,23 +20,27 @@ impl StopHandle {
 
     /// Signals the service to stop and waits until it has. Returns at once if it already has.
     pub async fn stop(&self) {
-        if self.tx_stop.is_closed() {
-            return;
+        if self.signal() {
+            self.tx_stop.closed().await;
         }
-        let _ = self.tx_stop.send(()).await;
-        self.tx_stop.closed().await;
     }
 
-    /// Like [`Self::stop`], but waits at most `limit` once the signal is sent. Returns whether the
+    /// Like [`Self::stop`], but waits at most `limit` for the service. Returns whether the
     /// service stopped in time.
     pub async fn stop_within(&self, limit: Duration) -> bool {
-        if self.tx_stop.is_closed() {
-            return true;
+        !self.signal()
+            || tokio::time::timeout(limit, self.tx_stop.closed())
+                .await
+                .is_ok()
+    }
+
+    /// Signals the service to stop without waiting, since a signal it has not read yet already
+    /// asks the same. Returns whether the service is still running.
+    fn signal(&self) -> bool {
+        match self.tx_stop.try_send(()) {
+            Ok(()) | Err(TrySendError::Full(())) => true,
+            Err(TrySendError::Closed(())) => false,
         }
-        let _ = self.tx_stop.send(()).await;
-        tokio::time::timeout(limit, self.tx_stop.closed())
-            .await
-            .is_ok()
     }
 }
 
@@ -98,5 +102,20 @@ mod tests {
         let (handle, _rx_stop) = StopHandle::new();
 
         assert!(!handle.stop_within(Duration::from_secs(5)).await);
+    }
+
+    /// The first stop's signal is still unread, so a second must not wait for room to send its
+    /// own, or it would wait past its limit for good.
+    #[tokio::test(start_paused = true)]
+    async fn a_second_bounded_stop_of_a_stuck_service_still_gives_up_in_time() {
+        let limit = Duration::from_secs(5);
+        let (handle, _rx_stop) = StopHandle::new();
+        assert!(!handle.stop_within(limit).await);
+
+        let started = tokio::time::Instant::now();
+        let second = tokio::time::timeout(limit * 2, handle.stop_within(limit)).await;
+
+        assert_eq!(second, Ok(false), "the second stop waited past its limit");
+        assert!(started.elapsed() <= limit, "took {:?}", started.elapsed());
     }
 }
