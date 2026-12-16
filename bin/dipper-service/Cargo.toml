@@ -44,7 +44,7 @@ serde_path_to_error = "0.1.20"
 [dev-dependencies]
 dipper-core = { version = "0.1.0", path = "../../dipper-core", features = ["test-util"] }
 fake = { workspace = true, features = ["url"] }
-pgtemp = "0.6.0"
+pgtemp = "0.7.0"
 rcgen = { version = "0.13", default-features = false, features = ["aws_lc_rs", "pem"] }
 rskafka = { version = "0.6.0", features = ["transport-tls"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["aws_lc_rs"] }
