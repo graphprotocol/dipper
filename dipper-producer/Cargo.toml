@@ -33,6 +33,3 @@ prost-build = "0.14.4"
 
 [lints]
 workspace = true
-
-[build-dependencies]
-prost-build = "0.14.4"
