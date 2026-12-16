@@ -706,8 +706,10 @@ impl PgRegistry {
         Ok(count)
     }
 
-    pub async fn register_new_indexing_agreement(
-        &self,
+    /// Inserts a new `Created` agreement through `executor`, which may be the pool or an open
+    /// transaction.
+    async fn insert_agreement<'e>(
+        executor: impl sqlx::PgExecutor<'e>,
         params: NewAgreementParams,
     ) -> Result<IndexingAgreementId, Error> {
         let NewAgreementParams {
@@ -720,7 +722,7 @@ impl PgRegistry {
             terms,
             terms_version_hash,
         } = params;
-        sqlx::query_as(
+        let (id,): (IndexingAgreementId,) = sqlx::query_as(
             r#"
             INSERT INTO dipper_reg_indexing_agreements (
                 id,
@@ -751,10 +753,16 @@ impl PgRegistry {
         .bind(PgUrl(indexer_url))
         .bind(Json(terms))
         .bind(terms_version_hash)
-        .fetch_one(&self.pool)
-        .await
-        .map(|(id,)| id)
-        .map_err(Into::into)
+        .fetch_one(executor)
+        .await?;
+        Ok(id)
+    }
+
+    pub async fn register_new_indexing_agreement(
+        &self,
+        params: NewAgreementParams,
+    ) -> Result<IndexingAgreementId, Error> {
+        Self::insert_agreement(&self.pool, params).await
     }
 
     pub async fn get_indexing_agreement_by_id(
@@ -2890,51 +2898,9 @@ impl PgRegistry {
         params: NewAgreementParams,
         old_agreement_id: IndexingAgreementId,
     ) -> Result<IndexingAgreementId, Error> {
-        let NewAgreementParams {
-            agreement_id,
-            nonce_uuid,
-            request_id,
-            deployment_id,
-            indexer_id,
-            indexer_url,
-            terms,
-            terms_version_hash,
-        } = params;
         let mut tx = self.pool.begin().await?;
 
-        let (new_id,): (IndexingAgreementId,) = sqlx::query_as(
-            r#"
-            INSERT INTO dipper_reg_indexing_agreements (
-                id,
-                nonce_uuid,
-                created_at,
-                updated_at,
-                status,
-                indexing_request_id,
-                deployment_id,
-                indexer_id,
-                indexer_url,
-                terms,
-                terms_version_hash
-            )
-            VALUES (
-                $1, $2, timezone('UTC', now()), timezone('UTC', now()), $3, $4, $5, $6,
-                $7, $8, $9
-            )
-            RETURNING id
-            "#,
-        )
-        .bind(agreement_id)
-        .bind(nonce_uuid)
-        .bind(IndexingAgreementStatus::default())
-        .bind(request_id)
-        .bind(PgDeploymentId(deployment_id))
-        .bind(PgIndexerId(indexer_id))
-        .bind(PgUrl(indexer_url))
-        .bind(Json(terms))
-        .bind(terms_version_hash)
-        .fetch_one(&mut *tx)
-        .await?;
+        let new_id = Self::insert_agreement(&mut *tx, params).await?;
 
         sqlx::query(
             r#"
