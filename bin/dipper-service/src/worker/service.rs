@@ -17,7 +17,11 @@ use super::{
     },
     messages::Message,
     queue::{JobGuard, JobId, JobNotifications, Queue, RetryOutcome},
-    result::{JobError, JobResult, calculate_backoff_delay, retries_within_window},
+    result::{
+        JobError, JobResult, REGISTRY_RETRY_BASE_DELAY, calculate_backoff_delay,
+        retries_within_window,
+    },
+    service_queue::RetryBudgets,
 };
 pub use super::{
     handlers::ChainAccept,
@@ -465,18 +469,24 @@ where
     let (stop_tx, stop_rx) = watch::channel(false);
     let (cut_off_tx, cut_off_rx) = watch::channel(false);
 
-    // An offer is worth resubmitting for as long as the indexer can still accept
-    // it, so the budget comes from that window. Sized on the shorter of the two
-    // backoffs, it cannot run out early whichever failure the job keeps hitting.
-    let submit_offer_max_retries = retries_within_window(
-        Duration::from_secs(agreement_conf.deadline_seconds()),
-        SUBMIT_OFFER_DROPPED_TX_RETRY_BASE.min(SUBMIT_OFFER_TRANSIENT_RETRY_BASE),
-    );
+    // A proposal or offer is worth retrying for as long as the indexer can still accept it, so
+    // each budget comes from that window. Sized on the job's shortest backoff, it cannot run out
+    // early whichever failure the job keeps hitting.
+    let acceptance_window = Duration::from_secs(agreement_conf.deadline_seconds());
+    let retry_budgets = RetryBudgets {
+        submit_offer: retries_within_window(
+            acceptance_window,
+            SUBMIT_OFFER_DROPPED_TX_RETRY_BASE
+                .min(SUBMIT_OFFER_TRANSIENT_RETRY_BASE)
+                .min(REGISTRY_RETRY_BASE_DELAY),
+        ),
+        proposal: retries_within_window(acceptance_window, REGISTRY_RETRY_BASE_DELAY),
+    };
 
     let handle = Handle {
         stop_tx: stop_tx.clone(),
         cut_off_tx,
-        worker_queue_handle: WorkerQueueHandle::new(queue.clone(), submit_offer_max_retries),
+        worker_queue_handle: WorkerQueueHandle::new(queue.clone(), retry_budgets),
     };
     let fut = async move {
         // Built once, cloned per loop. Every field is Arc/Clone, so the clones
@@ -495,7 +505,7 @@ where
             additional_networks,
             entity_count_cache,
             chain_listener_notify,
-            worker: WorkerQueueHandle::new(queue.clone(), submit_offer_max_retries),
+            worker: WorkerQueueHandle::new(queue.clone(), retry_budgets),
             bypass_chain_clock_defenses,
             chain_listener_chain_id,
             reassess_lock,
@@ -1051,8 +1061,8 @@ mod tests {
     use super::{
         AfterFailure, DEFAULT_QUEUE_POLL_PERIOD, FailedJob, FinishedJob, Handle, JOB_FAILED_EVENT,
         JobError, Message, RESUBSCRIBE_BASE_DELAY, RESUBSCRIBE_MAX_DELAY,
-        RESUBSCRIBE_STABLE_PERIOD, ResubscribeBackoff, Subscription, Tick, WARN_COOLDOWN,
-        WarnPacer, WorkerQueueHandle, await_next_tick, log_job_failure, next_job,
+        RESUBSCRIBE_STABLE_PERIOD, ResubscribeBackoff, RetryBudgets, Subscription, Tick,
+        WARN_COOLDOWN, WarnPacer, WorkerQueueHandle, await_next_tick, log_job_failure, next_job,
         run_job_with_timeout, settle_job, should_resubscribe, unless_cut_off,
     };
     use crate::{
@@ -1083,7 +1093,7 @@ mod tests {
         let handle = Handle {
             stop_tx,
             cut_off_tx,
-            worker_queue_handle: WorkerQueueHandle::new((), 0),
+            worker_queue_handle: WorkerQueueHandle::new((), RetryBudgets::default()),
         };
         (handle, cut)
     }

@@ -37,7 +37,7 @@ pub fn retries_within_window(window: Duration, base_delay: Duration) -> u32 {
 }
 
 /// Base delay before a job runs again after a database call failed.
-const REGISTRY_RETRY_BASE_DELAY: Duration = Duration::from_secs(5);
+pub(crate) const REGISTRY_RETRY_BASE_DELAY: Duration = Duration::from_secs(5);
 
 /// The error type for job processing.
 #[derive(Debug, thiserror::Error)]
