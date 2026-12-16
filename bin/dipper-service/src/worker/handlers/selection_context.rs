@@ -54,7 +54,7 @@ impl AwaitReads for Untimed {
 
 /// What dipper's records say keeps indexers from a new offer, read once for selection and the
 /// top-up pass alike: declines within their lookbacks, the denylist, and who is withheld or benched
-/// on every subgraph. Unresponsive indexers are read apart, as the two treat them differently.
+/// on every subgraph. Unresponsive indexers are read apart: the 2 callers treat them differently.
 pub(crate) struct OfferExclusions {
     declined: HashMap<DeploymentId, Vec<IndexerId>>,
     denylist: Vec<IndexerId>,
