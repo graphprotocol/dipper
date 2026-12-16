@@ -506,13 +506,15 @@ mod tests {
 
     use async_trait::async_trait;
     use dipper_core::ids::{IndexingAgreementId, IndexingRequestId};
-    use dipper_rpc::indexer::indexer_client::sol::RecurringCollectionAgreement;
     use thegraph_core::alloy::primitives::Address;
 
     use super::*;
     use crate::{
-        cancel_dispatch::tests::agreement, chain_client::AgreementOnChain,
-        registry::StubAgreementRegistry, test_support::logged, worker::service::JobPriority,
+        cancel_dispatch::tests::agreement,
+        chain_client::{AgreementOnChain, StubChainClient},
+        registry::{StubAgreementRegistry, StubIndexingRequestRegistry},
+        test_support::logged,
+        worker::service::{JobPriority, StubWorkerQueue},
     };
 
     const DEADLINE: u64 = 1_000;
@@ -667,13 +669,7 @@ mod tests {
     }
 
     #[async_trait]
-    impl ChainClient for MockChain {
-        async fn offer_via_manager(
-            &self,
-            _rca: &RecurringCollectionAgreement,
-        ) -> Result<Option<B256>, ChainClientError> {
-            unimplemented!()
-        }
+    impl StubChainClient for MockChain {
         async fn cancel_via_manager(
             &self,
             _collector: Address,
@@ -706,20 +702,6 @@ mod tests {
                 self.live.store(false, Ordering::SeqCst);
             }
             Ok(Some(B256::repeat_byte(0xcd)))
-        }
-        async fn reconcile_provider(
-            &self,
-            _collector: Address,
-            _provider: Address,
-        ) -> Result<Option<B256>, ChainClientError> {
-            unimplemented!()
-        }
-        async fn reconcile_agreement(
-            &self,
-            _collector: Address,
-            _agreement_id: &[u8; 16],
-        ) -> Result<Option<B256>, ChainClientError> {
-            unimplemented!()
         }
         async fn agreement_on_chain(
             &self,
@@ -774,24 +756,7 @@ mod tests {
     }
 
     #[async_trait]
-    impl IndexingRequestRegistry for MockRegistry {
-        async fn set_indexing_target_candidates(
-            &self,
-            _requested_by: Address,
-            _deployment_id: thegraph_core::DeploymentId,
-            _deployment_chain_id: u64,
-            _num_candidates: usize,
-        ) -> crate::registry::Result<crate::registry::SetTargetOutcome> {
-            unimplemented!()
-        }
-        async fn get_indexing_requests_page(
-            &self,
-            _after: Option<IndexingRequestId>,
-            _status: Option<crate::registry::IndexingRequestStatus>,
-            _limit: u32,
-        ) -> crate::registry::Result<crate::registry::RequestsPage> {
-            unimplemented!()
-        }
+    impl StubIndexingRequestRegistry for MockRegistry {
         async fn get_indexing_request_by_id(
             &self,
             id: &IndexingRequestId,
@@ -808,19 +773,6 @@ mod tests {
                 num_candidates: 3,
             }))
         }
-        async fn get_indexing_requests_by_deployment_id(
-            &self,
-            _deployment_id: &thegraph_core::DeploymentId,
-        ) -> crate::registry::Result<Vec<crate::registry::IndexingRequest>> {
-            unimplemented!()
-        }
-        async fn get_open_indexing_requests_for_reassessment(
-            &self,
-            _min_age_seconds: i64,
-            _batch_size: i64,
-        ) -> crate::registry::Result<Vec<crate::registry::IndexingRequest>> {
-            unimplemented!()
-        }
         async fn get_short_requests_on_deployments_with_ended_agreements(
             &self,
             _since_seconds: i64,
@@ -835,18 +787,7 @@ mod tests {
     struct MockQueue(Arc<Mutex<Vec<IndexingRequestId>>>);
 
     #[async_trait]
-    impl WorkerQueue for MockQueue {
-        async fn send_indexing_agreement_proposal(
-            &self,
-            _candidate_url: url::Url,
-            _agreement_id: IndexingAgreementId,
-            _indexing_request_id: IndexingRequestId,
-            _deployment_id: thegraph_core::DeploymentId,
-            _deployment_chain_id: u64,
-            _priority: JobPriority,
-        ) -> anyhow::Result<dipper_pgmq::JobId> {
-            unimplemented!()
-        }
+    impl StubWorkerQueue for MockQueue {
         async fn reassess_indexing_request(
             &self,
             indexing_request_id: IndexingRequestId,
@@ -857,25 +798,6 @@ mod tests {
         ) -> anyhow::Result<dipper_pgmq::JobId> {
             self.0.lock().unwrap().push(indexing_request_id);
             Ok(dipper_pgmq::JobId::default())
-        }
-        async fn cancel_rejected_agreement_on_chain(
-            &self,
-            _agreement_id: IndexingAgreementId,
-            _accept: Option<crate::worker::service::ChainAccept>,
-            _priority: JobPriority,
-        ) -> anyhow::Result<dipper_pgmq::JobId> {
-            unimplemented!()
-        }
-        async fn submit_offer(
-            &self,
-            _agreement_id: IndexingAgreementId,
-            _indexing_request_id: IndexingRequestId,
-            _indexer_url: url::Url,
-            _deployment_id: thegraph_core::DeploymentId,
-            _deployment_chain_id: u64,
-            _priority: JobPriority,
-        ) -> anyhow::Result<dipper_pgmq::JobId> {
-            unimplemented!()
         }
     }
 

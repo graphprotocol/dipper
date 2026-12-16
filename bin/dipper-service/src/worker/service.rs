@@ -8,6 +8,8 @@ use dipper_iisa::CandidateSelection;
 use time::OffsetDateTime;
 use tokio::{sync::watch, task::JoinSet};
 
+#[cfg(test)]
+pub use super::service_queue_stub::StubWorkerQueue;
 use super::{
     context::{Ctx, InnerCtx},
     handlers::{

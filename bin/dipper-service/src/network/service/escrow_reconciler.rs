@@ -540,7 +540,7 @@ mod tests {
     use thegraph_core::alloy::primitives::B256;
 
     use super::*;
-    use crate::chain_client::AgreementOnChain;
+    use crate::chain_client::StubChainClient;
 
     const NOW: u64 = 1_800_000_000;
 
@@ -662,26 +662,11 @@ mod tests {
     }
 
     #[async_trait]
-    impl ChainClient for FakeManager {
+    impl StubChainClient for FakeManager {
         async fn latest_block_timestamp(&self) -> Result<u64, ChainClientError> {
             Ok(NOW)
         }
 
-        async fn offer_via_manager(
-            &self,
-            _rca: &dipper_rpc::indexer::indexer_client::sol::RecurringCollectionAgreement,
-        ) -> Result<Option<B256>, ChainClientError> {
-            unimplemented!()
-        }
-        async fn cancel_via_manager(
-            &self,
-            _collector: Address,
-            _agreement_id: &[u8; 16],
-            _version_hash: B256,
-            _options: u16,
-        ) -> Result<Option<B256>, ChainClientError> {
-            unimplemented!()
-        }
         async fn reconcile_provider(
             &self,
             _collector: Address,
@@ -692,12 +677,6 @@ mod tests {
                 std::future::pending::<()>().await;
             }
             Ok(Some(B256::ZERO))
-        }
-        async fn agreement_on_chain(
-            &self,
-            _agreement_id: &[u8; 16],
-        ) -> Result<AgreementOnChain, ChainClientError> {
-            unimplemented!()
         }
         async fn reconcile_agreement(
             &self,

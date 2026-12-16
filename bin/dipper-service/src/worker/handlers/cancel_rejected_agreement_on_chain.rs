@@ -126,13 +126,12 @@ mod tests {
     use std::sync::{Arc, Mutex};
 
     use async_trait::async_trait;
-    use dipper_rpc::indexer::indexer_client::sol::RecurringCollectionAgreement;
     use thegraph_core::alloy::primitives::{Address, B256};
 
     use super::*;
     use crate::{
         cancel_dispatch::tests::agreement,
-        chain_client::{AgreementOnChain, ChainClientError},
+        chain_client::{AgreementOnChain, ChainClientError, StubChainClient},
         registry::StubAgreementRegistry,
     };
 
@@ -206,13 +205,7 @@ mod tests {
     }
 
     #[async_trait]
-    impl ChainClient for MockChain {
-        async fn offer_via_manager(
-            &self,
-            _rca: &RecurringCollectionAgreement,
-        ) -> Result<Option<B256>, ChainClientError> {
-            unimplemented!()
-        }
+    impl StubChainClient for MockChain {
         async fn cancel_via_manager(
             &self,
             _collector: Address,
@@ -222,20 +215,6 @@ mod tests {
         ) -> Result<Option<B256>, ChainClientError> {
             panic!("the cancel retry sends cancels, not this job")
         }
-        async fn reconcile_provider(
-            &self,
-            _collector: Address,
-            _provider: Address,
-        ) -> Result<Option<B256>, ChainClientError> {
-            unimplemented!()
-        }
-        async fn reconcile_agreement(
-            &self,
-            _collector: Address,
-            _agreement_id: &[u8; 16],
-        ) -> Result<Option<B256>, ChainClientError> {
-            unimplemented!()
-        }
         async fn agreement_on_chain(
             &self,
             _agreement_id: &[u8; 16],
@@ -243,9 +222,6 @@ mod tests {
             self.live
                 .map(AgreementOnChain::live_if)
                 .ok_or_else(|| ChainClientError::RpcError(anyhow::anyhow!("every endpoint failed")))
-        }
-        async fn latest_block_timestamp(&self) -> Result<u64, ChainClientError> {
-            unimplemented!()
         }
     }
 

@@ -429,7 +429,6 @@ pub(crate) mod tests {
 
     use async_trait::async_trait;
     use dipper_core::ids::{IndexingAgreementId, IndexingRequestId};
-    use dipper_rpc::indexer::indexer_client::sol::RecurringCollectionAgreement;
     use thegraph_core::{
         DeploymentId, IndexerId,
         alloy::primitives::{Address, B256, U256},
@@ -439,7 +438,7 @@ pub(crate) mod tests {
 
     use super::{CancelReason, LiveCancel, SCOPE_BOTH, cancel_agreement_on_chain};
     use crate::{
-        chain_client::{AgreementOnChain, ChainClient, ChainClientError},
+        chain_client::{AgreementOnChain, ChainClientError, StubChainClient},
         config::IndexingAgreementConfig,
         registry::{
             IndexingAgreement, IndexingAgreementStatus, IndexingAgreementTerms,
@@ -463,7 +462,7 @@ pub(crate) mod tests {
     }
 
     #[async_trait]
-    impl ChainClient for RecordingChainClient {
+    impl StubChainClient for RecordingChainClient {
         async fn latest_block_timestamp(&self) -> Result<u64, ChainClientError> {
             // Err by default so a test must mock this explicitly to take the
             // live-chain-head path instead of silently reading timestamp 0.
@@ -472,12 +471,6 @@ pub(crate) mod tests {
             )))
         }
 
-        async fn offer_via_manager(
-            &self,
-            _rca: &RecurringCollectionAgreement,
-        ) -> Result<Option<B256>, ChainClientError> {
-            Ok(None)
-        }
         async fn cancel_via_manager(
             &self,
             collector: Address,
@@ -492,21 +485,6 @@ pub(crate) mod tests {
                 options,
             ));
             Ok(Some(B256::ZERO))
-        }
-
-        async fn reconcile_provider(
-            &self,
-            _collector: Address,
-            _provider: Address,
-        ) -> Result<Option<B256>, ChainClientError> {
-            Ok(None)
-        }
-        async fn reconcile_agreement(
-            &self,
-            _collector: Address,
-            _agreement_id: &[u8; 16],
-        ) -> Result<Option<B256>, ChainClientError> {
-            unimplemented!()
         }
 
         async fn agreement_on_chain(

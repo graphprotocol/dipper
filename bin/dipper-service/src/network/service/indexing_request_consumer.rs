@@ -1610,21 +1610,18 @@ fn parse_eip155_caip2(value: &str) -> Option<ChainId> {
 
 #[cfg(test)]
 mod tests {
-    use dipper_core::ids::{IndexingAgreementId, IndexingRequestId};
+    use dipper_core::ids::IndexingRequestId;
     use thegraph_core::{DeploymentId, deployment_id};
-    use url::Url;
 
     use super::{
         set_aside::{SET_ASIDE_EVENT, STILL_WAITING_EVENT, retry_wait},
         *,
     };
     use crate::{
-        registry::{
-            IndexingRequest as IndexingRequestRecord, Result as RegistryResult, SetTargetOutcome,
-        },
+        registry::{Result as RegistryResult, SetTargetOutcome, StubIndexingRequestRegistry},
         request_chain_check::SkipChainCheck,
         test_support::{CapturedEvent, CapturingEventsProducer, RefusingChainCheck, logged},
-        worker::queue::JobId,
+        worker::{queue::JobId, service::StubWorkerQueue},
     };
 
     /// The protocol (signer) chain id, distinct from the indexed chain below
@@ -1984,7 +1981,7 @@ mod tests {
     }
 
     #[async_trait]
-    impl IndexingRequestRegistry for MockRegistry {
+    impl StubIndexingRequestRegistry for MockRegistry {
         async fn set_indexing_target_candidates(
             &self,
             requested_by: Address,
@@ -2009,45 +2006,6 @@ mod tests {
                 Some(outcome) => Ok(outcome),
                 None => Err(crate::registry::Error::NoRecordsUpdated),
             }
-        }
-
-        async fn get_indexing_requests_page(
-            &self,
-            _after: Option<IndexingRequestId>,
-            _status: Option<crate::registry::IndexingRequestStatus>,
-            _limit: u32,
-        ) -> RegistryResult<crate::registry::RequestsPage> {
-            unimplemented!()
-        }
-
-        async fn get_indexing_request_by_id(
-            &self,
-            _id: &IndexingRequestId,
-        ) -> RegistryResult<Option<IndexingRequestRecord>> {
-            unimplemented!()
-        }
-
-        async fn get_indexing_requests_by_deployment_id(
-            &self,
-            _deployment_id: &DeploymentId,
-        ) -> RegistryResult<Vec<IndexingRequestRecord>> {
-            unimplemented!()
-        }
-
-        async fn get_open_indexing_requests_for_reassessment(
-            &self,
-            _min_age_seconds: i64,
-            _batch_size: i64,
-        ) -> RegistryResult<Vec<IndexingRequestRecord>> {
-            unimplemented!()
-        }
-
-        async fn get_short_requests_on_deployments_with_ended_agreements(
-            &self,
-            _since_seconds: i64,
-            _batch_size: i64,
-        ) -> RegistryResult<Vec<IndexingRequestRecord>> {
-            unimplemented!()
         }
     }
 
@@ -2370,19 +2328,7 @@ mod tests {
     }
 
     #[async_trait]
-    impl WorkerQueue for MockWorker {
-        async fn send_indexing_agreement_proposal(
-            &self,
-            _candidate_url: Url,
-            _agreement_id: IndexingAgreementId,
-            _indexing_request_id: IndexingRequestId,
-            _deployment_id: DeploymentId,
-            _deployment_chain_id: ChainId,
-            _priority: crate::worker::queue::JobPriority,
-        ) -> anyhow::Result<JobId> {
-            unimplemented!()
-        }
-
+    impl StubWorkerQueue for MockWorker {
         async fn reassess_indexing_request(
             &self,
             indexing_request_id: IndexingRequestId,
@@ -2405,27 +2351,6 @@ mod tests {
                 num_candidates,
             ));
             Ok(JobId::default())
-        }
-
-        async fn cancel_rejected_agreement_on_chain(
-            &self,
-            _agreement_id: IndexingAgreementId,
-            _accept: Option<crate::worker::service::ChainAccept>,
-            _priority: crate::worker::queue::JobPriority,
-        ) -> anyhow::Result<JobId> {
-            unimplemented!()
-        }
-
-        async fn submit_offer(
-            &self,
-            _agreement_id: IndexingAgreementId,
-            _indexing_request_id: IndexingRequestId,
-            _indexer_url: Url,
-            _deployment_id: DeploymentId,
-            _deployment_chain_id: ChainId,
-            _priority: crate::worker::queue::JobPriority,
-        ) -> anyhow::Result<JobId> {
-            unimplemented!()
         }
     }
 
