@@ -19,6 +19,10 @@ pub enum Error {
     /// An error occurred while interacting with the registry backend.
     #[error(transparent)]
     BackendError(dipper_pgregistry::Error),
+
+    /// A stored row this release can't read, such as one with a status a later release added.
+    #[error("a stored row can't be read: {0:#}")]
+    Unreadable(anyhow::Error),
 }
 
 impl From<dipper_pgregistry::Error> for Error {

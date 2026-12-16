@@ -83,6 +83,16 @@ where
     }
 }
 
+/// Converts a row read by its id, the one `describe` names. A row this release can't read is an
+/// [`Error::Unreadable`], not a missing row, since callers treat a missing row as gone for good.
+fn read_by_id<R, T>(row: Option<R>, describe: impl FnOnce() -> String) -> Result<Option<T>>
+where
+    T: TryFrom<R, Error = anyhow::Error>,
+{
+    row.map(|row| T::try_from(row).map_err(|err| Error::Unreadable(err.context(describe()))))
+        .transpose()
+}
+
 /// Filter and log conversion errors instead of silently dropping them: use as
 /// `.filter_map(filter_map_with_logging)` so failed conversions leave a warning.
 fn filter_map_with_logging<T, E: std::fmt::Display>(
@@ -200,12 +210,9 @@ impl IndexingRequestRegistry for RegistryProvider {
         &self,
         id: &IndexingRequestId,
     ) -> RegistryResult<Option<IndexingRequest>> {
-        Ok(self
-            .inner
-            .get_indexing_request_by_id(id)
-            .await?
-            .map(TryInto::try_into)
-            .and_then(Result::ok))
+        read_by_id(self.inner.get_indexing_request_by_id(id).await?, || {
+            format!("indexing request {id}")
+        })
     }
 
     async fn get_indexing_requests_by_deployment_id(
@@ -284,12 +291,9 @@ impl AgreementRegistry for RegistryProvider {
         &self,
         id: &IndexingAgreementId,
     ) -> RegistryResult<Option<IndexingAgreement>> {
-        Ok(self
-            .inner
-            .get_indexing_agreement_by_id(id)
-            .await?
-            .map(TryInto::try_into)
-            .and_then(Result::ok))
+        read_by_id(self.inner.get_indexing_agreement_by_id(id).await?, || {
+            format!("indexing agreement {id}")
+        })
     }
 
     async fn get_indexing_agreements_by_ids(
@@ -1345,8 +1349,40 @@ mod tests {
     use dipper_core::ids::IndexingAgreementId;
     use dipper_pgregistry::{EndCorrection, RecordedEnd};
 
-    use super::{IndexingRequestRegistry, RegistryProvider, warn_if_end_corrected};
+    use super::{
+        IndexingRequest, IndexingRequestRegistry, RegistryProvider, read_by_id,
+        warn_if_end_corrected,
+    };
     use crate::test_support::logged;
+
+    /// A row with a status this release doesn't know, as after going back to an older release, is
+    /// an error that names the row, not a row reported as missing.
+    #[test]
+    fn a_row_that_cant_be_read_is_an_error_not_a_missing_row() {
+        let id = dipper_core::ids::IndexingRequestId::from_bytes([7; 16]);
+        let row = dipper_pgregistry::IndexingRequest {
+            id,
+            created_at: time::OffsetDateTime::UNIX_EPOCH,
+            updated_at: time::OffsetDateTime::UNIX_EPOCH,
+            status: dipper_pgregistry::IndexingRequestStatus::Unknown,
+            requested_by: thegraph_core::alloy::primitives::Address::ZERO,
+            deployment_id: thegraph_core::deployment_id!(
+                "QmUzRg2HHMpbgf6Q4VHKNDbtBEJnyp5JWCh2gUX9AV6jXv"
+            ),
+            deployment_chain_id: 1,
+            num_candidates: 1,
+        };
+
+        let result =
+            read_by_id::<_, IndexingRequest>(Some(row), || format!("indexing request {id}"));
+
+        match result {
+            Err(err @ crate::registry::Error::Unreadable(_)) => {
+                assert!(err.to_string().contains(&id.to_string()), "{err}");
+            }
+            other => panic!("expected an unreadable row, got {other:?}"),
+        }
+    }
 
     /// A count the 32-bit column can't hold is refused before any query, never wrapped or
     /// saturated, so no live database is needed.
