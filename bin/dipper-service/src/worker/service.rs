@@ -240,10 +240,6 @@ impl WarnPacer {
 /// or not, because PostgreSQL only holds them for sessions currently listening.
 /// The 1 second poll bounds that to added latency, never a dropped job, which is
 /// the property worth relying on here.
-#[expect(
-    clippy::cognitive_complexity,
-    reason = "predates this lint; fix when next touched"
-)]
 async fn await_next_tick<N: JobNotifications>(
     stop_rx: &mut watch::Receiver<bool>,
     listener: &mut Option<N>,
@@ -375,10 +371,6 @@ impl<N: JobNotifications> Subscription<N> {
 
     /// Re-opens the subscription. A failure here keeps us in poll-only mode,
     /// which processes every job just as reliably, only later.
-    #[expect(
-        clippy::cognitive_complexity,
-        reason = "predates this lint; fix when next touched"
-    )]
     async fn resubscribe<Q: Queue<Message, Listener = N>>(&mut self, queue: &Q) {
         match queue.subscribe().await {
             Ok(l) => {
@@ -1364,7 +1356,7 @@ mod tests {
             }
             Ok(self
                 .ready
-                .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+                .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
                 .ok())
         }
     }

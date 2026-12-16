@@ -620,7 +620,7 @@ mod tests {
     use dipper_pgmq::{JobBuilder, PgQueue};
     use dipper_pgregistry::writer_fence;
     use sqlx::{
-        ConnectOptions as _, PgPool,
+        PgPool,
         postgres::{PgConnectOptions, PgPoolOptions},
     };
     use tokio::{sync::Notify, task::JoinHandle};
