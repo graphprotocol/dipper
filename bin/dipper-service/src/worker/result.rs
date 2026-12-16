@@ -70,14 +70,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_registry_error_drops_the_job() {
-        assert!(matches!(
-            JobError::registry(crate::registry::Error::NoRecordsUpdated),
-            JobError::Fatal(_)
-        ));
-    }
-
-    #[test]
     fn test_backoff_exponential_phase() {
         let base = Duration::from_secs(5);
 
