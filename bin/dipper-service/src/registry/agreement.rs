@@ -644,16 +644,17 @@ pub enum Status {
 
 impl std::fmt::Display for Status {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        use dipper_core::status::agreement as name;
         let status = match self {
-            Status::Created => "CREATED",
-            Status::Unresponsive => "UNRESPONSIVE",
-            Status::CanceledByRequester => "CANCELED_BY_REQUESTER",
-            Status::CanceledByIndexer => "CANCELED_BY_INDEXER",
-            Status::Expired => "EXPIRED",
-            Status::AcceptedOnChain => "ACCEPTED_ON_CHAIN",
-            Status::Rejected => "REJECTED",
-            Status::AbandonedByIndexer => "ABANDONED_BY_INDEXER",
-            Status::Cancelling => "CANCELLING",
+            Status::Created => name::CREATED,
+            Status::Unresponsive => name::UNRESPONSIVE,
+            Status::CanceledByRequester => name::CANCELED_BY_REQUESTER,
+            Status::CanceledByIndexer => name::CANCELED_BY_INDEXER,
+            Status::Expired => name::EXPIRED,
+            Status::AcceptedOnChain => name::ACCEPTED_ON_CHAIN,
+            Status::Rejected => name::REJECTED,
+            Status::AbandonedByIndexer => name::ABANDONED_BY_INDEXER,
+            Status::Cancelling => name::CANCELLING,
         };
         f.write_str(status)
     }

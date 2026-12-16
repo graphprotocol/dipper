@@ -6,7 +6,7 @@
 
 use std::convert::Infallible;
 
-use dipper_core::ids::IndexingRequestId;
+use dipper_core::{ids::IndexingRequestId, status::request as name};
 use thegraph_core::{
     DeploymentId,
     alloy::primitives::{Address, ChainId},
@@ -118,9 +118,9 @@ pub enum Status {
 impl std::fmt::Display for Status {
     fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
         let status = match self {
-            Status::Open => "OPEN",
-            Status::Canceled => "CANCELED",
-            Status::Unknown => "UNKNOWN",
+            Status::Open => name::OPEN,
+            Status::Canceled => name::CANCELED,
+            Status::Unknown => name::UNKNOWN,
         };
         f.write_str(status)
     }
@@ -131,8 +131,8 @@ impl std::str::FromStr for Status {
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         let status = match s {
-            "OPEN" => Status::Open,
-            "CANCELED" => Status::Canceled,
+            name::OPEN => Status::Open,
+            name::CANCELED => Status::Canceled,
             _ => Status::Unknown,
         };
         Ok(status)

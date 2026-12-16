@@ -1611,15 +1611,16 @@ where
     W: WorkerQueue + Sync,
 {
     if outcome.did_accept {
+        use dipper_core::status::agreement as name;
         let (old_status, reason) = match prep.agreement.status {
-            IndexingAgreementStatus::Expired => ("EXPIRED", "recovered_expired_on_chain"),
-            _ => ("CREATED", "accepted_on_chain"),
+            IndexingAgreementStatus::Expired => (name::EXPIRED, "recovered_expired_on_chain"),
+            _ => (name::CREATED, "accepted_on_chain"),
         };
         tracing::info!(
             agreement_id = %prep.agreement.id,
             indexing_request_id = %prep.agreement.indexing_request_id,
             old_status,
-            new_status = "ACCEPTED_ON_CHAIN",
+            new_status = name::ACCEPTED_ON_CHAIN,
             reason,
             "agreement state transition"
         );

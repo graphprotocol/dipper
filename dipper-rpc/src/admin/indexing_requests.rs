@@ -1,4 +1,4 @@
-use dipper_core::ids::IndexingRequestId;
+use dipper_core::{ids::IndexingRequestId, status::request as name};
 use jsonrpsee::{core::RpcResult, proc_macros::rpc};
 use thegraph_core::{
     DeploymentId,
@@ -210,9 +210,9 @@ impl serde::Serialize for IndexingRequestStatus {
         S: serde::Serializer,
     {
         let status = match self {
-            IndexingRequestStatus::Open => "OPEN",
-            IndexingRequestStatus::Canceled => "CANCELED",
-            IndexingRequestStatus::Unknown => "UNKNOWN",
+            IndexingRequestStatus::Open => name::OPEN,
+            IndexingRequestStatus::Canceled => name::CANCELED,
+            IndexingRequestStatus::Unknown => name::UNKNOWN,
         };
         serializer.serialize_str(status)
     }
@@ -224,9 +224,9 @@ impl<'de> serde::Deserialize<'de> for IndexingRequestStatus {
         D: serde::Deserializer<'de>,
     {
         let status = String::deserialize(deserializer)?;
-        let status = if status.eq_ignore_ascii_case("OPEN") {
+        let status = if status.eq_ignore_ascii_case(name::OPEN) {
             IndexingRequestStatus::Open
-        } else if status.eq_ignore_ascii_case("CANCELED") {
+        } else if status.eq_ignore_ascii_case(name::CANCELED) {
             IndexingRequestStatus::Canceled
         } else {
             IndexingRequestStatus::Unknown
