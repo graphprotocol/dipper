@@ -189,13 +189,24 @@ enum Attempt {
     Failed(String),
 }
 
+/// Describes a 5xx answer from IISA for the log: its status and the start of its body, which
+/// says why, such as IISA still loading its data.
+async fn server_error(response: reqwest::Response) -> String {
+    let status = response.status();
+    match response.text().await {
+        Ok(body) if body.is_empty() => format!("HTTP status {status}"),
+        Ok(body) => format!("HTTP status {status}: {}", truncate_rejection_body(body)),
+        Err(e) => format!("HTTP status {status}, with a body that could not be read: {e}"),
+    }
+}
+
 /// Sends `request` once to IISA's `endpoint` and sorts the outcome for [`HttpIisaClient`]'s
 /// retry loop.
 async fn send_once(endpoint: &'static str, request: reqwest::RequestBuilder) -> Attempt {
     match request.send().await {
         Ok(response) if response.status().is_success() => Attempt::Done(Ok(response)),
         Ok(response) if is_retryable_status(response.status()) => {
-            Attempt::Failed(format!("HTTP status {}", response.status()))
+            Attempt::Failed(server_error(response).await)
         }
         Ok(response) => Attempt::Done(Err(rejection(endpoint, response).await)),
         Err(e) if is_retryable_error(&e) => {
@@ -327,8 +338,8 @@ impl HttpIisaClient {
             .map_err(|e| SelectionError::Error(anyhow::anyhow!("Failed to parse response: {e}")))
     }
 
-    /// Sends the request `build` makes, again after a pause while IISA answers 5xx or can't be
-    /// reached, up to `max_retries` more times. Every failure is logged with its cause, so a
+    /// Sends the request `build` makes, again after a pause while IISA answers 5xx or the request
+    /// fails in a way a retry may fix, up to `max_retries` more times. Every failure is logged with its cause, so a
     /// request that runs out of retries says why. A 4xx answer is never retried.
     async fn send_with_retry(
         &self,
@@ -1692,6 +1703,46 @@ mod tests {
             logs.lines().any(|line| line.contains("ERROR")
                 && line.contains("/dips-indexers")
                 && line.contains("503 Service Unavailable")),
+            "{logs}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_selection_request_says_why_it_is_retried_with_the_reason_iisa_gave() {
+        let mock_server = MockServer::start().await;
+        let calls = Arc::new(AtomicU32::new(0));
+        let counted = calls.clone();
+        Mock::given(method("POST"))
+            .and(path("/select-indexers"))
+            .respond_with(move |_: &wiremock::Request| {
+                if counted.fetch_add(1, Ordering::SeqCst) == 0 {
+                    ResponseTemplate::new(503)
+                        .set_body_json(serde_json::json!({"detail": "IISA data not loaded"}))
+                } else {
+                    ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                        "deployment_id": "QmYwAPJzv5CZsnA625s3Xf2nemtYgPpHdWEz79ojWnPbdG",
+                        "indexers": []
+                    }))
+                }
+            })
+            .mount(&mock_server)
+            .await;
+        let client = client_retrying_once(mock_server.uri());
+
+        let logs = logged(async {
+            client
+                .select_indexers(numbered_deployment(0), 1, &SelectionContext::default())
+                .await
+                .unwrap();
+        })
+        .await;
+
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        assert!(
+            logs.lines().any(|line| line.contains("/select-indexers")
+                && line.contains("503 Service Unavailable")
+                && line.contains("IISA data not loaded")
+                && line.contains("will retry")),
             "{logs}"
         );
     }
