@@ -298,7 +298,7 @@ mod tests {
 
     /// The subgraph at `endpoint`, read with no API key.
     fn subgraph_at(endpoint: &Url) -> subgraph::Client {
-        subgraph::Client::new(endpoint.clone(), None, QUERY_TIMEOUT).unwrap()
+        subgraph::Client::new(endpoint.clone().into(), None, QUERY_TIMEOUT).unwrap()
     }
 
     fn entry(id: &str, url: &str) -> IndexerEntity {
