@@ -83,25 +83,44 @@ where
     }
 }
 
+/// The `event` tag on the error logged for a stored row this release can't read. Whatever needs the
+/// row waits for it or skips it until a release that can read it runs, so an operator must act.
+const UNREADABLE_ROW_EVENT: &str = "stored_row_unreadable";
+
 /// Converts a row read by its id, the one `describe` names. A row this release can't read is an
 /// [`Error::Unreadable`], not a missing row, since callers treat a missing row as gone for good.
 fn read_by_id<R, T>(row: Option<R>, describe: impl FnOnce() -> String) -> Result<Option<T>>
 where
     T: TryFrom<R, Error = anyhow::Error>,
 {
-    row.map(|row| T::try_from(row).map_err(|err| Error::Unreadable(err.context(describe()))))
-        .transpose()
+    row.map(|row| {
+        T::try_from(row).map_err(|err| {
+            let err = err.context(describe());
+            tracing::error!(
+                event = UNREADABLE_ROW_EVENT,
+                error = %format_args!("{err:#}"),
+                "A stored row can't be read by this release; what needs it waits for a release \
+                 that can"
+            );
+            Error::Unreadable(err)
+        })
+    })
+    .transpose()
 }
 
 /// Filter and log conversion errors instead of silently dropping them: use as
-/// `.filter_map(filter_map_with_logging)` so failed conversions leave a warning.
+/// `.filter_map(filter_map_with_logging)` so failed conversions leave an error tagged for alerting.
 fn filter_map_with_logging<T, E: std::fmt::Display>(
     result: std::result::Result<T, E>,
 ) -> Option<T> {
     match result {
         Ok(value) => Some(value),
         Err(e) => {
-            tracing::warn!(error = %e, "skipping record with conversion error");
+            tracing::error!(
+                event = UNREADABLE_ROW_EVENT,
+                error = %e,
+                "Skipping a stored row this release can't read"
+            );
             None
         }
     }
@@ -307,7 +326,12 @@ impl AgreementRegistry for RegistryProvider {
                 IndexingAgreement::try_from(raw_agreement)
                     .map(|a| (id, a))
                     .map_err(|e| {
-                        tracing::warn!(error = %e, agreement_id = %id, "skipping agreement with conversion error");
+                        tracing::error!(
+                            event = UNREADABLE_ROW_EVENT,
+                            error = %e,
+                            agreement_id = %id,
+                            "Skipping an agreement this release can't read"
+                        );
                     })
                     .ok()
             })
@@ -1357,8 +1381,8 @@ mod tests {
 
     /// A row with a status this release doesn't know, as after going back to an older release, is
     /// an error that names the row, not a row reported as missing.
-    #[test]
-    fn a_row_that_cant_be_read_is_an_error_not_a_missing_row() {
+    #[tokio::test]
+    async fn a_row_that_cant_be_read_is_an_error_not_a_missing_row() {
         let id = dipper_core::ids::IndexingRequestId::from_bytes([7; 16]);
         let row = dipper_pgregistry::IndexingRequest {
             id,
@@ -1373,10 +1397,19 @@ mod tests {
             num_candidates: 1,
         };
 
-        let result =
-            read_by_id::<_, IndexingRequest>(Some(row), || format!("indexing request {id}"));
+        let mut result = None;
+        let logs = logged(async {
+            result = Some(read_by_id::<_, IndexingRequest>(Some(row), || {
+                format!("indexing request {id}")
+            }));
+        })
+        .await;
 
-        match result {
+        assert!(
+            logs.contains("ERROR") && logs.contains(r#"event="stored_row_unreadable""#),
+            "{logs}"
+        );
+        match result.expect("ran") {
             Err(err @ crate::registry::Error::Unreadable(_)) => {
                 assert!(err.to_string().contains(&id.to_string()), "{err}");
             }
