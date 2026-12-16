@@ -98,12 +98,12 @@ pub struct ChainListenerStateRow {
     pub last_seen_block_timestamp: Option<u64>,
 }
 
-/// An on-chain change to an agreement the chain listener set aside after it kept failing to apply:
-/// the agreement, and the block the change was seen at, as a state read from before it predates
-/// the change.
+/// An on-chain change to an agreement the chain listener set aside after it kept failing to apply.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SetAsideChange {
     pub agreement_id: IndexingAgreementId,
+    /// The block the change was made in. The subgraph shows the change only once it has indexed
+    /// this block.
     pub block: u64,
 }
 
