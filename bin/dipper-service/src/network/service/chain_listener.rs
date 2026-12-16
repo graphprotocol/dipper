@@ -1604,10 +1604,6 @@ async fn record_accept_of_cancelling<R: AgreementRegistry + Sync>(
 /// (or drop them when the same change also cancelled the agreement), and queue a reassessment of
 /// the request on an indexer's cancel. Every path that applies a change, from a page or from the
 /// retry of set-aside changes, finishes here, so none can miss a step.
-#[expect(
-    clippy::cognitive_complexity,
-    reason = "predates this lint; fix when next touched"
-)]
 async fn finalize_reconciliation<R, T, W>(
     prep: &PreparedReconciliation,
     outcome: crate::registry::ReconciliationOutcome,
@@ -2532,10 +2528,6 @@ where
 ///
 /// Per-orphan failures are logged and swallowed so one stuck cancellation
 /// cannot block the rest of the sweep.
-#[expect(
-    clippy::cognitive_complexity,
-    reason = "predates this lint; fix when next touched"
-)]
 async fn sweep_executable_pending_cancellations<R, T>(
     registry: &R,
     chain_client: &T,
