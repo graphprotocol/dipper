@@ -38,13 +38,8 @@ impl PgQueue {
         }
     }
 
-    /// Creates a new PostgreSQL message queue with a custom maximum number of retries.
-    ///
-    /// The number of retries specifies how many times a job will be retried after the initial attempt fails.
-    /// For example:
-    /// - `max_retries = 0`: Job runs once, no retries (total attempts = 1)
-    /// - `max_retries = 1`: Job runs once, then retried once if it fails (total attempts = 2)
-    /// - `max_retries = 2`: Job runs once, then retried up to 2 times if it fails (total attempts = 3)
+    /// Creates a queue whose jobs are retried `value` times after the first attempt fails, so `0`
+    /// runs a job once and `2` runs it up to 3 times.
     pub fn with_max_retries(pool: Pool<Postgres>, value: u32) -> Self {
         let max_attempts = value.saturating_add(1).try_into().unwrap_or(i32::MAX);
         Self { pool, max_attempts }
@@ -57,11 +52,8 @@ impl PgQueue {
         crate::postgres::depth(&self.pool).await
     }
 
-    /// Pushes a job into the queue
-    ///
-    /// If the job is scheduled for immediate execution, the job will be available for processing
-    /// immediately and a job available notification will be sent over the `pgmq_jobs_available`
-    /// channel.
+    /// Pushes a job into the queue. A job due now is available at once, and a notice goes out on
+    /// the `pgmq_jobs_available` channel.
     pub async fn push<J, T>(&self, job: J) -> anyhow::Result<JobId>
     where
         J: Into<JobBuilder<T>>,
@@ -199,13 +191,8 @@ impl<T> JobBuilder<T> {
         self
     }
 
-    /// Sets the maximum number of retries before a job is considered failed.
-    ///
-    /// The number of retries specifies how many times a job will be retried after the initial attempt fails.
-    /// For example:
-    /// - `max_retries = 0`: Job runs once, no retries (total attempts = 1)
-    /// - `max_retries = 1`: Job runs once, then retried once if it fails (total attempts = 2)
-    /// - `max_retries = 2`: Job runs once, then retried up to 2 times if it fails (total attempts = 3)
+    /// Sets how many times the job is retried after its first attempt fails before it counts as
+    /// failed, so `0` runs it once and `2` up to 3 times.
     pub fn max_retries(mut self, value: u32) -> Self {
         self.max_attempts = Some(value.saturating_add(1).try_into().unwrap_or(i32::MAX));
         self

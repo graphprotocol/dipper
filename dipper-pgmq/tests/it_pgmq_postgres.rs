@@ -5,13 +5,9 @@ use fake::{Dummy, Fake, Faker};
 use pgtemp::{PgTempDB, PgTempDBBuilder};
 use sqlx::{Pool, Postgres, postgres::PgConnectOptions};
 
-/// Initialize a temporary database for integration testing: spins up a temp
-/// Postgres, runs the migrations, and returns the connection pool and the
-/// temporary database guard.
-///
-/// The server listens on its Unix socket only. pgtemp picks a free TCP port and starts Postgres on
-/// it a moment later, and in a parallel test run another process can take the port in between,
-/// which leaves the test waiting out its pool's timeout on a server that never started.
+/// Starts a temporary Postgres with the queue's migrations run, and returns its pool and guard.
+/// The server listens on its Unix socket only: in a parallel run another process can take the TCP
+/// port pgtemp picked before Postgres starts on it, leaving the test to wait out its timeout.
 #[expect(
     clippy::expect_used,
     reason = "test setup; a failure should stop the test"

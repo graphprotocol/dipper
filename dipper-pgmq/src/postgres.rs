@@ -240,10 +240,9 @@ where
     Ok(())
 }
 
-/// Shared re-queue UPDATE for both the failure-retry and deferral paths, so the
-/// touched columns can't drift. `count_attempt` set: bump `attempt_count`, go
-/// `Failed` at `max_attempts`. Clear: leave the count, always re-queue. Returns
-/// the status the job was left in.
+/// Shared re-queue UPDATE for the failure-retry and deferral paths, so the columns they touch
+/// can't drift. With `count_attempt` it bumps `attempt_count` and goes `Failed` at `max_attempts`;
+/// without, it re-queues and leaves the count. Returns the status the job was left in.
 async fn requeue<'q, E>(
     executor: E,
     id: &JobId,
@@ -351,10 +350,9 @@ pub struct PgJob<T> {
     pub(crate) descriptor: Json<T>,
 }
 
-/// The scheduling priority of a job; `pop()` serves higher priority first.
-/// Policy: Interactive = a human or Studio waits on first assessment; Sweep = periodic passes
-/// over every request, which yield even to the offers their own jobs create; everything else is
-/// remediation or hygiene and runs Background.
+/// The scheduling priority of a job; `pop()` serves higher priority first. Interactive: a human or
+/// Studio waits on a first assessment. Sweep: periodic passes over every request, which yield even
+/// to the offers their own jobs create. Everything else is remediation or hygiene: Background.
 #[derive(Debug, Clone, Copy, Eq, PartialEq, Ord, PartialOrd, Default)]
 #[repr(i16)]
 pub enum JobPriority {
