@@ -22,22 +22,16 @@ use crate::{
     proto,
 };
 
-/// Failure of a durable-tier emit (see [`SubgraphIndexingAgreementEventsProducer`]).
-///
-/// The caller must treat this as "not yet emitted" and leave its DB marker
-/// unset so the event is retried on the next sweep.
+/// Failure of a durable-tier emit (see [`SubgraphIndexingAgreementEventsProducer`]). The caller
+/// treats it as "not yet emitted" and leaves its DB marker unset, so the next sweep retries it.
 #[derive(Debug, thiserror::Error)]
 pub enum EmitError {
     #[error("failed to send lifecycle event to broker: {0}")]
     Send(String),
 }
 
-/// CAIP-2 identifier for an EVM (`eip155`) chain.
-///
-/// Wraps a numeric [`ChainId`] and renders to its CAIP-2 string form
-/// `eip155:{chain_id}` (e.g. `eip155:42161`) when written to the wire. Construct
-/// one from a chain id via [`From`] / `ChainId::into`, so call sites pass the raw
-/// chain id without repeating the `eip155:` formatting.
+/// CAIP-2 identifier for an EVM chain: wraps a numeric [`ChainId`] and renders as
+/// `eip155:{chain_id}` (e.g. `eip155:42161`) on the wire, so call sites pass the raw chain id.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Caip2ChainId(ChainId);
 
@@ -53,22 +47,9 @@ impl std::fmt::Display for Caip2ChainId {
     }
 }
 
-/// Produces Subgraph Indexing Agreement lifecycle events.
-///
-/// Abstracts [`SubgraphIndexingAgreementsEventsEmitter`] so callers can depend on
-/// the behavior rather than the concrete Kafka emitter, and tests can substitute a
-/// capturing double. `the_graph_network` is the protocol network's numeric
-/// [`ChainId`]; implementors render it to its CAIP-2 form (`eip155:{id}`) on the wire.
-///
-/// # Two delivery tiers
-///
-/// - **Diagnostic** (`request.received`, `proposed`, `n_indexers_unavailable`):
-///   the `produce_*` methods enqueue onto a bounded in-memory channel and return
-///   immediately. Best-effort; dropped on a full/closed queue.
-/// - **Durable** (`terminated`, and later `accepted` / `expired`): the `emit_*`
-///   methods send synchronously and report success, so the caller persists a DB
-///   emission marker only after the broker confirms the send. A failure leaves
-///   the marker unset and the event is re-derived and retried on the next sweep.
+/// Produces Subgraph Indexing Agreement events, rendering `the_graph_network` as `eip155:{id}`.
+/// Diagnostic `produce_*` events wait in a bounded queue and are dropped when it is full or closed.
+/// Durable `emit_*` events send at once: the caller stamps its DB marker only on `Ok`.
 #[async_trait]
 pub trait SubgraphIndexingAgreementEventsProducer: Send + Sync {
     /// Produces a subgraph.indexing.agreement.request.received event
@@ -87,13 +68,9 @@ pub trait SubgraphIndexingAgreementEventsProducer: Send + Sync {
         event: proto::SubgraphIndexingAgreementProposed,
     );
 
-    /// Emits a subgraph.indexing.agreement.accepted event durably.
-    ///
-    /// Same durability contract as
-    /// [`emit_subgraph_indexing_agreement_terminated`](Self::emit_subgraph_indexing_agreement_terminated):
-    /// synchronous send, `Ok(())` lets the caller stamp its
-    /// `accepted_event_emitted_at` marker, `Err(_)` leaves it unset for the next
-    /// sweep. At-least-once; consumers dedup on `event.agreement_id`.
+    /// Emits a subgraph.indexing.agreement.accepted event durably, under the contract of
+    /// [`emit_subgraph_indexing_agreement_terminated`](Self::emit_subgraph_indexing_agreement_terminated),
+    /// with `accepted_event_emitted_at` as the marker.
     async fn emit_subgraph_indexing_agreement_accepted(
         &self,
         subgraph_deployment_qm_hash: DeploymentId,
@@ -101,12 +78,9 @@ pub trait SubgraphIndexingAgreementEventsProducer: Send + Sync {
         event: proto::SubgraphIndexingAgreementAccepted,
     ) -> Result<(), EmitError>;
 
-    /// Emits a subgraph.indexing.agreement.request.expired event durably.
-    ///
-    /// Same durability contract as the other `emit_*` methods: synchronous send,
-    /// `Ok(())` lets the caller stamp its `expired_event_emitted_at` marker,
-    /// `Err(_)` leaves it unset for the next sweep. At-least-once; consumers dedup
-    /// on `event.agreement_id`.
+    /// Emits a subgraph.indexing.agreement.request.expired event durably: `Ok(())` lets the caller
+    /// stamp `expired_event_emitted_at`, `Err(_)` leaves it for the next sweep. At-least-once;
+    /// consumers dedup on `event.agreement_id`.
     async fn emit_subgraph_indexing_agreement_request_expired(
         &self,
         subgraph_deployment_qm_hash: DeploymentId,
@@ -122,14 +96,9 @@ pub trait SubgraphIndexingAgreementEventsProducer: Send + Sync {
         event: proto::SubgraphIndexingAgreementNIndexersUnavailable,
     );
 
-    /// Emits a subgraph.indexing.agreement.terminated event durably.
-    ///
-    /// Sends synchronously and reports the outcome. `Ok(())` means the broker
-    /// accepted the event (or emission is disabled, a no-op the caller can treat
-    /// as success); the caller may then stamp its `terminated_event_emitted_at`
-    /// marker. `Err(_)` means the send failed and the marker must stay unset so
-    /// the next sweep re-derives and retries. Delivery is at-least-once;
-    /// consumers dedup on `event.agreement_id`.
+    /// Emits a subgraph.indexing.agreement.terminated event durably. `Ok(())` means the broker took
+    /// it (or emission is off), so the caller may stamp `terminated_event_emitted_at`; `Err(_)`
+    /// leaves it for the next sweep. At-least-once; consumers dedup on `event.agreement_id`.
     async fn emit_subgraph_indexing_agreement_terminated(
         &self,
         subgraph_deployment_qm_hash: DeploymentId,
@@ -142,14 +111,9 @@ pub trait SubgraphIndexingAgreementEventsProducer: Send + Sync {
     async fn flush(&self) {}
 }
 
-/// Kafka producer wrapper for Subgraph Indexing agreements lifecycle events.
-///
-/// `streaming == None` means emission is disabled by configuration -- durable
-/// `emit_*` calls are a successful no-op so the caller stamps its marker, and
-/// diagnostic `produce_*` calls are dropped. `streaming == Some` means emission
-/// is on; the inner producer may still be `None` while the broker is being
-/// (re)connected, in which case durable emits return `Err` (so markers are not
-/// stamped) and diagnostic events wait in the bounded queue until it connects.
+/// Kafka producer for Subgraph Indexing Agreement events. With `streaming == None` emission is
+/// off: durable emits succeed as no-ops and diagnostic events are dropped. While the broker
+/// (re)connects, durable emits return `Err` and diagnostic events wait in the bounded queue.
 pub struct SubgraphIndexingAgreementsEventsEmitter {
     streaming: Option<Streaming>,
 }
@@ -371,13 +335,9 @@ impl SubgraphIndexingAgreementEventsProducer for SubgraphIndexingAgreementsEvent
 }
 
 impl SubgraphIndexingAgreementsEventsEmitter {
-    /// Send a durable-tier event synchronously and report the outcome. Shared by
-    /// the `emit_*` methods.
-    ///
-    /// - Disabled by config: a successful no-op so the caller stamps its marker.
-    /// - Streaming but not yet connected: `Err`, so the caller does NOT stamp its
-    ///   marker and the event is retried on the next sweep once the broker is up.
-    /// - Connected: send synchronously and report the broker's outcome.
+    /// Sends a durable-tier event: `Ok` as a no-op when emission is off, `Err` while the broker is
+    /// not yet connected (so the caller leaves its marker for the next sweep), and otherwise the
+    /// broker's own outcome.
     async fn send_durable(
         &self,
         subgraph_deployment_qm_hash: DeploymentId,
@@ -446,10 +406,8 @@ impl SubgraphIndexingAgreementsEventsEmitter {
         }
     }
 
-    /// Flush buffered diagnostic events and stop the drain task. Called once on
-    /// shutdown. Bounded by a timeout so a slow/unreachable broker can't hang
-    /// shutdown. Idempotent: the drain handle is taken, so a second call is a
-    /// no-op.
+    /// Flushes buffered diagnostic events and stops the drain task on shutdown. A timeout keeps a
+    /// slow or unreachable broker from holding up shutdown; a second call is a no-op.
     async fn flush_diagnostics(&self) {
         let Some(streaming) = &self.streaming else {
             return;
@@ -677,10 +635,8 @@ struct EventMetadata {
 }
 
 impl EventMetadata {
-    /// Creates the partition key for the Subgraph Indexing Agreement events
-    ///
-    /// Format: `{the_graph_network}/{subgraph_deployment_qm_hash}`
-    /// e.g. `eip155:42161/QmTXzATwNfgGVukV1fX2T6xw9f6LAYRVWpsdXyRWzUR2H9`
+    /// The partition key for these events, `{the_graph_network}/{subgraph_deployment_qm_hash}`,
+    /// e.g. `eip155:42161/QmTXzATwNfgGVukV1fX2T6xw9f6LAYRVWpsdXyRWzUR2H9`.
     fn partition_key(&self) -> String {
         format!(
             "{}/{}",
@@ -812,10 +768,8 @@ mod tests {
 
     #[tokio::test]
     async fn streaming_but_disconnected_durable_emit_errors() {
-        // Enabled but the broker never connects: durable emit must return Err so
-        // the caller does NOT stamp its marker and the event is retried on the next
-        // sweep. This is what prevents a broker-down-at-startup from silently
-        // losing durable events.
+        // The broker never connects, so the durable emit must return Err: the caller then leaves
+        // its marker unset and the next sweep retries, instead of losing the event.
         let emitter = SubgraphIndexingAgreementsEventsEmitter::enabled(never_connects_config(), 8);
 
         let res = emitter
@@ -1145,10 +1099,8 @@ mod tests {
 
     #[test]
     fn deployment_id_renders_to_qm_hash_in_envelope_and_partition_key() {
-        // The emitter takes a strongly-typed DeploymentId and is responsible for
-        // rendering it to its Qm-hash string on the wire. Assert that rendering is
-        // the canonical Qm hash (round-trips back to the same DeploymentId) and that
-        // the partition key uses the same rendering.
+        // The emitter renders the DeploymentId as its Qm hash on the wire; check that rendering
+        // round-trips to the same id and that the partition key uses it too.
         let dep = deployment_id();
         let envelope = SubgraphIndexingAgreementsEventsEmitter::create_event_envelope(
             SubgraphIndexingAgreementEventType::RequestReceived,
