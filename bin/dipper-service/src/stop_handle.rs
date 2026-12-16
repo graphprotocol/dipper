@@ -93,7 +93,11 @@ mod tests {
         let (handle, rx_stop) = StopHandle::new();
         drop(rx_stop);
 
-        handle.stop().await;
+        let stopped = tokio::time::timeout(Duration::from_secs(1), handle.stop()).await;
+        assert!(
+            stopped.is_ok(),
+            "waited on a service that had already stopped"
+        );
         assert!(handle.stop_within(Duration::ZERO).await);
     }
 
