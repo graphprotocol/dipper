@@ -5,10 +5,12 @@ use dipper_pgregistry::rejection_reason;
 use dipper_rpc::indexer::indexer_client::rpc::{Outcome, RejectReason};
 use serde_with::serde_as;
 use thegraph_core::{DeploymentId, alloy::primitives::ChainId};
+use tokio::time::Instant;
 use url::Url;
 
 use crate::{
     config::DEFAULT_MAX_CANDIDATES,
+    db::ACQUIRE_TIMEOUT,
     indexer_rpc_client::{DIPS_GRPC_PORT, DipsError, IndexerClient},
     new_key_wait::KeyWait,
     registry::{
@@ -17,7 +19,7 @@ use crate::{
     },
     worker::{
         result::{JobError, JobResult, calculate_backoff_delay},
-        service::{JobPriority, WorkerQueue},
+        service::{JobPriority, PROCESS_JOB_TIMEOUT, WorkerQueue},
     },
 };
 
@@ -26,25 +28,32 @@ use crate::{
 /// steps, each try waiting out the database's connection timeout, still finish inside the job's.
 const FOLLOW_UP_RETRY_WINDOW: Duration = Duration::from_secs(15);
 const FOLLOW_UP_RETRY_BASE: Duration = Duration::from_secs(1);
+/// The most database calls made once the indexer has answered: the status, the pending
+/// cancellations, the request read and a queue push.
+const FOLLOW_UP_STEPS: u32 = 4;
 
 /// Runs `call`, a step made once the indexer has answered, trying it again in place while it fails
 /// in a way a retry can fix. A step still failing after [`FOLLOW_UP_RETRY_WINDOW`] drops the job.
 async fn after_send<T, F, Fut>(
     step: &'static str,
     agreement_id: &IndexingAgreementId,
+    job_started: Instant,
     mut call: F,
 ) -> JobResult<T>
 where
     F: FnMut() -> Fut,
     Fut: Future<Output = JobResult<T>>,
 {
-    let started = tokio::time::Instant::now();
+    // Retries stop early enough that the try in flight and a first try at every later step can
+    // each wait out the database's connection timeout and still end before the job's timeout.
+    let give_up_at = (Instant::now() + FOLLOW_UP_RETRY_WINDOW)
+        .min(job_started + PROCESS_JOB_TIMEOUT.saturating_sub(ACQUIRE_TIMEOUT * FOLLOW_UP_STEPS));
     let mut retries = 0;
     loop {
         match call().await {
             Err(JobError::Retryable(err, _)) => {
                 let delay = calculate_backoff_delay(FOLLOW_UP_RETRY_BASE, retries);
-                if started.elapsed() + delay > FOLLOW_UP_RETRY_WINDOW {
+                if Instant::now() + delay > give_up_at {
                     return Err(JobError::Fatal(
                         err.context(format!("{step} still failed after {retries} retries")),
                     ));
@@ -63,6 +72,46 @@ where
             result => return result,
         }
     }
+}
+
+/// Writes the agreement's status once the indexer has answered, through [`after_send`]. A retry
+/// that finds the agreement no longer `Created` reads it back, as an earlier try may have landed
+/// with its reply lost.
+async fn write_status<R, W, C, F, Fut>(
+    ctx: &Ctx<R, W, C>,
+    job_started: Instant,
+    agreement_id: &IndexingAgreementId,
+    step: &'static str,
+    status: IndexingAgreementStatus,
+    mut write: F,
+) -> JobResult<()>
+where
+    R: AgreementRegistry,
+    F: FnMut() -> Fut,
+    Fut: Future<Output = crate::registry::Result<()>>,
+{
+    let registry = &ctx.registry;
+    let mut tried = false;
+    after_send(step, agreement_id, job_started, || {
+        let retry = std::mem::replace(&mut tried, true);
+        let write = write();
+        async move {
+            match write.await {
+                Err(crate::registry::Error::NoRecordsUpdated) if retry => {
+                    match registry
+                        .get_indexing_agreement_by_id(agreement_id)
+                        .await
+                        .map_err(JobError::registry)?
+                    {
+                        Some(agreement) if agreement.status == status => Ok(()),
+                        _ => Err(JobError::registry(crate::registry::Error::NoRecordsUpdated)),
+                    }
+                }
+                result => result.map_err(JobError::registry),
+            }
+        }
+    })
+    .await
 }
 
 /// A failed push onto the job queue, which is a database write a retry may get through.
@@ -112,9 +161,11 @@ pub async fn handle<R, W, C>(
 ) -> JobResult<()>
 where
     R: IndexingRequestRegistry + AgreementRegistry + PendingCancellationRegistry,
-    W: WorkerQueue,
+    W: WorkerQueue + Sync,
     C: IndexerClient,
 {
+    let job_started = Instant::now();
+
     // The registered URL names the port the indexer answers queries on, and offers go to a
     // separate listener, so keep its host and scheme and swap in the offer port.
     let indexer_url = {
@@ -194,20 +245,41 @@ where
                 // the contract has the RCA hash when the indexer-agent calls
                 // acceptIndexingAgreement later.
                 let (queue, indexer_url) = (&ctx.queue, &indexer_url);
-                let queued = after_send("queue the on-chain offer", agreement_id, || async move {
-                    queue
-                        .submit_offer(
-                            *agreement_id,
-                            *indexing_request_id,
-                            indexer_url.clone(),
-                            *deployment_id,
-                            *deployment_chain_id,
-                            // Background: a follow-up proposal-pipeline job (see JobPriority).
-                            JobPriority::Background,
-                        )
-                        .await
-                        .map_err(queue_error)
-                })
+                let mut tried = false;
+                let queued = after_send(
+                    "queue the on-chain offer",
+                    agreement_id,
+                    job_started,
+                    || {
+                        let retry = std::mem::replace(&mut tried, true);
+                        async move {
+                            // A push whose reply was lost may have queued the offer already, and a
+                            // second would send it on-chain twice.
+                            if retry
+                                && queue
+                                    .queued_offers()
+                                    .await
+                                    .map_err(queue_error)?
+                                    .contains(agreement_id)
+                            {
+                                return Ok(());
+                            }
+                            queue
+                                .submit_offer(
+                                    *agreement_id,
+                                    *indexing_request_id,
+                                    indexer_url.clone(),
+                                    *deployment_id,
+                                    *deployment_chain_id,
+                                    // Background: a follow-up proposal-pipeline job (see JobPriority).
+                                    JobPriority::Background,
+                                )
+                                .await
+                                .map(drop)
+                                .map_err(queue_error)
+                        }
+                    },
+                )
                 .await;
                 if let Err(err) = queued {
                     tracing::error!(
@@ -266,6 +338,7 @@ where
                 // in which case the chain listener will trigger cancellation.
                 mark_rejected_and_reassess(
                     &ctx,
+                    job_started,
                     agreement_id,
                     indexing_request_id,
                     deployment_id,
@@ -285,6 +358,7 @@ where
                 );
                 mark_rejected_and_reassess(
                     &ctx,
+                    job_started,
                     agreement_id,
                     indexing_request_id,
                     deployment_id,
@@ -308,6 +382,7 @@ where
             );
             mark_rejected_and_reassess(
                 &ctx,
+                job_started,
                 agreement_id,
                 indexing_request_id,
                 deployment_id,
@@ -333,6 +408,7 @@ where
             );
             mark_failed_and_reassess(
                 &ctx,
+                job_started,
                 agreement_id,
                 indexing_request_id,
                 deployment_id,
@@ -349,6 +425,7 @@ where
 /// a replacement. If the indexer accepts on-chain anyway, the chain listener cancels it.
 async fn mark_rejected_and_reassess<R, W, C>(
     ctx: &Ctx<R, W, C>,
+    job_started: Instant,
     agreement_id: &IndexingAgreementId,
     indexing_request_id: &IndexingRequestId,
     deployment_id: &DeploymentId,
@@ -366,20 +443,27 @@ where
         rejection_reason=?rejection_reason,
         "Marking indexing agreement as REJECTED"
     );
-    after_send("mark the agreement rejected", agreement_id, || async move {
-        ctx.registry
-            .mark_indexing_agreement_as_rejected(agreement_id, rejection_reason)
-            .await
-            .map_err(JobError::registry)
-    })
+    write_status(
+        ctx,
+        job_started,
+        agreement_id,
+        "mark the agreement rejected",
+        IndexingAgreementStatus::Rejected,
+        || async move {
+            ctx.registry
+                .mark_indexing_agreement_as_rejected(agreement_id, rejection_reason)
+                .await
+        },
+    )
     .await?;
 
     // This offer won't replace anything, so drop the cancellations waiting on it and leave the
     // agreements it would have replaced active.
-    drop_pending_cancellations(ctx, agreement_id).await?;
+    drop_pending_cancellations(ctx, job_started, agreement_id).await?;
 
     queue_reassessment(
         ctx,
+        job_started,
         agreement_id,
         indexing_request_id,
         deployment_id,
@@ -391,6 +475,7 @@ where
 /// Mark an agreement as delivery failed and queue reassessment.
 async fn mark_failed_and_reassess<R, W, C>(
     ctx: &Ctx<R, W, C>,
+    job_started: Instant,
     agreement_id: &IndexingAgreementId,
     indexing_request_id: &IndexingRequestId,
     deployment_id: &DeploymentId,
@@ -406,23 +491,26 @@ where
         agreement_id=%agreement_id,
         "Marking indexing agreement as UNRESPONSIVE"
     );
-    after_send(
-        "mark the agreement unresponsive",
+    write_status(
+        ctx,
+        job_started,
         agreement_id,
+        "mark the agreement unresponsive",
+        IndexingAgreementStatus::Unresponsive,
         || async move {
             ctx.registry
                 .mark_indexing_agreement_as_unresponsive(agreement_id)
                 .await
-                .map_err(JobError::registry)
         },
     )
     .await?;
 
     // Clean up pending cancellations: delivery failed, old agreement stays active.
-    drop_pending_cancellations(ctx, agreement_id).await?;
+    drop_pending_cancellations(ctx, job_started, agreement_id).await?;
 
     queue_reassessment(
         ctx,
+        job_started,
         agreement_id,
         indexing_request_id,
         deployment_id,
@@ -434,6 +522,7 @@ where
 /// Delete the cancellations waiting on an agreement that won't replace anything after all.
 async fn drop_pending_cancellations<R, W, C>(
     ctx: &Ctx<R, W, C>,
+    job_started: Instant,
     agreement_id: &IndexingAgreementId,
 ) -> JobResult<()>
 where
@@ -442,6 +531,7 @@ where
     after_send(
         "delete its pending cancellations",
         agreement_id,
+        job_started,
         || async move {
             ctx.registry
                 .delete_pending_cancellations_by_new_agreement(*agreement_id)
@@ -455,6 +545,7 @@ where
 /// Queue a reassessment job for the indexing request, to replace the given agreement.
 async fn queue_reassessment<R, W, C>(
     ctx: &Ctx<R, W, C>,
+    job_started: Instant,
     agreement_id: &IndexingAgreementId,
     indexing_request_id: &IndexingRequestId,
     deployment_id: &DeploymentId,
@@ -486,19 +577,24 @@ where
         }
     };
     let queue = &ctx.queue;
-    let queued = after_send("queue the reassessment", agreement_id, || async move {
-        queue
-            .reassess_indexing_request(
-                *indexing_request_id,
-                *deployment_id,
-                *deployment_chain_id,
-                num_candidates,
-                // Background: reassessment retry after a proposal failure.
-                JobPriority::Background,
-            )
-            .await
-            .map_err(queue_error)
-    })
+    let queued = after_send(
+        "queue the reassessment",
+        agreement_id,
+        job_started,
+        || async move {
+            queue
+                .reassess_indexing_request(
+                    *indexing_request_id,
+                    *deployment_id,
+                    *deployment_chain_id,
+                    num_candidates,
+                    // Background: reassessment retry after a proposal failure.
+                    JobPriority::Background,
+                )
+                .await
+                .map_err(queue_error)
+        },
+    )
     .await;
     if let Err(err) = queued {
         tracing::error!(error=%err, "Failed to queue task: 'reassess_indexing_request'");
@@ -510,7 +606,10 @@ where
 
 #[cfg(test)]
 mod tests {
-    use std::sync::{Arc, Mutex};
+    use std::{
+        collections::HashSet,
+        sync::{Arc, Mutex},
+    };
 
     use async_trait::async_trait;
     use dipper_core::ids::IndexingRequestId;
@@ -545,6 +644,10 @@ mod tests {
         write_attempts: u32,
         /// How long each write made after the send takes.
         write_delay: Duration,
+        /// How many more status writes land but lose their reply, so they report a failure.
+        lost_replies: u32,
+        /// How many more deletions of pending cancellations fail.
+        delete_failures: u32,
         agreement: Option<IndexingAgreement>,
         request: Option<IndexingRequest>,
         marked_rejected: Vec<(IndexingAgreementId, Option<String>)>,
@@ -564,6 +667,32 @@ mod tests {
         async fn wait_to_write(&self) {
             let delay = self.state.lock().unwrap().write_delay;
             tokio::time::sleep(delay).await;
+        }
+
+        /// Moves a `Created` agreement to `status`, as the database only updates one still
+        /// `Created`.
+        fn set_status(
+            state: &mut MockRegistryState,
+            status: IndexingAgreementStatus,
+        ) -> crate::registry::Result<()> {
+            if let Some(agreement) = state.agreement.as_mut() {
+                if agreement.status != IndexingAgreementStatus::Created {
+                    return Err(crate::registry::Error::NoRecordsUpdated);
+                }
+                agreement.status = status;
+            }
+            Ok(())
+        }
+
+        /// Reports a write that landed as failed while `lost_replies` lasts.
+        fn lose_reply(state: &mut MockRegistryState) -> crate::registry::Result<()> {
+            if state.lost_replies > 0 {
+                state.lost_replies -= 1;
+                return Err(crate::registry::Error::BackendError(
+                    dipper_pgregistry::Error::DbError(sqlx::Error::PoolTimedOut),
+                ));
+            }
+            Ok(())
         }
 
         /// Counts a write and fails it while `write_failures` lasts.
@@ -677,8 +806,9 @@ mod tests {
             self.wait_to_write().await;
             let mut state = self.state.lock().unwrap();
             Self::write(&mut state)?;
+            Self::set_status(&mut state, IndexingAgreementStatus::Unresponsive)?;
             state.marked_failed.push(*id);
-            Ok(())
+            Self::lose_reply(&mut state)
         }
 
         async fn update_offer_tx_hash(
@@ -738,10 +868,11 @@ mod tests {
             self.wait_to_write().await;
             let mut state = self.state.lock().unwrap();
             Self::write(&mut state)?;
+            Self::set_status(&mut state, IndexingAgreementStatus::Rejected)?;
             state
                 .marked_rejected
                 .push((*id, rejection_reason.map(|s| s.to_string())));
-            Ok(())
+            Self::lose_reply(&mut state)
         }
 
         async fn get_accepted_on_chain_agreements(
@@ -861,6 +992,12 @@ mod tests {
             self.wait_to_write().await;
             let mut state = self.state.lock().unwrap();
             Self::write(&mut state)?;
+            if state.delete_failures > 0 {
+                state.delete_failures -= 1;
+                return Err(crate::registry::Error::BackendError(
+                    dipper_pgregistry::Error::DbError(sqlx::Error::PoolTimedOut),
+                ));
+            }
             state.pending_cancellations_deleted = true;
             Ok(())
         }
@@ -884,7 +1021,10 @@ mod tests {
         reassess_calls: Vec<(IndexingRequestId, DeploymentId, ChainId, usize)>,
         /// How many more pushes fail as if the queue's database were down.
         push_failures: u32,
-        submit_offer_calls: usize,
+        /// How many more offer pushes are stored but lose their reply, so they report a failure.
+        lost_push_replies: u32,
+        /// The agreements an offer was queued for.
+        offers: Vec<IndexingAgreementId>,
     }
 
     struct MockQueue {
@@ -939,9 +1079,13 @@ mod tests {
             unimplemented!()
         }
 
+        async fn queued_offers(&self) -> anyhow::Result<HashSet<IndexingAgreementId>> {
+            Ok(self.state.lock().unwrap().offers.iter().copied().collect())
+        }
+
         async fn submit_offer(
             &self,
-            _agreement_id: IndexingAgreementId,
+            agreement_id: IndexingAgreementId,
             _indexing_request_id: IndexingRequestId,
             _indexer_url: Url,
             _deployment_id: DeploymentId,
@@ -953,7 +1097,11 @@ mod tests {
                 state.push_failures -= 1;
                 anyhow::bail!("the queue's database is down");
             }
-            state.submit_offer_calls += 1;
+            state.offers.push(agreement_id);
+            if state.lost_push_replies > 0 {
+                state.lost_push_replies -= 1;
+                anyhow::bail!("the reply from the queue's database was lost");
+            }
             Ok(JobId::default())
         }
     }
@@ -974,72 +1122,90 @@ mod tests {
 
     struct MockIndexerClient {
         response: MockResponse,
+        /// How long the indexer takes to answer.
+        delay: Duration,
     }
 
     impl MockIndexerClient {
+        fn answering_after(mut self, delay: Duration) -> Self {
+            self.delay = delay;
+            self
+        }
+
         fn accepting() -> Self {
             Self {
                 response: MockResponse::Accept,
+                delay: Duration::ZERO,
             }
         }
 
         fn rejecting() -> Self {
             Self {
                 response: MockResponse::Reject,
+                delay: Duration::ZERO,
             }
         }
 
         fn rejecting_price_too_low() -> Self {
             Self {
                 response: MockResponse::RejectPriceTooLow,
+                delay: Duration::ZERO,
             }
         }
 
         fn rejecting_invalid_signature() -> Self {
             Self {
                 response: MockResponse::RejectInvalidSignature,
+                delay: Duration::ZERO,
             }
         }
 
         fn rejecting_unknown_reason() -> Self {
             Self {
                 response: MockResponse::RejectUnknownReason,
+                delay: Duration::ZERO,
             }
         }
 
         fn responding_without_outcome() -> Self {
             Self {
                 response: MockResponse::NoOutcome,
+                delay: Duration::ZERO,
             }
         }
 
         fn rejecting_capacity_exceeded() -> Self {
             Self {
                 response: MockResponse::RejectCapacityExceeded,
+                delay: Duration::ZERO,
             }
         }
 
         fn failing() -> Self {
             Self {
                 response: MockResponse::Fail,
+                delay: Duration::ZERO,
             }
         }
 
         fn busy() -> Self {
             Self {
                 response: MockResponse::Busy,
+                delay: Duration::ZERO,
             }
         }
 
         fn unavailable() -> Self {
             Self {
                 response: MockResponse::Unavailable,
+                delay: Duration::ZERO,
             }
         }
 
         fn rejecting_with_detail(detail: &str) -> Self {
             Self {
                 response: MockResponse::RejectWithDetail(detail.to_string()),
+                delay: Duration::ZERO,
             }
         }
     }
@@ -1053,6 +1219,7 @@ mod tests {
             _terms: IndexingAgreementTerms,
             _nonce_uuid: uuid::Uuid,
         ) -> Result<SubmitAgreementProposalResponse, DipsError> {
+            tokio::time::sleep(self.delay).await;
             match &self.response {
                 MockResponse::Accept => Ok(SubmitAgreementProposalResponse {
                     outcome: Some(Outcome::Accepted(Accepted {})),
@@ -1351,7 +1518,66 @@ mod tests {
         let result = handle(case.ctx, &case.message).await;
 
         assert!(result.is_ok(), "{result:?}");
-        assert_eq!(case.queue.lock().unwrap().submit_offer_calls, 1);
+        assert_eq!(case.queue.lock().unwrap().offers.len(), 1);
+    }
+
+    /// An offer push that was stored but lost its reply is found queued on the retry, rather than
+    /// queued a second time and sent on-chain twice.
+    #[tokio::test(start_paused = true)]
+    async fn an_offer_queued_with_its_reply_lost_is_not_queued_twice() {
+        let case = follow_up_case(MockIndexerClient::accepting());
+        case.queue.lock().unwrap().lost_push_replies = 1;
+
+        let result = handle(case.ctx, &case.message).await;
+
+        assert!(result.is_ok(), "{result:?}");
+        assert_eq!(case.queue.lock().unwrap().offers.len(), 1);
+    }
+
+    /// A status write that landed but lost its reply finds the status already set on the retry,
+    /// so the job goes on to the rest of its steps instead of failing.
+    #[tokio::test(start_paused = true)]
+    async fn a_status_write_whose_reply_was_lost_is_read_back_not_failed() {
+        let case = follow_up_case(MockIndexerClient::rejecting());
+        case.registry.lock().unwrap().lost_replies = 1;
+
+        let result = handle(case.ctx, &case.message).await;
+
+        assert!(result.is_ok(), "{result:?}");
+        let state = case.registry.lock().unwrap();
+        assert_eq!(state.marked_rejected.len(), 1);
+        assert!(state.pending_cancellations_deleted);
+        assert_eq!(case.queue.lock().unwrap().reassess_calls.len(), 1);
+    }
+
+    /// Clearing the pending cancellations and queueing the reassessment are tried again too.
+    #[tokio::test(start_paused = true)]
+    async fn a_cleanup_and_a_reassessment_that_fail_after_sending_are_tried_again() {
+        let case = follow_up_case(MockIndexerClient::rejecting());
+        case.registry.lock().unwrap().delete_failures = 1;
+        case.queue.lock().unwrap().push_failures = 1;
+
+        let result = handle(case.ctx, &case.message).await;
+
+        assert!(result.is_ok(), "{result:?}");
+        assert!(case.registry.lock().unwrap().pending_cancellations_deleted);
+        assert_eq!(case.queue.lock().unwrap().reassess_calls.len(), 1);
+    }
+
+    /// An indexer that answers a minute before the job's timeout leaves no time for retries, so
+    /// none is made: the job must end before the timeout cancels it and runs it again.
+    #[tokio::test(start_paused = true)]
+    async fn a_proposal_answered_late_in_the_job_retries_nothing() {
+        let case = follow_up_case(
+            MockIndexerClient::failing()
+                .answering_after(PROCESS_JOB_TIMEOUT - Duration::from_secs(60)),
+        );
+        case.registry.lock().unwrap().write_failures = u32::MAX;
+
+        let result = handle(case.ctx, &case.message).await;
+
+        assert!(matches!(result, Err(JobError::Fatal(_))), "{result:?}");
+        assert_eq!(case.registry.lock().unwrap().write_attempts, 1);
     }
 
     /// The reassessment chooses its own number of candidates, so failing to read the request only

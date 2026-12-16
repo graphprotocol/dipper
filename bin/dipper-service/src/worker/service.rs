@@ -914,7 +914,7 @@ where
         + PendingCancellationRegistry
         + crate::network::service::chain_listener::ChainListenerStateRegistry
         + Sync,
-    W: WorkerQueue,
+    W: WorkerQueue + Sync,
     C: IndexerClient,
     I: CandidateSelection,
     T: ChainClient,
