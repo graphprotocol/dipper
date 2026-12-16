@@ -99,10 +99,9 @@ pub struct Ctx {
 /// `IndexerDeploymentLatest` entity from the subgraph on a fixed interval into the cache.
 pub fn new(ctx: Ctx) -> (StopHandle, impl Future<Output = anyhow::Result<()>>) {
     let (stop_handle, rx_stop) = StopHandle::new();
-    let handle = stop_handle;
 
     let fut = run(ctx.cache, ctx.endpoint, ctx.api_key, ctx.interval, rx_stop);
-    (handle, fut)
+    (stop_handle, fut)
 }
 
 async fn run(
