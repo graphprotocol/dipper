@@ -1,6 +1,6 @@
 //! The handle a background service is stopped through.
 
-use std::time::Duration;
+use std::{future::Future, time::Duration};
 
 use tokio::sync::mpsc;
 
@@ -37,6 +37,19 @@ impl StopHandle {
         tokio::time::timeout(limit, self.tx_stop.closed())
             .await
             .is_ok()
+    }
+}
+
+/// A handle that stops its service, so services whose handles also do other things can be
+/// stopped alongside those with a bare [`StopHandle`].
+pub trait Stop: Send + Sync + 'static {
+    /// Signals the service to stop and waits until it has.
+    fn stop(&self) -> impl Future<Output = ()> + Send;
+}
+
+impl Stop for StopHandle {
+    fn stop(&self) -> impl Future<Output = ()> + Send {
+        StopHandle::stop(self)
     }
 }
 

@@ -10,7 +10,7 @@ use url::Url;
 
 use crate::{
     indexer_addresses::{AddressRule, ONLY_FOR_LOCAL_NETWORKS},
-    stop_handle::StopHandle,
+    stop_handle::{Stop, StopHandle},
 };
 
 /// Timeout for subgraph queries.
@@ -65,6 +65,12 @@ impl Handle {
     /// immediately if it is already stopped.
     pub async fn stop(&self) {
         self.stop.stop().await;
+    }
+}
+
+impl Stop for Handle {
+    fn stop(&self) -> impl Future<Output = ()> + Send {
+        Handle::stop(self)
     }
 }
 

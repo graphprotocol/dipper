@@ -6,7 +6,10 @@ use std::{future::Future, time::Duration};
 
 use tokio::sync::mpsc;
 
-use crate::{chain_client::ChainClientError, stop_handle::StopHandle};
+use crate::{
+    chain_client::ChainClientError,
+    stop_handle::{Stop, StopHandle},
+};
 
 /// A backstop on how long `stop` waits for the loop to acknowledge the signal.
 /// The loop drops an in-flight refresh as soon as it is told to stop, so
@@ -28,6 +31,12 @@ impl Handle {
                 "RCA domain refresh did not stop in time; continuing shutdown without it"
             );
         }
+    }
+}
+
+impl Stop for Handle {
+    fn stop(&self) -> impl Future<Output = ()> + Send {
+        Handle::stop(self)
     }
 }
 
