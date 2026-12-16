@@ -80,11 +80,9 @@ pub struct Ctx<R, W, I, T> {
         Arc<dyn SubgraphIndexingAgreementEventsProducer>,
 }
 
-/// Reassess an indexing request against the current IISA target state.
-///
-/// The IISA returns an idempotent target group of indexers that should be assigned
-/// to a deployment. This handler diffs the target group against current active
-/// agreements, canceling stale assignments and creating new ones as needed.
+/// Reassess an indexing request against the current IISA target state: diff the target group of
+/// indexers IISA returns for the deployment, the same for the same state, against the current
+/// active agreements, cancelling stale assignments and creating new ones as needed.
 #[derive(Debug, Serialize, Deserialize)]
 pub struct Message {
     /// The ID of the indexing request
@@ -288,13 +286,9 @@ where
     context.max_agreement_grt_per_30_days =
         Some(ctx.agreement_conf.max_agreement_grt_per_30_days());
 
-    // Select the target group of indexers via IISA. If IISA is unreachable or
-    // refuses the request, the job is retried, by default twice, 1 and then 2
-    // minutes later, and then dropped, rather than falling back to a different
-    // selection mechanism: cancelling existing good indexers to assign random
-    // ones would be destructive, and there is no per-indexer /dips/info
-    // fallback for new requests either. A dropped request waits for the daily
-    // pass, which skips requests less than 1 day old.
+    // If IISA is unreachable or refuses the request, the job is retried, by default twice after 1
+    // then 2 minutes, then dropped. Falling back to another selection could swap good indexers for
+    // random ones. A dropped request waits for the daily pass, which skips requests under 1 day.
     let target_selected: Vec<SelectedIndexer> = match ctx
         .iisa
         .select_indexers(*deployment_id, num_candidates, &context)
@@ -351,9 +345,17 @@ where
         }
     }
 
+    // An agreement that an offer in the target is set to replace is cancelled once that offer is
+    // accepted, and kept if the offer fails, so this pass leaves it alone.
+    let awaiting_replacement =
+        awaiting_replacement(&ctx.registry, &active_agreements, &target_ids).await?;
+
     // Compute the diff. New offers fill only what the agreements kept and the held slots leave
     // of the target, in IISA's order, and never for an indexer holding a slot.
-    let to_cancel: HashSet<&IndexerId> = current_ids.difference(&target_ids).collect();
+    let to_cancel: HashSet<&IndexerId> = current_ids
+        .difference(&target_ids)
+        .filter(|id| !awaiting_replacement.contains(*id))
+        .collect();
     let diff_add_count = target_ids.difference(&current_ids).count();
     let kept = current_ids.intersection(&target_ids).count();
     let room = num_candidates.saturating_sub(held.len() + kept);
@@ -364,12 +366,9 @@ where
         .take(room)
         .collect();
 
-    // Surface the IISA outcome alongside the diff so the operator can tell
-    // "everyone is declined" apart from "we're already synced" without
-    // cross-referencing IISA logs. `requested_num_candidates` vs
-    // `iisa_returned_count` is the key diagnostic — a shortfall means
-    // IISA filtered candidates out (typically the declined/denylist sets),
-    // and `unofferable_count` counts the picks dipper could not offer to.
+    // Logs IISA's outcome with the diff, so "everyone declined" reads apart from "already synced".
+    // `iisa_returned_count` below `requested_num_candidates` means IISA filtered candidates out,
+    // usually declined or denylisted ones. `unofferable_count` counts picks dipper couldn't offer.
     tracing::info!(
         indexing_request_id=%indexing_request_id,
         deployment_id=%deployment_id,
@@ -377,22 +376,16 @@ where
         held_slots = held.len(),
         iisa_returned_count = target_selected.len(),
         current_active_count = current_ids.len(),
+        awaiting_replacement_count = awaiting_replacement.len(),
         to_add_count = to_add.len(),
         to_cancel_count = to_cancel.len(),
         unofferable_count = unofferable,
         "reassessment diff computed"
     );
 
-    // Coverage-shortfall signal (transition-based). Fewer picks dipper can offer
-    // to than requested, because IISA returned fewer or some of its picks have no
-    // usable price or URL, means the request cannot be fully covered. We
-    // fire `n_indexers_unavailable` ONCE, on the transition INTO shortfall, and
-    // clear the latch on recovery -- so it covers the zero-available and
-    // coverage-drop cases (which produce an empty diff and would otherwise be
-    // silent) without re-emitting on every recurring reassessment of a
-    // persistently short request. The atomic latch update makes this retry-safe:
-    // a re-run after a later failure sees the latch already set and does not
-    // re-emit.
+    // Fewer offerable picks than requested (IISA returned fewer, or some lack a price or URL) is a
+    // shortfall. `n_indexers_unavailable` fires once on entering it, even with an empty diff, and
+    // the latch clears on recovery. The atomic latch update keeps a retried run from firing again.
     let offerable_picks = target_selected.len() - unofferable as usize;
     let in_shortfall = offerable_picks < num_candidates;
     let shortfall_changed = ctx
@@ -438,10 +431,9 @@ where
     // Offers wait out a key too new for indexers to trust, held like paced ones.
     let key_wait = ctx.new_key_wait.remaining(time::OffsetDateTime::now_utc());
 
-    // Offer pacing: only create as many agreements as the network can accept
-    // before the deadline, so a burst does not queue offers that expire unaccepted.
-    // Adds left out for held slots count as withheld, so the old agreements they would have
-    // replaced stay until a later pass can replace them.
+    // Offer pacing: create only as many agreements as the network can accept before the deadline,
+    // so a burst does not queue offers that expire unaccepted. Adds left out for held slots count
+    // as withheld, and the agreements they would replace stay until a later pass replaces them.
     let (capped_to_add, offer_pacing_withheld, reserved_cancel_count) = if to_add.is_empty() {
         let reserved = reserved_cancel_count(old_to_cancel.len(), diff_add_count, 0);
         (HashSet::new(), 0usize, reserved)
@@ -488,19 +480,9 @@ where
         )
     };
 
-    // --- Add new agreements FIRST ---
-    // We add before cancelling to prevent under-allocation. Old agreements
-    // stay active until the chain_listener confirms the replacement is
-    // accepted on-chain (see pending cancellations below).
-    //
-    // `now` denominates `terms.deadline` and `terms.ends_at`. The
-    // expiration service compares the deadline against the chain_listener's
-    // persisted chain timestamp; nothing reads `ends_at` back, which is why
-    // the config refuses a fixed agreement length. In production the two clocks track
-    // each other so wall time is fine; in local-network where
-    // `evm_increaseTime` advances chain time independently of wall,
-    // `bypass_chain_clock_defenses` reroutes us to chain time so
-    // freshly created agreements don't appear born-expired.
+    // `now` sets `terms.deadline`, which the expiration service checks against chain time. Wall
+    // time tracks chain time in production. In local-network `evm_increaseTime` moves chain time
+    // alone, so `bypass_chain_clock_defenses` reads chain time to keep new agreements unexpired.
     let now = resolve_deadline_clock(
         ctx.bypass_chain_clock_defenses,
         ctx.chain_listener_chain_id,
@@ -520,6 +502,8 @@ where
     let mut proposed_candidates: Vec<String> = vec![];
     let mut add_failures = unofferable;
     let mut _pending_recorded = 0u32;
+    // Add before cancelling so the request is never short: an agreement being replaced stays until
+    // the chain_listener sees its replacement accepted on-chain.
     for indexer_id in &capped_to_add {
         let NewOffer {
             indexer: candidate,
@@ -539,21 +523,8 @@ where
             proposed_at: now,
         };
 
-        // The RCA's contract caps don't need to be per-chain. At large
-        // subgraph sizes the entity-driven contribution dominates the
-        // per-second base rate, so per-chain variation is noise relative
-        // to that. One flat cap across all chains keeps the on-chain
-        // ceiling meaningful (it actually bites if metadata is bad)
-        // without per-chain accounting that the entity component would
-        // swamp anyway.
-        //
-        // `max_initial_tokens` is set to zero for v1 of the pricing
-        // system. The contract adds `maxInitialTokens` to the first
-        // `collect()`'s allowance on top of `maxOngoingTokensPerSecond *
-        // elapsed`, so any non-zero value lets the first month claim
-        // beyond the configured monthly ceiling. Initial-sync
-        // compensation is left to ongoing rate accumulation while we
-        // gather data on how indexers actually exercise the cap.
+        // 1 flat contract cap for every chain: at large subgraph sizes the per-entity rate swamps
+        // per-chain differences in the base rate, and the cap still bites if metadata is bad.
         let agreement_cap_grt = ctx.agreement_conf.max_agreement_grt_per_30_days();
 
         // The RecurringAgreementManager contract is the payer and is flagged as
@@ -565,6 +536,9 @@ where
             service_provider: candidate.id.into_inner(),
             data_service: ctx.agreement_conf.data_service(),
             ends_at: now.saturating_add(ctx.agreement_conf.duration_seconds()),
+            // 0 for now: the contract adds it to the first collection's allowance, so any other
+            // value lets the first month claim past the monthly ceiling. The ongoing rate pays for
+            // the initial sync instead.
             max_initial_tokens: U256::ZERO,
             max_ongoing_tokens_per_second:
                 super::selection_helpers::grt_per_30_days_to_wei_per_second(agreement_cap_grt),
@@ -698,10 +672,8 @@ where
         }
     }
 
-    // Offers were sent to the IISA candidates (but none accepted on-chain yet):
-    // emit the `proposed` lifecycle event with the candidates proposed this cycle
-    // and the acceptance deadline. Recurring reassessments re-emit when new
-    // additions go out.
+    // Offers went out but none is accepted yet: emit `proposed` with this cycle's candidates and
+    // the acceptance deadline. Later reassessments emit it again when they send new offers.
     if !proposed_candidates.is_empty() {
         ctx.subgraph_indexing_agreements_events_emitter
             .produce_subgraph_indexing_agreement_proposed(
@@ -935,13 +907,9 @@ where
 
 #[cfg(test)]
 mod lifecycle_event_tests {
-    //! Validates the three lifecycle-event emits of [`handle`]:
-    //! `n_indexers_unavailable`, `proposed`, and `terminated`.
-    //!
-    //! Each test drives the real handler against in-memory mocks of every
-    //! generic bound (registry, queue, IISA, chain client) plus a
-    //! [`CapturingEventsProducer`] so it can assert exactly which events were
-    //! emitted (and with which payloads), and that no others fire.
+    //! Drives the real [`handle`] against in-memory mocks of the registry, queue, IISA and chain
+    //! client, with a [`CapturingEventsProducer`] to assert exactly which lifecycle events fire
+    //! (`n_indexers_unavailable`, `proposed`, `terminated`) and with which payloads.
 
     use std::{
         collections::{BTreeMap, HashMap, HashSet},
@@ -1224,6 +1192,10 @@ mod lifecycle_event_tests {
         declined: HashMap<DeploymentId, Vec<IndexerId>>,
         /// Per deployment, the indexers reported as holding an agreement on it.
         pending: HashMap<DeploymentId, Vec<IndexerId>>,
+        /// Per offer, the agreements it is set to cancel once accepted.
+        pending_cancellations: HashMap<IndexingAgreementId, Vec<IndexingAgreementId>>,
+        /// When true, reading an offer's pending cancellations fails.
+        pending_lookup_fails: bool,
     }
 
     #[async_trait]
@@ -1410,9 +1382,18 @@ mod lifecycle_event_tests {
     impl PendingCancellationRegistry for MockRegistry {
         async fn get_pending_cancellations_by_new_agreement(
             &self,
-            _new_agreement_id: IndexingAgreementId,
+            new_agreement_id: IndexingAgreementId,
         ) -> RegistryResult<Vec<PendingCancellation>> {
-            unimplemented!()
+            if self.pending_lookup_fails {
+                return Err(crate::registry::Error::NoRecordsUpdated);
+            }
+            Ok(self
+                .pending_cancellations
+                .get(&new_agreement_id)
+                .into_iter()
+                .flatten()
+                .map(|&old_agreement_id| PendingCancellation { old_agreement_id })
+                .collect())
         }
         async fn delete_pending_cancellations_by_new_agreement(
             &self,
@@ -1969,10 +1950,9 @@ mod lifecycle_event_tests {
         assert_eq!(declined, vec![&member, &outsider]);
     }
 
-    /// IISA is asked only about the deployment being reassessed, yet still gets every indexer
-    /// the reassessment keeps from a new offer there. Each kind of hold-back is added to the
-    /// deployment's declines at a different step, and declines and agreements recorded on 1,000
-    /// other deployments stay out of the request.
+    /// IISA is asked only about the deployment being reassessed, yet gets every indexer held back
+    /// from a new offer there, each kind added to its declines at a different step. Declines and
+    /// agreements on 1,000 other deployments stay out of the request.
     #[tokio::test]
     async fn asks_iisa_about_only_the_deployment_it_reassesses() {
         let member = indexer_id(0x70);
@@ -2478,10 +2458,9 @@ mod lifecycle_event_tests {
 
     #[tokio::test]
     async fn emits_n_indexers_unavailable_when_iisa_returns_fewer() {
-        // Request of 3, IISA returns 1 resolvable candidate, no current
-        // agreements: the diff has a real addition (to_add = {new}) AND the
-        // selection falls short (1 < 3), so the handler emits exactly one
-        // NIndexersUnavailable (alongside the Proposed for the queued add).
+        // Request of 3, IISA returns 1 resolvable candidate, no current agreements: the diff adds
+        // 1 (to_add = {new}) and selection falls short (1 < 3), so the handler emits exactly one
+        // NIndexersUnavailable alongside the Proposed for the queued add.
         let new_idx = indexer_id(0x21);
         let mut snapshot = indexer_urls::Snapshot::new();
         snapshot.insert(new_idx, indexer_url());
@@ -2529,10 +2508,9 @@ mod lifecycle_event_tests {
 
     #[tokio::test]
     async fn shortfall_fires_up_front_even_if_deadline_clock_read_fails() {
-        // The shortfall signal is evaluated up front (before the diff is applied
-        // and before `resolve_deadline_clock`), so entering shortfall fires the
-        // event even if a later step -- here the bypass-path deadline-clock read --
-        // fails the job. The latch makes the subsequent retry idempotent.
+        // The shortfall signal is evaluated before the diff is applied and before
+        // `resolve_deadline_clock`, so it fires even if a later step (here the bypass-path clock
+        // read) fails the job. The latch makes the retry idempotent.
         let new_idx = indexer_id(0x21);
         let mut snapshot = indexer_urls::Snapshot::new();
         snapshot.insert(new_idx, indexer_url());
@@ -2665,10 +2643,8 @@ mod lifecycle_event_tests {
 
     #[tokio::test]
     async fn emits_shortfall_when_zero_indexers_available() {
-        // Item 3: a brand-new request for which IISA returns ZERO candidates -- the
-        // worst-case shortage. The diff is empty (nothing to add or cancel), which
-        // the old `!to_add` gate left silent. The transition model fires on
-        // entering shortfall regardless of the empty diff.
+        // A brand-new request for which IISA returns 0 candidates, the worst shortage. The diff is
+        // empty (nothing to add or cancel), yet entering shortfall still fires the event.
         let events = CapturingEventsProducer::new();
         let ctx = build_ctx(
             MockRegistry::default(), // no current agreements, latch false
@@ -2770,12 +2746,157 @@ mod lifecycle_event_tests {
         assert!(queue.proposals.lock().unwrap().is_empty());
     }
 
+    /// What a run cancelled, read from the mocks after it.
+    struct Cancelled {
+        on_chain: Arc<Mutex<Vec<[u8; 16]>>>,
+        marked_cancelling: Arc<Mutex<Vec<IndexingAgreementId>>>,
+        marked_cancelled: Arc<Mutex<Vec<IndexingAgreementId>>>,
+    }
+
+    impl Cancelled {
+        fn of(ctx: &Ctx<MockRegistry, MockQueue, MockIisa, MockChainClient>) -> Self {
+            Self {
+                on_chain: Arc::clone(&ctx.chain_client.cancelled),
+                marked_cancelling: Arc::clone(&ctx.registry.marked_cancelling),
+                marked_cancelled: Arc::clone(&ctx.registry.marked_cancelled),
+            }
+        }
+
+        fn assert_nothing(&self) {
+            assert!(self.on_chain.lock().unwrap().is_empty());
+            assert!(self.marked_cancelling.lock().unwrap().is_empty());
+            assert!(self.marked_cancelled.lock().unwrap().is_empty());
+        }
+    }
+
+    /// A rerun while the replacement offer waits for an answer keeps the agreement it replaces.
+    /// The offer cancels that agreement once accepted, and keeps it if the offer fails.
+    #[tokio::test]
+    async fn keeps_an_agreement_while_its_replacement_is_only_offered() {
+        let old = agreement(indexer_id(0x31), IndexingAgreementStatus::AcceptedOnChain);
+        let offer = agreement(indexer_id(0x32), IndexingAgreementStatus::Created);
+        let queue = MockQueue::default();
+        let ctx = build_ctx(
+            MockRegistry {
+                pending_cancellations: HashMap::from([(offer.id, vec![old.id])]),
+                active_agreements: vec![old, offer.clone()],
+                ..Default::default()
+            },
+            MockIisa {
+                selected: vec![selected(offer.indexer.id)],
+                ..Default::default()
+            },
+            queue.clone(),
+            MockChainClient::default(),
+            CapturingEventsProducer::new(),
+            indexer_urls::Snapshot::new(),
+        );
+        let cancelled = Cancelled::of(&ctx);
+
+        run(ctx, 1).await.expect("handler ok");
+
+        cancelled.assert_nothing();
+        assert!(queue.proposals.lock().unwrap().is_empty());
+    }
+
+    /// A rerun that holds an offer back keeps every agreement being swapped out: the one whose
+    /// replacement waits for an answer, and the one whose replacement is not offered yet.
+    #[tokio::test]
+    async fn keeps_both_agreements_of_a_half_offered_swap_while_offers_are_held() {
+        let first_old = agreement(indexer_id(0x41), IndexingAgreementStatus::AcceptedOnChain);
+        let second_old = agreement(indexer_id(0x42), IndexingAgreementStatus::AcceptedOnChain);
+        let offer = agreement(indexer_id(0x43), IndexingAgreementStatus::Created);
+        let not_offered = indexer_id(0x44);
+        let mut snapshot = indexer_urls::Snapshot::new();
+        snapshot.insert(not_offered, url_of(not_offered));
+        let queue = MockQueue::default();
+        let mut ctx = build_ctx(
+            MockRegistry {
+                pending_cancellations: HashMap::from([(offer.id, vec![first_old.id])]),
+                active_agreements: vec![first_old, second_old, offer.clone()],
+                ..Default::default()
+            },
+            MockIisa {
+                selected: vec![selected(offer.indexer.id), selected(not_offered)],
+                ..Default::default()
+            },
+            queue.clone(),
+            MockChainClient::default(),
+            CapturingEventsProducer::new(),
+            snapshot,
+        );
+        ctx.new_key_wait = KeyWait::until(OffsetDateTime::now_utc() + Duration::from_secs(60));
+        let cancelled = Cancelled::of(&ctx);
+
+        let result = run(ctx, 2).await;
+
+        assert!(matches!(result, Err(JobError::Deferred(_))), "{result:?}");
+        cancelled.assert_nothing();
+        assert!(queue.proposals.lock().unwrap().is_empty());
+    }
+
+    /// Cancelling the request withdraws the offer, so the agreement it was to replace goes too.
+    #[tokio::test]
+    async fn cancels_both_sides_of_a_swap_when_the_request_is_cancelled() {
+        let old = agreement(indexer_id(0x51), IndexingAgreementStatus::AcceptedOnChain);
+        let offer = agreement(indexer_id(0x52), IndexingAgreementStatus::Created);
+        let ctx = build_ctx(
+            MockRegistry {
+                pending_cancellations: HashMap::from([(offer.id, vec![old.id])]),
+                active_agreements: vec![old.clone(), offer.clone()],
+                ..Default::default()
+            },
+            MockIisa::default(),
+            MockQueue::default(),
+            MockChainClient::default(),
+            CapturingEventsProducer::new(),
+            indexer_urls::Snapshot::new(),
+        );
+        let cancelled = Cancelled::of(&ctx);
+
+        run(ctx, 0).await.expect("handler ok");
+
+        let on_chain: HashSet<_> = cancelled.on_chain.lock().unwrap().iter().copied().collect();
+        assert_eq!(
+            on_chain,
+            HashSet::from([*old.id.as_bytes(), *offer.id.as_bytes()])
+        );
+    }
+
+    /// A failed read of what an offer is set to replace may succeed later, so the job retries.
+    #[tokio::test]
+    async fn retries_when_it_cannot_read_what_an_offer_replaces() {
+        let offer = agreement(indexer_id(0x62), IndexingAgreementStatus::Created);
+        let ctx = build_ctx(
+            MockRegistry {
+                active_agreements: vec![
+                    agreement(indexer_id(0x61), IndexingAgreementStatus::AcceptedOnChain),
+                    offer.clone(),
+                ],
+                pending_lookup_fails: true,
+                ..Default::default()
+            },
+            MockIisa {
+                selected: vec![selected(offer.indexer.id)],
+                ..Default::default()
+            },
+            MockQueue::default(),
+            MockChainClient::default(),
+            CapturingEventsProducer::new(),
+            indexer_urls::Snapshot::new(),
+        );
+        let cancelled = Cancelled::of(&ctx);
+
+        let result = run(ctx, 1).await;
+
+        assert!(matches!(result, Err(JobError::Retryable(..))), "{result:?}");
+        cancelled.assert_nothing();
+    }
+
     #[tokio::test]
     async fn emits_shortfall_when_coverage_drops_below_target() {
-        // Item 9: an indexer leaves the target group and IISA can't replace it, so
-        // coverage falls below the requested count. The diff is cancel-only
-        // (to_add empty), which the old gate left silent for a proposed-only
-        // leaver. The transition model fires the shortfall.
+        // An indexer leaves the target group and IISA can't replace it, so coverage falls below
+        // the requested count. The diff only cancels (to_add empty), yet the shortfall still fires.
         let leaving = indexer_id(0x11);
         let events = CapturingEventsProducer::new();
         let registry = MockRegistry {
@@ -2822,13 +2943,9 @@ mod lifecycle_event_tests {
 
     #[tokio::test]
     async fn emits_proposed_on_add_and_does_not_emit_terminated_for_accepted_cancel() {
-        // Target = {new}, current = {old_paired, old_unpaired} (both
-        // AcceptedOnChain). With one add and two cancels, the add loop pairs the
-        // new agreement with the FIRST old agreement (atomic replacement), and the
-        // second, unpaired old agreement reaches the cancel loop. It was
-        // AcceptedOnChain, so reassess records its cancel audit -- but does NOT
-        // emit `terminated` (the chain_listener sweep is the sole emitter now).
-        // Net: exactly one `proposed`, zero `terminated`.
+        // Target {new}, current {old_paired, old_unpaired}, both accepted: the add pairs with the
+        // first old agreement and the second reaches the cancel loop, which records its cancel but
+        // leaves `terminated` to the chain_listener sweep. Net: 1 `proposed`, 0 `terminated`.
         let new_idx = indexer_id(0x22);
         let old_paired = indexer_id(0x33);
         let old_unpaired = indexer_id(0x34);
@@ -2900,10 +3017,9 @@ mod lifecycle_event_tests {
 
     #[tokio::test]
     async fn never_accepted_unpaired_cancel_does_not_emit_terminated() {
-        // Both old agreements were never accepted on-chain (Created). One add
-        // pairs with the first old agreement; the second, unpaired old agreement
-        // reaches the cancel loop but, never accepted, must NOT emit `terminated`.
-        // The add still emits `proposed`. Net: exactly one event, a `proposed`.
+        // Both old agreements are Created, never accepted. The add pairs with the first; the second
+        // reaches the cancel loop and, never accepted, must not emit `terminated`. Net: exactly 1
+        // event, the add's `proposed`.
         let new_idx = indexer_id(0x44);
         let old_paired = indexer_id(0x55);
         let old_unpaired = indexer_id(0x56);
@@ -3184,6 +3300,34 @@ fn unmarked(
     Unpaired::Failed
 }
 
+/// The indexers whose agreement in `active` an unanswered offer in the target is set to cancel
+/// once accepted. An offer the target drops is withdrawn in this pass, so it keeps nothing.
+async fn awaiting_replacement<R>(
+    registry: &R,
+    active: &[crate::registry::IndexingAgreement],
+    target_ids: &HashSet<IndexerId>,
+) -> JobResult<HashSet<IndexerId>>
+where
+    R: PendingCancellationRegistry + Sync,
+{
+    let mut replaced = HashSet::new();
+    for offer in active.iter().filter(|agreement| {
+        agreement.status == IndexingAgreementStatus::Created
+            && target_ids.contains(&agreement.indexer.id)
+    }) {
+        let pending = registry
+            .get_pending_cancellations_by_new_agreement(offer.id)
+            .await
+            .map_err(|err| JobError::Retryable(err.into(), Duration::from_secs(5)))?;
+        replaced.extend(pending.into_iter().map(|pending| pending.old_agreement_id));
+    }
+    Ok(active
+        .iter()
+        .filter(|agreement| replaced.contains(&agreement.id))
+        .map(|agreement| agreement.indexer.id)
+        .collect())
+}
+
 /// Olds reserved from cancellation: one per add-cancel pairing lost to a
 /// withheld addition. Olds beyond the pairing count are true surplus (IISA
 /// dropped them outright) and cancel immediately regardless of pacing.
@@ -3191,10 +3335,9 @@ fn reserved_cancel_count(cancels: usize, total_adds: usize, admitted_adds: usize
     cancels.min(total_adds) - cancels.min(admitted_adds)
 }
 
-/// Whether the pass can defer before selection because the global in-flight
-/// window is full: a full window blocks adds, so only a request still wanting
-/// growth (num_candidates > active) waits. Shrinks (0 = user cancel) and
-/// satisfied requests proceed; an IISA-ordered swap for a growing request waits.
+/// Whether the pass can defer before selection because the global in-flight window is full. That
+/// blocks only adds, so only a request still wanting growth (num_candidates > active) waits,
+/// swaps included. Shrinks (0 = user cancel) and satisfied requests proceed.
 fn should_defer_saturated(
     global_in_flight: u64,
     global_cap: Option<u32>,
