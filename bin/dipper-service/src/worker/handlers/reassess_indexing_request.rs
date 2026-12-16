@@ -15,7 +15,7 @@ use thegraph_core::{
     alloy::primitives::{ChainId, U256},
 };
 
-use super::selection_context::gather_selection_context;
+use super::{selection_context::gather_selection_context, selection_helpers::price_ceilings_for};
 use crate::{
     chain_client::ChainClient,
     config::{IndexingAgreementChainPrices, IndexingAgreementConfig},
@@ -237,12 +237,7 @@ where
 
     // Cap the breaker's pool to indexers dipper could actually pay on this chain, so
     // the denominator matches the indexers the unresponsive numerator is drawn from.
-    let ceilings = PriceCeilings {
-        max_grt_per_30_days: Some(ctx.agreement_conf.max_grt_per_30_days_for(&chain_name)),
-        max_grt_per_billion_entities_per_30_days: Some(
-            ctx.agreement_conf.max_grt_per_billion_entities_per_30_days,
-        ),
-    };
+    let ceilings = price_ceilings_for(&ctx.agreement_conf, &chain_name);
 
     // Per-chain mass-unresponsive breaker: when a large fraction of this chain's
     // DIPs-accepting pool is unresponsive at once it's a dipper-side outage, so

@@ -10,7 +10,7 @@ use std::{
 };
 
 use dipper_core::ids::IndexingRequestId;
-use dipper_iisa::{CandidateSelection, DipsAcceptingSnapshot, PriceCeilings};
+use dipper_iisa::{CandidateSelection, DipsAcceptingSnapshot};
 use graph_networks_registry::NetworksRegistry;
 use thegraph_core::{IndexerId, alloy::primitives::ChainId};
 use time::OffsetDateTime;
@@ -24,7 +24,7 @@ use crate::{
     stop_handle::StopHandle,
     worker::{
         DipsAcceptingCache, add_declined, is_active_agreement, offerable_indexers,
-        resolve_chain_name,
+        price_ceilings_for, resolve_chain_name,
         service::{JobPriority, WorkerQueue},
         withheld_unless_dipper_fault,
     },
@@ -380,15 +380,13 @@ where
         );
         return Ok(None);
     };
-    let ceilings = PriceCeilings {
-        max_grt_per_30_days: Some(ctx.agreement_conf.max_grt_per_30_days_for(&chain)),
-        max_grt_per_billion_entities_per_30_days: Some(
-            ctx.agreement_conf.max_grt_per_billion_entities_per_30_days,
-        ),
-    };
     let Some(dips) = ctx
         .dips_accepting_cache
-        .get_or_fetch(&ctx.iisa, &chain, ceilings)
+        .get_or_fetch(
+            &ctx.iisa,
+            &chain,
+            price_ceilings_for(&ctx.agreement_conf, &chain),
+        )
         .await
     else {
         tracing::warn!(
@@ -508,7 +506,7 @@ mod tests {
     use std::sync::Mutex;
 
     use async_trait::async_trait;
-    use dipper_iisa::{SelectedIndexer, SelectionContext, SelectionError};
+    use dipper_iisa::{PriceCeilings, SelectedIndexer, SelectionContext, SelectionError};
     use thegraph_core::{DeploymentId, alloy::primitives::Address};
 
     use super::*;
