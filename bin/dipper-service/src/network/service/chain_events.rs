@@ -332,19 +332,15 @@ struct SubgraphBlock {
 }
 
 impl SubgraphEventSource {
-    /// Create a new subgraph event source.
-    #[expect(
-        clippy::expect_used,
-        reason = "predates this lint; fix when next touched"
-    )]
-    pub fn new(config: SubgraphEventSourceConfig) -> Self {
-        let http = reqwest::Client::builder()
-            .timeout(config.request_timeout)
-            .build()
-            .expect("Failed to build HTTP client");
-        let subgraph = subgraph::Client::new(http, config.endpoint.clone(), config.api_key.clone());
+    /// Create a new subgraph event source. Fails when its HTTP client can't be built.
+    pub fn new(config: SubgraphEventSourceConfig) -> Result<Self, reqwest::Error> {
+        let subgraph = subgraph::Client::new(
+            config.endpoint.clone(),
+            config.api_key.clone(),
+            config.request_timeout,
+        )?;
 
-        Self { subgraph, config }
+        Ok(Self { subgraph, config })
     }
 
     /// Execute a query with exponential backoff retry.
@@ -1319,6 +1315,7 @@ mod tests {
             wall_clock_skew_tolerance_secs: 60,
             bypass_chain_clock_defenses: false,
         })
+        .unwrap()
     }
 
     fn event_source_for(server: &wiremock::MockServer) -> SubgraphEventSource {
