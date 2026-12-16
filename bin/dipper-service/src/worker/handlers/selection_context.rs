@@ -1,11 +1,15 @@
 //! Shared utilities for gathering IISA selection context.
 
-use std::collections::{HashMap, HashSet};
+use std::{
+    collections::{HashMap, HashSet},
+    future::Future,
+};
 
 use dipper_iisa::SelectionContext;
 use thegraph_core::{DeploymentId, IndexerId, alloy::primitives::ChainId};
 
 use crate::{
+    config::IndexingAgreementConfig,
     network::service::entity_count_cache::{Claims, EntityCountCache},
     registry::{
         AgreementFeeRate, AgreementRegistry, IndexerDenylistRegistry, IndexingAgreement,
@@ -23,19 +27,156 @@ const WEI_PER_GRT: f64 = 1e18;
 /// Fewest indexers held back at once that can point at a fault on dipper's side.
 const MIN_WITHHELD_FOR_DIPPER_FAULT: usize = 2;
 
+/// How a caller waits on each registry read [`OfferExclusions::load`] makes, and what a failed
+/// read becomes.
+pub(crate) trait AwaitReads {
+    type Error;
+
+    fn read<T: Send>(
+        &self,
+        read: impl Future<Output = crate::registry::Result<T>> + Send,
+    ) -> impl Future<Output = Result<T, Self::Error>> + Send;
+}
+
+/// Wait for each read as long as it takes, and keep the registry's error.
+pub(crate) struct Untimed;
+
+impl AwaitReads for Untimed {
+    type Error = crate::registry::Error;
+
+    fn read<T: Send>(
+        &self,
+        read: impl Future<Output = crate::registry::Result<T>> + Send,
+    ) -> impl Future<Output = Result<T, Self::Error>> + Send {
+        read
+    }
+}
+
+/// What dipper's records say keeps indexers from a new offer, read once for selection and the
+/// top-up pass alike: declines within their lookbacks, the denylist, and who is withheld or benched
+/// on every subgraph. Unresponsive indexers are read apart, as the two treat them differently.
+pub(crate) struct OfferExclusions {
+    declined: HashMap<DeploymentId, Vec<IndexerId>>,
+    denylist: Vec<IndexerId>,
+    denied: HashSet<IndexerId>,
+    /// Indexers that stopped accepting offers, until their test offer is due. They are declined,
+    /// not denylisted: IISA would drop a denylisted group member, cancelling an agreement it may
+    /// still serve, when it has only stopped taking new ones.
+    withheld: Vec<IndexerId>,
+    /// Trust covers the whole indexer, so a refusal of dipper's key on any subgraph benches it.
+    untrusting: Vec<IndexerId>,
+    /// The request limit covers the indexer's whole DIPs server, so being too busy for an offer on
+    /// any subgraph benches it.
+    busy: Vec<IndexerId>,
+}
+
+impl OfferExclusions {
+    /// Read the 5 lists with the lookbacks in `conf`, each read awaited through `reads`. Denylisted
+    /// indexers are left out of the withheld and benched ones, which they already cover.
+    pub(crate) async fn load<R, A>(
+        registry: &R,
+        conf: &IndexingAgreementConfig,
+        reads: &A,
+    ) -> Result<Self, A::Error>
+    where
+        R: AgreementRegistry + IndexerDenylistRegistry,
+        A: AwaitReads,
+    {
+        let declined = reads
+            .read(registry.get_declined_indexers_by_deployment(
+                conf.declined_indexer_lookback_days,
+                conf.price_rejection_lookback_days,
+                conf.transient_rejection_lookback_minutes,
+                conf.uncertain_rejection_lookback_days,
+            ))
+            .await?;
+        let denylist = reads.read(registry.get_indexer_denylist()).await?;
+        let denied: HashSet<IndexerId> = denylist.iter().copied().collect();
+        let not_denied = |indexers: Vec<IndexerId>| -> Vec<IndexerId> {
+            indexers
+                .into_iter()
+                .filter(|id| !denied.contains(id))
+                .collect()
+        };
+        let withheld =
+            not_denied(withheld_unless_dipper_fault(
+                reads
+                    .read(registry.get_indexers_to_withhold_offers_from(
+                        conf.non_accepting_test_interval_minutes,
+                    ))
+                    .await?,
+            ));
+        let untrusting = not_denied(
+            reads
+                .read(registry.get_indexers_benched_for_not_trusting_dipper())
+                .await?,
+        );
+        let busy = not_denied(
+            reads
+                .read(registry.get_indexers_benched_for_being_busy())
+                .await?,
+        );
+        Ok(Self {
+            declined,
+            denylist,
+            denied,
+            withheld,
+            untrusting,
+            busy,
+        })
+    }
+
+    /// Add to the declined list of `deployment_id` the indexers withheld or benched on every
+    /// subgraph, each once, so they get no new offer there.
+    pub(crate) fn hold_back_on(&mut self, deployment_id: DeploymentId) {
+        add_declined(&mut self.declined, deployment_id, &self.withheld);
+        add_declined(&mut self.declined, deployment_id, &self.untrusting);
+        add_declined(&mut self.declined, deployment_id, &self.busy);
+    }
+
+    /// The indexers declined on each deployment, with those held back where [`Self::hold_back_on`]
+    /// was asked.
+    pub(crate) fn declined(&self) -> &HashMap<DeploymentId, Vec<IndexerId>> {
+        &self.declined
+    }
+
+    pub(crate) fn denylist(&self) -> &[IndexerId] {
+        &self.denylist
+    }
+
+    /// Log, for `deployment_id`, each group of indexers [`Self::hold_back_on`] holds back there.
+    fn log_held_back(&self, deployment_id: DeploymentId) {
+        if !self.withheld.is_empty() {
+            tracing::debug!(
+                deployment_id = %deployment_id,
+                withheld = self.withheld.len(),
+                indexers = ?self.withheld,
+                "withholding new offers from indexers that have stopped accepting them"
+            );
+        }
+        for (indexers, why) in [
+            (&self.untrusting, "benched for not trusting dipper's key"),
+            (&self.busy, "benched for being too busy to take them"),
+        ] {
+            if !indexers.is_empty() {
+                tracing::debug!(
+                    deployment_id = %deployment_id,
+                    held_back = indexers.len(),
+                    indexers = ?indexers,
+                    "withholding new offers from indexers {why}"
+                );
+            }
+        }
+    }
+}
+
 /// Gather the context IISA selects with: the indexers holding this deployment, pending, declined,
 /// held back from offers (benched ones included) or denylisted (unresponsive ones returned apart),
 /// each indexer's estimated DIPs fees and the entities last claimed on the deployment.
-#[allow(clippy::too_many_arguments)]
 pub async fn gather_selection_context<R>(
     registry: &R,
     deployment_id: &DeploymentId,
-    declined_indexer_lookback_days: i32,
-    price_rejection_lookback_days: i32,
-    transient_rejection_lookback_minutes: i32,
-    uncertain_rejection_lookback_days: i32,
-    unresponsive_indexer_lookback_days: i32,
-    non_accepting_test_interval_minutes: i32,
+    conf: &IndexingAgreementConfig,
     deployment_chain_id: ChainId,
     entity_count_cache: &EntityCountCache,
 ) -> JobResult<(SelectionContext, Vec<IndexerId>)>
@@ -46,7 +187,7 @@ where
     let agreements = registry
         .get_indexing_agreements_by_deployment_id(deployment_id)
         .await
-        .map_err(|err| JobError::Fatal(err.into()))?;
+        .map_err(JobError::registry)?;
     let existing_indexers = agreements
         .iter()
         .filter(|a| is_active_agreement(&a.status))
@@ -57,84 +198,26 @@ where
     let pending_agreements = registry
         .get_pending_agreement_indexers_by_deployment(&existing_indexers)
         .await
-        .map_err(|err| JobError::Fatal(err.into()))?;
+        .map_err(JobError::registry)?;
 
-    // Get indexers that declined within their respective lookback periods
-    let mut declined_indexers = registry
-        .get_declined_indexers_by_deployment(
-            declined_indexer_lookback_days,
-            price_rejection_lookback_days,
-            transient_rejection_lookback_minutes,
-            uncertain_rejection_lookback_days,
-        )
+    let mut exclusions = OfferExclusions::load(registry, conf, &Untimed)
         .await
-        .map_err(|err| JobError::Fatal(err.into()))?;
-    exclude_cancelling_indexers(&mut declined_indexers, *deployment_id, &agreements);
-
-    // Get denied indexers that should be excluded from selection
-    let indexer_denylist = registry
-        .get_indexer_denylist()
-        .await
-        .map_err(|err| JobError::Fatal(err.into()))?;
+        .map_err(JobError::registry)?;
+    exclude_cancelling_indexers(&mut exclusions.declined, *deployment_id, &agreements);
 
     // Recently-unresponsive indexers for this chain, deduped against the base denylist.
     // Returned to the caller (not merged here) so the per-chain breaker can apply this
     // exclusion or suppress it during a dipper-side outage.
-    let already_denied: std::collections::HashSet<_> = indexer_denylist.iter().copied().collect();
     let unresponsive_indexers: Vec<IndexerId> = registry
-        .get_unresponsive_indexers(unresponsive_indexer_lookback_days, deployment_chain_id)
+        .get_unresponsive_indexers(conf.unresponsive_indexer_lookback_days, deployment_chain_id)
         .await
-        .map_err(|err| JobError::Fatal(err.into()))?
+        .map_err(JobError::registry)?
         .into_iter()
-        .filter(|id| !already_denied.contains(id))
+        .filter(|id| !exclusions.denied.contains(id))
         .collect();
 
-    // Sent as declined, not denylisted: IISA would drop a denylisted group member, cancelling an
-    // agreement it may still serve, when it has only stopped taking new ones.
-    let withheld = registry
-        .get_indexers_to_withhold_offers_from(non_accepting_test_interval_minutes)
-        .await
-        .map_err(|err| JobError::Fatal(err.into()))?;
-    let withheld: Vec<IndexerId> = withheld_unless_dipper_fault(withheld)
-        .into_iter()
-        .filter(|id| !already_denied.contains(id))
-        .collect();
-    if !withheld.is_empty() {
-        tracing::debug!(
-            deployment_id = %deployment_id,
-            withheld = withheld.len(),
-            indexers = ?withheld,
-            "withholding new offers from indexers that have stopped accepting them"
-        );
-        add_declined(&mut declined_indexers, *deployment_id, &withheld);
-    }
-
-    // Trust covers the whole indexer, so a refusal of dipper's key on any subgraph benches it here.
-    let untrusting = registry
-        .get_indexers_benched_for_not_trusting_dipper()
-        .await
-        .map_err(|err| JobError::Fatal(err.into()))?;
-    hold_back_new_offers(
-        &mut declined_indexers,
-        *deployment_id,
-        &already_denied,
-        untrusting,
-        "benched for not trusting dipper's key",
-    );
-
-    // The request limit covers the indexer's whole DIPs server, so being too busy for an offer on
-    // any subgraph benches it here.
-    let busy = registry
-        .get_indexers_benched_for_being_busy()
-        .await
-        .map_err(|err| JobError::Fatal(err.into()))?;
-    hold_back_new_offers(
-        &mut declined_indexers,
-        *deployment_id,
-        &already_denied,
-        busy,
-        "benched for being too busy to take them",
-    );
+    exclusions.log_held_back(*deployment_id);
+    exclusions.hold_back_on(*deployment_id);
 
     let (optimistic_dips_fees, latest_entity_count) =
         fees_and_latest_entity_count(registry, entity_count_cache, *deployment_id).await?;
@@ -143,8 +226,8 @@ where
         SelectionContext {
             existing_indexers,
             pending_agreements,
-            declined_indexers,
-            indexer_denylist,
+            declined_indexers: exclusions.declined,
+            indexer_denylist: exclusions.denylist,
             optimistic_dips_fees,
             latest_entity_count,
             ..Default::default()
@@ -167,7 +250,7 @@ where
     let rates = registry
         .get_agreement_fee_rates()
         .await
-        .map_err(|err| JobError::Fatal(err.into()))?;
+        .map_err(JobError::registry)?;
 
     let claims = entity_count_cache.read().await;
     let (optimistic_dips_fees, priced) = sum_fee_rates(&rates, &claims);
@@ -267,7 +350,7 @@ fn exclude_cancelling_indexers(
 /// The indexers to hold back from new offers, or none when at least half of those offered to in
 /// the last 24 hours (and at least 2) would be: that many at once points at a fault on dipper's
 /// side, such as a short escrow or a stalled chain reader, rather than at the indexers.
-pub(crate) fn withheld_unless_dipper_fault(withheld: WithheldIndexers) -> Vec<IndexerId> {
+fn withheld_unless_dipper_fault(withheld: WithheldIndexers) -> Vec<IndexerId> {
     let count = withheld.indexers.len();
     if count >= MIN_WITHHELD_FOR_DIPPER_FAULT && count.saturating_mul(2) >= withheld.offered {
         tracing::warn!(
@@ -279,30 +362,6 @@ pub(crate) fn withheld_unless_dipper_fault(withheld: WithheldIndexers) -> Vec<In
         return Vec::new();
     }
     withheld.indexers
-}
-
-/// Decline `indexers` on the deployment, apart from those already denylisted, so they get no new
-/// offer there.
-fn hold_back_new_offers(
-    declined: &mut HashMap<DeploymentId, Vec<IndexerId>>,
-    deployment_id: DeploymentId,
-    already_denied: &HashSet<IndexerId>,
-    indexers: Vec<IndexerId>,
-    why: &str,
-) {
-    let indexers: Vec<IndexerId> = indexers
-        .into_iter()
-        .filter(|id| !already_denied.contains(id))
-        .collect();
-    if !indexers.is_empty() {
-        tracing::debug!(
-            deployment_id = %deployment_id,
-            held_back = indexers.len(),
-            indexers = ?indexers,
-            "withholding new offers from indexers {why}"
-        );
-        add_declined(declined, deployment_id, &indexers);
-    }
 }
 
 /// Add `indexers` to the deployment's declined list, each once, adding no entry for none.
@@ -705,6 +764,105 @@ mod tests {
         assert_eq!(priced, PricedAgreements::default());
     }
 
+    /// A registry holding the 5 lists that keep indexers from a new offer, recording the lookbacks
+    /// it is read with.
+    #[derive(Default)]
+    struct ExclusionLists {
+        declined: HashMap<DeploymentId, Vec<IndexerId>>,
+        denylist: Vec<IndexerId>,
+        withheld: WithheldIndexers,
+        untrusting: Vec<IndexerId>,
+        busy: Vec<IndexerId>,
+        lookbacks: std::sync::Mutex<Vec<i32>>,
+    }
+
+    #[async_trait::async_trait]
+    impl crate::registry::StubAgreementRegistry for ExclusionLists {
+        async fn get_declined_indexers_by_deployment(
+            &self,
+            default_lookback_days: i32,
+            price_lookback_days: i32,
+            transient_lookback_minutes: i32,
+            uncertain_lookback_days: i32,
+        ) -> crate::registry::Result<HashMap<DeploymentId, Vec<IndexerId>>> {
+            self.lookbacks.lock().unwrap().extend([
+                default_lookback_days,
+                price_lookback_days,
+                transient_lookback_minutes,
+                uncertain_lookback_days,
+            ]);
+            Ok(self.declined.clone())
+        }
+        async fn get_indexers_to_withhold_offers_from(
+            &self,
+            test_interval_minutes: i32,
+        ) -> crate::registry::Result<WithheldIndexers> {
+            self.lookbacks.lock().unwrap().push(test_interval_minutes);
+            Ok(self.withheld.clone())
+        }
+        async fn get_indexers_benched_for_not_trusting_dipper(
+            &self,
+        ) -> crate::registry::Result<Vec<IndexerId>> {
+            Ok(self.untrusting.clone())
+        }
+        async fn get_indexers_benched_for_being_busy(
+            &self,
+        ) -> crate::registry::Result<Vec<IndexerId>> {
+            Ok(self.busy.clone())
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl IndexerDenylistRegistry for ExclusionLists {
+        async fn get_indexer_denylist(&self) -> crate::registry::Result<Vec<IndexerId>> {
+            Ok(self.denylist.clone())
+        }
+    }
+
+    /// Holding back on a deployment adds the withheld and benched indexers to its declined list
+    /// after those who declined it, each once and none denylisted, and leaves other deployments
+    /// as they were.
+    #[tokio::test]
+    async fn offer_exclusions_hold_back_the_withheld_and_benched_on_a_deployment() {
+        let (here, other, unseen) = (deployment(1), deployment(2), deployment(3));
+        let registry = ExclusionLists {
+            declined: HashMap::from([(here, vec![indexer('d')]), (other, vec![indexer('e')])]),
+            denylist: vec![indexer('f')],
+            withheld: WithheldIndexers {
+                indexers: vec![indexer('a'), indexer('f')],
+                offered: 10,
+            },
+            untrusting: vec![indexer('b'), indexer('f')],
+            busy: vec![indexer('c'), indexer('a')],
+            ..ExclusionLists::default()
+        };
+        let conf = IndexingAgreementConfig {
+            declined_indexer_lookback_days: 1,
+            price_rejection_lookback_days: 2,
+            transient_rejection_lookback_minutes: 3,
+            uncertain_rejection_lookback_days: 4,
+            non_accepting_test_interval_minutes: 5,
+            ..IndexingAgreementConfig::for_tests()
+        };
+
+        let mut exclusions = OfferExclusions::load(&registry, &conf, &Untimed)
+            .await
+            .expect("the lists are read");
+        exclusions.hold_back_on(here);
+        exclusions.hold_back_on(here);
+        exclusions.hold_back_on(unseen);
+
+        assert_eq!(*registry.lookbacks.lock().unwrap(), [1, 2, 3, 4, 5]);
+        let held_back = [indexer('a'), indexer('b'), indexer('c')];
+        assert_eq!(
+            exclusions.declined()[&here],
+            [&[indexer('d')][..], &held_back].concat()
+        );
+        assert_eq!(exclusions.declined()[&unseen], held_back);
+        assert_eq!(exclusions.declined()[&other], [indexer('e')]);
+        assert_eq!(exclusions.denylist(), [indexer('f')]);
+    }
+
     /// A registry holding nothing but agreement fee rates.
     struct FeeRatesOnly(Vec<AgreementFeeRate>);
 
@@ -775,10 +933,15 @@ mod tests {
         )]);
         let cache = crate::network::service::entity_count_cache::new_cache();
         *cache.write().await = claims(entries);
-        let (context, _) =
-            gather_selection_context(&registry, &deployment_id, 0, 0, 0, 0, 0, 0, 1, &cache)
-                .await
-                .expect("context gathered");
+        let (context, _) = gather_selection_context(
+            &registry,
+            &deployment_id,
+            &IndexingAgreementConfig::for_tests(),
+            1,
+            &cache,
+        )
+        .await
+        .expect("context gathered");
         context
     }
 

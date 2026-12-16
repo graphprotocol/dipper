@@ -58,9 +58,24 @@ pub enum JobError {
     Fatal(#[source] anyhow::Error),
 }
 
+impl JobError {
+    /// The job error for a failed registry call: drop the job.
+    pub fn registry(err: crate::registry::Error) -> Self {
+        Self::Fatal(err.into())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_registry_error_drops_the_job() {
+        assert!(matches!(
+            JobError::registry(crate::registry::Error::NoRecordsUpdated),
+            JobError::Fatal(_)
+        ));
+    }
 
     #[test]
     fn test_backoff_exponential_phase() {

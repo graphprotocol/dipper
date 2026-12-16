@@ -15,7 +15,10 @@ use thegraph_core::{
     alloy::primitives::{ChainId, U256},
 };
 
-use super::{selection_context::gather_selection_context, selection_helpers::price_ceilings_for};
+use super::{
+    selection_context::{add_declined, gather_selection_context},
+    selection_helpers::price_ceilings_for,
+};
 use crate::{
     chain_client::ChainClient,
     config::{IndexingAgreementChainPrices, IndexingAgreementConfig},
@@ -209,12 +212,7 @@ where
     let (mut context, unresponsive) = gather_selection_context(
         &ctx.registry,
         deployment_id,
-        ctx.agreement_conf.declined_indexer_lookback_days,
-        ctx.agreement_conf.price_rejection_lookback_days,
-        ctx.agreement_conf.transient_rejection_lookback_minutes,
-        ctx.agreement_conf.uncertain_rejection_lookback_days,
-        ctx.agreement_conf.unresponsive_indexer_lookback_days,
-        ctx.agreement_conf.non_accepting_test_interval_minutes,
+        &ctx.agreement_conf,
         *deployment_chain_id,
         &ctx.entity_count_cache,
     )
@@ -264,12 +262,11 @@ where
         } else {
             // Sent as declined, which only stops new offers. IISA drops a group member on the
             // denylist, which would cancel an agreement it still serves.
-            let declined = context.declined_indexers.entry(*deployment_id).or_default();
-            for indexer in unresponsive {
-                if !declined.contains(&indexer) {
-                    declined.push(indexer);
-                }
-            }
+            add_declined(
+                &mut context.declined_indexers,
+                *deployment_id,
+                &unresponsive,
+            );
         }
     }
 

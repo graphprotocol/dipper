@@ -14,7 +14,7 @@ pub use reassess_indexing_request::{
     handle as reassess_indexing_request,
 };
 pub(crate) use selection_context::{
-    add_declined, is_active_agreement, offerable_indexers, withheld_unless_dipper_fault,
+    AwaitReads, OfferExclusions, is_active_agreement, offerable_indexers,
 };
 pub(crate) use selection_helpers::{
     grt_per_30_days_to_wei_per_second, price_ceilings_for, resolve_chain_name,
