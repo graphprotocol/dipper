@@ -963,9 +963,9 @@ impl AlloyChainClient {
         })
     }
 
-    /// Send a call to the manager and wait for its receipt, so a reverted or dropped transaction
-    /// is reported as failed, not done: only one that mined without reverting returns its hash.
-    /// `call` labels the metrics, and `warn_not_mined` logs one not seen to mine.
+    /// Send a call to the manager and wait for its receipt, so a reverted or dropped transaction is
+    /// reported as failed, not done: only one that mined without reverting returns its hash. `call`
+    /// labels the metrics, and `warn_not_mined` logs a transaction that was not seen to mine.
     async fn send_and_confirm(
         &self,
         call: &'static str,
