@@ -543,8 +543,9 @@ fn offers_for_new_picks<R, W, I, T>(
 /// What a pass changes to bring the request's agreements to IISA's target.
 #[derive(Debug, PartialEq, Eq)]
 struct Changes {
-    /// Picks to make a new offer to: in IISA's order, only those dipper can offer to, and no more
-    /// than the agreements kept and the held slots leave room for.
+    /// Picks to make a new offer to: only those dipper can offer to, and no more than the
+    /// agreements kept and the held slots leave room for. IISA's order decides which picks fill
+    /// that room, but the set keeps no order: the in-flight caps admit picks by address.
     to_add: HashSet<IndexerId>,
     /// Indexers whose agreement leaves the target, apart from those an offer is set to replace.
     to_cancel: HashSet<IndexerId>,
