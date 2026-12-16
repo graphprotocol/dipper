@@ -23,7 +23,7 @@ uuid.workspace = true
 [dev-dependencies]
 dipper-core = { path = "../dipper-core" }
 fake = { workspace = true, features = ["url"] }
-pgtemp = "0.6.0"
+pgtemp = "0.7.0"
 serde_json.workspace = true
 thegraph-core = { workspace = true, features = ["fake"] }
 tokio = { workspace = true, features = ["macros", "test-util"] }
