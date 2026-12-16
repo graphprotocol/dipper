@@ -112,7 +112,7 @@ pub struct Ctx<Q, R, C, I, T> {
     pub bypass_chain_clock_defenses: bool,
 
     /// The chain ID the chain_listener tracks, used to look up
-    /// `last_processed_block_timestamp` when bypass is on. `None`
+    /// `last_seen_block_timestamp` when bypass is on. `None`
     /// when the chain_listener is not configured.
     pub chain_listener_chain_id: Option<u64>,
 

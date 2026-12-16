@@ -60,15 +60,12 @@ pub struct Ctx<R, W, I, T> {
     pub additional_networks: Arc<BTreeMap<ChainId, String>>,
     pub entity_count_cache: EntityCountCache,
     pub chain_listener_notify: Arc<tokio::sync::Notify>,
-    /// When true, compute agreement deadlines from chain time
-    /// (the chain_listener's persisted `last_processed_block_timestamp`)
-    /// instead of wall clock. See `ChainListenerConfig::bypass_chain_clock_defenses`
-    /// for the rationale and threat-model implications.
+    /// When true, take agreement deadlines from chain time rather than the wall clock: the live
+    /// chain head, or else the newest block time the chain listener read. See
+    /// `ChainListenerConfig::bypass_chain_clock_defenses` for why and the risks.
     pub bypass_chain_clock_defenses: bool,
-    /// Chain ID used to read `last_processed_block_timestamp` from the
-    /// chain_listener state registry when `bypass_chain_clock_defenses`
-    /// is true. `None` disables the bypass path even if the flag is set
-    /// (handler falls back to wall clock with a warning).
+    /// Chain ID whose chain listener state gives that fallback time. `None` leaves the wall clock
+    /// as the only fallback, with a warning.
     pub chain_listener_chain_id: Option<u64>,
     /// Global reassess lock; only one reassessment runs at a time across all
     /// worker loops (see `crate::worker::context::ReassessLock`).
@@ -900,7 +897,7 @@ where
         return Ok(now_secs());
     };
     match registry.get_chain_listener_state(chain_id).await {
-        Ok(Some(state)) => match state.last_processed_block_timestamp {
+        Ok(Some(state)) => match state.last_seen_block_timestamp {
             Some(ts) => Ok(ts),
             None => {
                 tracing::warn!(
@@ -1454,6 +1451,7 @@ mod lifecycle_event_tests {
             _chain_id: u64,
             _cursor: &crate::network::service::chain_events::Cursor,
             _last_processed_block_timestamp: Option<u64>,
+            _last_seen_block_timestamp: Option<u64>,
         ) -> RegistryResult<()> {
             unimplemented!()
         }
@@ -3623,6 +3621,7 @@ mod deadline_clock_tests {
             _chain_id: u64,
             _cursor: &Cursor,
             _last_processed_block_timestamp: Option<u64>,
+            _last_seen_block_timestamp: Option<u64>,
         ) -> Result<(), crate::registry::Error> {
             Ok(())
         }
@@ -3634,6 +3633,7 @@ mod deadline_clock_tests {
             last_processed_block: 1,
             last_processed_id: None,
             last_processed_block_timestamp: ts,
+            last_seen_block_timestamp: ts,
         }
     }
 
@@ -3692,6 +3692,26 @@ mod deadline_clock_tests {
         .await
         .unwrap();
         assert_eq!(got, 4_242, "listener state is the second preference");
+    }
+
+    /// The newest block time read keeps moving while a change fails to save, so a deadline taken
+    /// from it doesn't start out in the chain's past.
+    #[tokio::test]
+    async fn head_failure_falls_back_to_the_newest_block_time_read() {
+        let mut state = listener_state(Some(4_000));
+        state.last_seen_block_timestamp = Some(4_242);
+        let got = resolve_deadline_clock(
+            true,
+            Some(1337),
+            &MockRegistry {
+                state: Some(state),
+                fail: false,
+            },
+            &MockChainClient { head: None },
+        )
+        .await
+        .unwrap();
+        assert_eq!(got, 4_242);
     }
 
     #[tokio::test]

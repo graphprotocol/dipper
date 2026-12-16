@@ -88,8 +88,9 @@ where
         const DB_UPDATE_TIMEOUT: Duration = Duration::from_secs(10);
         const QUEUE_PUSH_TIMEOUT: Duration = Duration::from_secs(10);
         const DORMANT_WARN_CYCLES: u32 = 10;
-        // Further behind the wall clock than the chain listener's 10-minute hold, which alerts on
-        // its own, the saved time means offers past their deadline have stopped expiring.
+        // Further behind the newest block read than the chain listener's 10-minute hold, which
+        // alerts on its own, the saved time means changes are failing to save and offers have
+        // stopped expiring.
         const STALE_CLOCK_ALERT_AFTER: Duration = Duration::from_secs(15 * 60);
 
         let mut dormant_cycles: u32 = 0;
@@ -105,10 +106,12 @@ where
 
             // The chain listener's saved time: every change up to it is saved, or set aside and
             // skipped by the expiry query, so an accept read but not saved can't expire its offer.
-            let chain_ts = match chain_id {
+            let chain_times = match chain_id {
                 None => None,
                 Some(cid) => match registry.get_chain_listener_state(cid).await {
-                    Ok(Some(state)) => state.last_processed_block_timestamp,
+                    Ok(Some(state)) => state
+                        .last_processed_block_timestamp
+                        .map(|saved| (saved, state.last_seen_block_timestamp.unwrap_or(saved))),
                     Ok(None) => None,
                     Err(err) => {
                         tracing::error!(error = %err, "Failed to get chain listener state");
@@ -117,7 +120,7 @@ where
                 },
             };
 
-            let Some(chain_ts) = chain_ts else {
+            let Some((chain_ts, seen_ts)) = chain_times else {
                 dormant_cycles += 1;
                 if dormant_cycles == DORMANT_WARN_CYCLES {
                     tracing::warn!(
@@ -130,24 +133,24 @@ where
 
             dormant_cycles = 0;
 
-            let behind_secs = dipper_core::time::now_secs().saturating_sub(chain_ts);
+            let behind_secs = seen_ts.saturating_sub(chain_ts);
             let stale = behind_secs > STALE_CLOCK_ALERT_AFTER.as_secs();
             if stale && !clock_stale {
                 tracing::error!(
                     event = "expiration_clock_stale",
                     behind_secs,
-                    "Chain listener's saved time has fallen behind, so offers past their deadline \
-                     aren't expiring; it moves only once every change before it is saved"
+                    "Chain listener's saved time has fallen behind the newest block it read, so \
+                     changes are failing to save and offers past their deadline aren't expiring"
                 );
             } else if stale {
                 tracing::warn!(
                     behind_secs,
-                    "Chain listener's saved time is still behind; offers aren't expiring"
+                    "Chain listener's saved time is still behind the newest block it read; offers aren't expiring"
                 );
             } else if clock_stale {
                 tracing::info!(
                     behind_secs,
-                    "Chain listener's saved time caught up; offers expire again"
+                    "Chain listener's saved time caught up with the newest block it read; offers expire again"
                 );
             }
             clock_stale = stale;
@@ -439,6 +442,7 @@ mod tests {
             _chain_id: u64,
             _cursor: &super::super::chain_events::Cursor,
             _last_processed_block_timestamp: Option<u64>,
+            _last_seen_block_timestamp: Option<u64>,
         ) -> RegistryResult<()> {
             Ok(())
         }
@@ -675,6 +679,7 @@ mod tests {
             last_processed_block: 500,
             last_processed_id: None,
             last_processed_block_timestamp: Some(CHAIN_TS),
+            last_seen_block_timestamp: Some(CHAIN_TS),
         }));
         let agreement =
             make_expired_agreement(deployment, protocol_network, indexer_id, created_at);
@@ -713,29 +718,33 @@ mod tests {
         );
     }
 
-    /// A saved chain time far behind the wall clock means offers have stopped expiring, so it
-    /// raises 1 tagged error for an alert, not 1 per scan.
+    /// A saved chain time far behind the newest block read means changes are failing to save and
+    /// offers have stopped expiring, so it raises 1 tagged error for an alert, not 1 per scan.
     #[tokio::test]
-    async fn test_alerts_once_while_the_chain_time_is_stale() {
-        let stale = scans_logged(1_700_000_000).await;
+    async fn test_alerts_once_while_the_saved_time_trails_the_newest_block_read() {
+        const SAVED: u64 = 1_700_000_000;
+        let stalled = scans_logged(SAVED, SAVED + 20 * 60).await;
         assert_eq!(
-            stale.matches("expiration_clock_stale").count(),
+            stalled.matches("expiration_clock_stale").count(),
             1,
-            "{stale}"
+            "{stalled}"
         );
 
-        let current = scans_logged(dipper_core::time::now_secs()).await;
-        assert!(!current.contains("expiration_clock_stale"), "{current}");
+        // An idle chain, such as a local test network, leaves both times far behind the wall clock.
+        let idle = scans_logged(SAVED, SAVED).await;
+        assert!(!idle.contains("expiration_clock_stale"), "{idle}");
     }
 
-    /// The log of a few scans with the chain listener's saved time at `chain_ts`.
-    async fn scans_logged(chain_ts: u64) -> String {
+    /// The log of a few scans with the chain listener's saved time at `saved` and the newest block
+    /// it read at `seen`.
+    async fn scans_logged(saved: u64, seen: u64) -> String {
         let registry = MockExpirationRegistry::new();
         registry.set_chain_state(Some(ChainListenerState {
             _chain_id: 1337,
             last_processed_block: 500,
             last_processed_id: None,
-            last_processed_block_timestamp: Some(chain_ts),
+            last_processed_block_timestamp: Some(saved),
+            last_seen_block_timestamp: Some(seen),
         }));
         let (handle, service) = new(Ctx {
             registry,
@@ -773,6 +782,7 @@ mod tests {
             last_processed_block: 500,
             last_processed_id: None,
             last_processed_block_timestamp: Some(CHAIN_TS),
+            last_seen_block_timestamp: Some(CHAIN_TS),
         }));
 
         let ctx = Ctx {
@@ -811,6 +821,7 @@ mod tests {
             last_processed_block: 500,
             last_processed_id: None,
             last_processed_block_timestamp: Some(1_700_000_000),
+            last_seen_block_timestamp: Some(1_700_000_000),
         }));
 
         let ctx = Ctx {
@@ -905,6 +916,7 @@ mod tests {
             last_processed_block: 100,
             last_processed_id: None,
             last_processed_block_timestamp: None,
+            last_seen_block_timestamp: None,
         }));
 
         let ctx = Ctx {
@@ -938,6 +950,7 @@ mod tests {
             last_processed_block: 500,
             last_processed_id: None,
             last_processed_block_timestamp: Some(1700000000),
+            last_seen_block_timestamp: Some(1700000000),
         }));
 
         let ctx = Ctx {
