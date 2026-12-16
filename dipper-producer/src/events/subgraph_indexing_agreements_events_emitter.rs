@@ -915,6 +915,49 @@ mod tests {
         );
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn a_flush_that_runs_out_of_time_counts_and_stops_what_is_left_queued() {
+        let (recorder, handle) = local_metrics();
+        let _local = metrics::set_default_local_recorder(&recorder);
+        let (queue, drain) = mpsc::channel(8);
+        let probe = queue.clone();
+        // Holds the queue and never reads it, as a drain task stuck in a send would.
+        let stuck = tokio::spawn(async move {
+            let _drain = drain;
+            std::future::pending::<()>().await;
+        });
+        let emitter = SubgraphIndexingAgreementsEventsEmitter {
+            streaming: Some(Streaming {
+                producer: Reconnecting::spawn("test", Duration::from_secs(30), || async {
+                    KafkaProducer::new(&never_connects_config()).await
+                }),
+                queue,
+                dropped: Dropped::default(),
+                shutdown: Arc::new(Notify::new()),
+                drain_handle: Mutex::new(Some(stuck)),
+            }),
+        };
+        for _ in 0..3 {
+            emitter.produce_subgraph_indexing_agreement_request_received(
+                deployment_id(),
+                CHAIN_ID,
+                proto::SubgraphIndexingAgreementRequestReceived::default(),
+            );
+        }
+
+        emitter.flush().await;
+        for _ in 0..10 {
+            tokio::task::yield_now().await;
+        }
+
+        let rendered = handle.render();
+        assert!(
+            rendered.contains(r#"dipper_kafka_events_dropped_total{reason="shutdown"} 3"#),
+            "{rendered}"
+        );
+        assert!(probe.is_closed(), "the stuck drain task must be stopped");
+    }
+
     /// Stands in for the producer, numbered by the connect attempt that made it.
     struct FakeClient(u32);
 

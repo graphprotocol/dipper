@@ -339,8 +339,8 @@ impl HttpIisaClient {
     }
 
     /// Sends the request `build` makes, again after a pause while IISA answers 5xx or the request
-    /// fails in a way a retry may fix, up to `max_retries` more times. Every failure is logged with its cause, so a
-    /// request that runs out of retries says why. A 4xx answer is never retried.
+    /// fails in a way a retry may fix, up to `max_retries` more times. Each failure is logged with
+    /// its cause, so a request that runs out of retries says why. A 4xx answer is never retried.
     async fn send_with_retry(
         &self,
         endpoint: &'static str,
