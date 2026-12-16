@@ -534,8 +534,9 @@ impl DropReason {
     }
 }
 
-/// Diagnostic events dropped before they were sent. [`Self::add`] is the only way to count one,
-/// and it records the metric too, so the total in the logs and the metric can't disagree.
+/// Diagnostic events dropped without a send that failed, which shows in the sends metric instead.
+/// [`Self::add`] is the only way to count one, and it records the metric too, so the total in the
+/// logs and the metric can't disagree.
 #[derive(Clone, Default)]
 struct Dropped(Arc<AtomicU64>);
 
