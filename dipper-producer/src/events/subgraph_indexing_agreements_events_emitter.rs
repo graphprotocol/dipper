@@ -419,10 +419,20 @@ impl SubgraphIndexingAgreementsEventsEmitter {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .take();
-        if let Some(handle) = handle {
+        if let Some(mut handle) = handle {
             const FLUSH_TIMEOUT: Duration = Duration::from_secs(5);
-            if tokio::time::timeout(FLUSH_TIMEOUT, handle).await.is_err() {
-                tracing::warn!("timed out flushing buffered lifecycle events on shutdown");
+            if tokio::time::timeout(FLUSH_TIMEOUT, &mut handle)
+                .await
+                .is_err()
+            {
+                let (dropped_now, total) = drop_unflushed(&streaming.queue, &streaming.dropped);
+                handle.abort();
+                tracing::warn!(
+                    dropped_now,
+                    dropped_total = total,
+                    "timed out flushing buffered lifecycle events on shutdown; dropping the events \
+                     still queued"
+                );
             }
         }
     }
@@ -536,6 +546,17 @@ impl Dropped {
             .increment(count);
         self.0.fetch_add(count, Ordering::Relaxed) + count
     }
+}
+
+/// Counts the diagnostic events still queued when the shutdown flush runs out of time as dropped,
+/// returning how many there were and the total so far. An event already being sent isn't counted.
+fn drop_unflushed(
+    queue: &mpsc::Sender<QueuedSubgraphIndexingAgreementEvent>,
+    dropped: &Dropped,
+) -> (u64, u64) {
+    let queued = queue.max_capacity().saturating_sub(queue.capacity());
+    let queued = u64::try_from(queued).unwrap_or(u64::MAX);
+    (queued, dropped.add(queued, DropReason::Shutdown))
 }
 
 /// What became of a diagnostic event handed to [`deliver`].
@@ -864,6 +885,31 @@ mod tests {
         let rendered = handle.render();
         assert!(
             rendered.contains(r#"dipper_kafka_events_dropped_total{reason="shutdown"} 1"#),
+            "{rendered}"
+        );
+    }
+
+    #[test]
+    fn events_left_queued_by_a_timed_out_flush_are_counted() {
+        let (recorder, handle) = local_metrics();
+        let _local = metrics::set_default_local_recorder(&recorder);
+        let (queue, _drain) = mpsc::channel(8);
+        for _ in 0..3 {
+            queue
+                .try_send(QueuedSubgraphIndexingAgreementEvent {
+                    metadata: metadata(),
+                    payload: EventPayload::RequestReceived(
+                        proto::SubgraphIndexingAgreementRequestReceived::default(),
+                    ),
+                })
+                .unwrap();
+        }
+        let dropped = Dropped::default();
+
+        assert_eq!(drop_unflushed(&queue, &dropped), (3, 3));
+        let rendered = handle.render();
+        assert!(
+            rendered.contains(r#"dipper_kafka_events_dropped_total{reason="shutdown"} 3"#),
             "{rendered}"
         );
     }
