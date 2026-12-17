@@ -33,17 +33,9 @@ pub enum Error {
     Send(reqwest::Error),
     /// The subgraph answered with a status other than success.
     Status(reqwest::StatusCode),
-    /// The answer's body stopped before its end, such as when it took too long to arrive.
-    Body(reqwest::Error),
-    /// The answer came in whole but is not a GraphQL answer of the shape asked for.
-    Decode(DecodeError),
+    /// The answer could not be read as a GraphQL answer of the shape asked for.
+    Decode(reqwest::Error),
 }
-
-/// An answer that is not a GraphQL answer of the shape asked for, named as the HTTP client names
-/// one, so that its text reads as it did when the client decoded answers.
-#[derive(Debug, thiserror::Error)]
-#[error("error decoding response body")]
-pub struct DecodeError(#[source] serde_json::Error);
 
 impl Error {
     /// This error as a failed read of `what`, such as "indexers page".
@@ -51,7 +43,6 @@ impl Error {
         match self {
             Self::Send(err) => anyhow::anyhow!("failed to query {what}: {}", with_causes(&err)),
             Self::Status(status) => anyhow::anyhow!("{what} request failed: HTTP {status}"),
-            Self::Body(err) => anyhow::anyhow!("failed to decode {what}: {}", with_causes(&err)),
             Self::Decode(err) => anyhow::anyhow!("failed to decode {what}: {}", with_causes(&err)),
         }
     }
@@ -121,12 +112,10 @@ impl Client {
         if !status.is_success() {
             return Err(Error::Status(status));
         }
-        // Read apart from decoding, so that a body that stops early is told from one that is wrong.
-        let body = response
-            .bytes()
+        response
+            .json()
             .await
-            .map_err(|err| Error::Body(err.without_url()))?;
-        serde_json::from_slice(&body).map_err(|err| Error::Decode(DecodeError(err)))
+            .map_err(|err| Error::Decode(err.without_url()))
     }
 
     /// Read every page of `pages`, giving each entity to `take` as its page arrives. `entities`
@@ -290,8 +279,7 @@ mod tests {
             "{refused:?}"
         );
         assert!(
-            matches!(&unreadable, Error::Decode(err)
-                if with_causes(err).starts_with("error decoding response body: ")),
+            matches!(&unreadable, Error::Decode(err) if err.url().is_none()),
             "{unreadable:?}"
         );
         assert!(
@@ -299,32 +287,6 @@ mod tests {
             "{unreachable:?}"
         );
         assert!(!format!("{unreachable:?}").contains("secret-key"));
-    }
-
-    #[tokio::test]
-    async fn a_body_that_stops_early_is_told_from_one_that_is_wrong() {
-        //* Given
-        let endpoint = crate::test_support::body_cut_short_url().await;
-
-        //* When
-        let err = client_at(endpoint, None)
-            .query::<Rows, Vec<serde_json::Value>>("{ rows }", &json!({}))
-            .await
-            .expect_err("the query fails");
-
-        //* Then
-        assert!(
-            matches!(&err, Error::Body(err) if err.url().is_none()),
-            "{err:?}"
-        );
-        assert_eq!(
-            err.reading("rows page")
-                .to_string()
-                .split(": ")
-                .take(2)
-                .collect::<Vec<_>>(),
-            ["failed to decode rows page", "error decoding response body"]
-        );
     }
 
     /// Pages of up to 2 rows, read after the id given as `after`.

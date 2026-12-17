@@ -164,11 +164,7 @@ async fn fetch_grant(
                 subgraph::Error::Status(status) => {
                     anyhow::anyhow!("role grant request failed: HTTP {status}")
                 }
-                subgraph::Error::Body(err) => failed("failed to decode the role grant", err),
-                subgraph::Error::Decode(err) => anyhow::anyhow!(
-                    "failed to decode the role grant: {}",
-                    crate::log_text::with_causes(&err)
-                ),
+                subgraph::Error::Decode(err) => failed("failed to decode the role grant", err),
             })?;
     let Some(data) = response.data else {
         anyhow::bail!(

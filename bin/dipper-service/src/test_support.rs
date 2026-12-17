@@ -277,49 +277,6 @@ pub fn refused_url_with_key(key: &str) -> url::Url {
         .unwrap()
 }
 
-/// A local URL that answers each query with a body that stops before the length it promised.
-pub async fn body_cut_short_url() -> url::Url {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let port = listener.local_addr().unwrap().port();
-    tokio::spawn(async move {
-        while let Ok((mut stream, _)) = listener.accept().await {
-            // The client refuses an answer that comes before its whole request is sent.
-            let mut request = Vec::new();
-            let mut chunk = [0; 4096];
-            while !is_whole_request(&request) {
-                match stream.read(&mut chunk).await {
-                    Ok(0) | Err(_) => break,
-                    Ok(read) => request.extend_from_slice(&chunk[..read]),
-                }
-            }
-            let head =
-                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: 100\r\n\r\n";
-            let _ = stream
-                .write_all(format!("{head}{{\"data\"").as_bytes())
-                .await;
-        }
-    });
-    format!("http://127.0.0.1:{port}/").parse().unwrap()
-}
-
-/// Whether `request` holds an HTTP request's head and all of the body its length names.
-fn is_whole_request(request: &[u8]) -> bool {
-    let request = String::from_utf8_lossy(request);
-    let Some((head, body)) = request.split_once("\r\n\r\n") else {
-        return false;
-    };
-    let length = head
-        .lines()
-        .find_map(|line| {
-            let (name, value) = line.split_once(':')?;
-            name.eq_ignore_ascii_case("content-length")
-                .then(|| value.trim().parse::<usize>().ok())?
-        })
-        .unwrap_or(0);
-    body.len() >= length
-}
-
 /// Installs, once per test binary, a global subscriber that answers "ask each
 /// time" for every log line and then declines them all. `tracing` caches that
 /// answer per log line for the whole process the first time any thread reaches
@@ -416,18 +373,7 @@ pub fn temp_postgres_url(db: &pgtemp::PgTempDB) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        is_whole_request, logged, temp_postgres_from, temp_postgres_options, temp_postgres_url,
-    };
-
-    #[test]
-    fn a_request_is_whole_once_its_head_and_the_body_it_names_are_in() {
-        let head = "POST / HTTP/1.1\r\nContent-Length: 2\r\n\r\n";
-        assert!(!is_whole_request(b"POST / HTTP/1.1\r\n"));
-        assert!(!is_whole_request(format!("{head}{{").as_bytes()));
-        assert!(is_whole_request(format!("{head}{{}}").as_bytes()));
-        assert!(is_whole_request(b"GET / HTTP/1.1\r\nhost: x\r\n\r\n"));
-    }
+    use super::{logged, temp_postgres_from, temp_postgres_options, temp_postgres_url};
 
     /// A test's Postgres starts and answers even when another process holds the port pgtemp gave
     /// it, as happens in a parallel test run: it needs no TCP port at all. Listening on the port,

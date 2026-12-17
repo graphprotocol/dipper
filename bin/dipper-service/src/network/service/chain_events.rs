@@ -415,11 +415,6 @@ impl SubgraphEventSource {
                 subgraph::Error::Status(status) => {
                     ChainEventError::Permanent(format!("HTTP error: {status}"))
                 }
-                // A body cut short, as by the timeout, is retried like a request that got no answer.
-                subgraph::Error::Body(e) => ChainEventError::Transient(format!(
-                    "Failed to parse response: {}",
-                    with_causes(&e)
-                )),
                 subgraph::Error::Decode(e) => ChainEventError::Permanent(format!(
                     "Failed to parse response: {}",
                     with_causes(&e)
@@ -1526,19 +1521,6 @@ mod tests {
         assert!(
             unreachable.starts_with("transient error: Network error: error sending request"),
             "{unreachable}"
-        );
-        let cut_short = query_meta(&event_source_at(
-            crate::test_support::body_cut_short_url().await,
-            0,
-        ))
-        .await
-        .expect_err("the query fails")
-        .to_string();
-        assert!(
-            cut_short.starts_with(
-                "transient error: Failed to parse response: error decoding response body"
-            ),
-            "{cut_short}"
         );
     }
 
