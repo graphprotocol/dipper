@@ -20,6 +20,8 @@ mod eip5267;
 mod gas;
 mod manager_role;
 mod rpc_provider;
+#[cfg(test)]
+mod stub;
 
 use std::sync::Arc;
 
@@ -29,6 +31,8 @@ pub use client::AlloyChainClient;
 use dipper_rpc::indexer::indexer_client::sol::RecurringCollectionAgreement;
 pub use eip5267::{fetch_rca_eip712_domain, refresh_rca_eip712_domain};
 pub use manager_role::{agreement_manager_role, verify_signer_has_agreement_manager_role};
+#[cfg(test)]
+pub use stub::StubChainClient;
 use thegraph_core::alloy::primitives::{Address, B256, Bytes, U256};
 
 /// Asks, for each chain broadcast, whether this process may make it. Only dipper's writer may, so

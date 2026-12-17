@@ -526,19 +526,17 @@ mod tests {
     use std::sync::Mutex;
 
     use async_trait::async_trait;
-    use dipper_core::ids::IndexingAgreementId;
     use dipper_iisa::{SelectedIndexer, SelectionContext, SelectionError};
     use thegraph_core::{DeploymentId, alloy::primitives::Address};
-    use url::Url;
 
     use super::*;
     use crate::{
         cancel_dispatch::tests::agreement,
         registry::{
-            IndexingAgreement, IndexingAgreementStatus, IndexingRequestStatus, SetTargetOutcome,
-            StubAgreementRegistry, WithheldIndexers,
+            IndexingAgreement, IndexingAgreementStatus, IndexingRequestStatus,
+            StubAgreementRegistry, StubIndexingRequestRegistry, WithheldIndexers,
         },
-        worker::queue::JobId,
+        worker::{queue::JobId, service::StubWorkerQueue},
     };
 
     const CHAIN: ChainId = 421_614;
@@ -591,36 +589,7 @@ mod tests {
     }
 
     #[async_trait]
-    impl IndexingRequestRegistry for MockRegistry {
-        async fn set_indexing_target_candidates(
-            &self,
-            _requested_by: Address,
-            _deployment_id: DeploymentId,
-            _deployment_chain_id: u64,
-            _num_candidates: usize,
-        ) -> crate::registry::Result<SetTargetOutcome> {
-            unimplemented!()
-        }
-        async fn get_indexing_requests_page(
-            &self,
-            _after: Option<IndexingRequestId>,
-            _status: Option<crate::registry::IndexingRequestStatus>,
-            _limit: u32,
-        ) -> crate::registry::Result<crate::registry::RequestsPage> {
-            unimplemented!()
-        }
-        async fn get_indexing_request_by_id(
-            &self,
-            _id: &IndexingRequestId,
-        ) -> crate::registry::Result<Option<IndexingRequest>> {
-            unimplemented!()
-        }
-        async fn get_indexing_requests_by_deployment_id(
-            &self,
-            _deployment_id: &DeploymentId,
-        ) -> crate::registry::Result<Vec<IndexingRequest>> {
-            unimplemented!()
-        }
+    impl StubIndexingRequestRegistry for MockRegistry {
         async fn get_open_indexing_requests_for_reassessment(
             &self,
             _min_age_seconds: i64,
@@ -633,13 +602,6 @@ mod tests {
                 .take(limit.unwrap_or(usize::MAX))
                 .cloned()
                 .collect())
-        }
-        async fn get_short_requests_on_deployments_with_ended_agreements(
-            &self,
-            _since_seconds: i64,
-            _batch_size: i64,
-        ) -> crate::registry::Result<Vec<IndexingRequest>> {
-            unimplemented!()
         }
         async fn get_short_open_indexing_requests(
             &self,
@@ -754,18 +716,7 @@ mod tests {
     );
 
     #[async_trait]
-    impl WorkerQueue for MockQueue {
-        async fn send_indexing_agreement_proposal(
-            &self,
-            _candidate_url: Url,
-            _agreement_id: IndexingAgreementId,
-            _indexing_request_id: IndexingRequestId,
-            _deployment_id: DeploymentId,
-            _deployment_chain_id: ChainId,
-            _priority: JobPriority,
-        ) -> anyhow::Result<JobId> {
-            unimplemented!()
-        }
+    impl StubWorkerQueue for MockQueue {
         async fn reassess_indexing_request(
             &self,
             indexing_request_id: IndexingRequestId,
@@ -783,25 +734,6 @@ mod tests {
         }
         async fn queued_reassessments(&self) -> anyhow::Result<HashSet<IndexingRequestId>> {
             Ok(self.1.clone())
-        }
-        async fn cancel_rejected_agreement_on_chain(
-            &self,
-            _agreement_id: IndexingAgreementId,
-            _accept: Option<crate::worker::service::ChainAccept>,
-            _priority: JobPriority,
-        ) -> anyhow::Result<JobId> {
-            unimplemented!()
-        }
-        async fn submit_offer(
-            &self,
-            _agreement_id: IndexingAgreementId,
-            _indexing_request_id: IndexingRequestId,
-            _indexer_url: Url,
-            _deployment_id: DeploymentId,
-            _deployment_chain_id: ChainId,
-            _priority: JobPriority,
-        ) -> anyhow::Result<JobId> {
-            unimplemented!()
         }
     }
 

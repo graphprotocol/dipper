@@ -5,6 +5,8 @@ pub mod queue;
 mod result;
 pub mod service;
 mod service_queue;
+#[cfg(test)]
+mod service_queue_stub;
 mod unresponsive_breaker;
 
 pub use context::Ctx;

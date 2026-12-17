@@ -4,6 +4,8 @@ mod agreement_stub;
 mod dips_info;
 mod indexer_denylist;
 mod indexing_request;
+#[cfg(test)]
+mod indexing_request_stub;
 mod pending_cancellation;
 mod result;
 mod set_aside_change;
@@ -22,6 +24,8 @@ use thegraph_core::{
 pub use self::agreement::{Indexer, PendingAcceptedEvent};
 #[cfg(test)]
 pub use self::agreement_stub::StubAgreementRegistry;
+#[cfg(test)]
+pub use self::indexing_request_stub::StubIndexingRequestRegistry;
 use self::result::Result as RegistryResult;
 pub use self::{
     agreement::{

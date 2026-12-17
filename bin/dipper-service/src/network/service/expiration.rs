@@ -416,7 +416,6 @@ mod tests {
         alloy::primitives::{Address, ChainId, U256},
     };
     use time::OffsetDateTime;
-    use url::Url;
 
     use super::*;
     use crate::{
@@ -425,8 +424,9 @@ mod tests {
             Indexer, IndexingAgreement, IndexingAgreementStatus, IndexingAgreementTerms,
             IndexingAgreementTermsMetadata, IndexingRequest, IndexingRequestStatus,
             PendingCancellation, Result as RegistryResult, StubAgreementRegistry,
+            StubIndexingRequestRegistry,
         },
-        worker::{queue::JobId, service::WorkerQueue},
+        worker::{queue::JobId, service::StubWorkerQueue},
     };
 
     #[test]
@@ -539,49 +539,12 @@ mod tests {
     }
 
     #[async_trait]
-    impl IndexingRequestRegistry for MockExpirationRegistry {
-        async fn set_indexing_target_candidates(
-            &self,
-            _requested_by: Address,
-            _deployment_id: DeploymentId,
-            _deployment_chain_id: ChainId,
-            _num_candidates: usize,
-        ) -> RegistryResult<crate::registry::SetTargetOutcome> {
-            unimplemented!()
-        }
-        async fn get_indexing_requests_page(
-            &self,
-            _after: Option<IndexingRequestId>,
-            _status: Option<crate::registry::IndexingRequestStatus>,
-            _limit: u32,
-        ) -> crate::registry::Result<crate::registry::RequestsPage> {
-            unimplemented!()
-        }
+    impl StubIndexingRequestRegistry for MockExpirationRegistry {
         async fn get_indexing_request_by_id(
             &self,
             _id: &IndexingRequestId,
         ) -> RegistryResult<Option<IndexingRequest>> {
             Ok(self.state.lock().unwrap().indexing_request.clone())
-        }
-        async fn get_indexing_requests_by_deployment_id(
-            &self,
-            _deployment_id: &DeploymentId,
-        ) -> RegistryResult<Vec<IndexingRequest>> {
-            unimplemented!()
-        }
-        async fn get_open_indexing_requests_for_reassessment(
-            &self,
-            _min_age_seconds: i64,
-            _batch_size: i64,
-        ) -> RegistryResult<Vec<IndexingRequest>> {
-            unimplemented!()
-        }
-        async fn get_short_requests_on_deployments_with_ended_agreements(
-            &self,
-            _since_seconds: i64,
-            _batch_size: i64,
-        ) -> crate::registry::Result<Vec<crate::registry::IndexingRequest>> {
-            unimplemented!()
         }
     }
 
@@ -618,18 +581,7 @@ mod tests {
     struct MockWorkerQueue;
 
     #[async_trait]
-    impl WorkerQueue for MockWorkerQueue {
-        async fn send_indexing_agreement_proposal(
-            &self,
-            _candidate_url: Url,
-            _agreement_id: IndexingAgreementId,
-            _indexing_request_id: IndexingRequestId,
-            _deployment_id: DeploymentId,
-            _deployment_chain_id: ChainId,
-            _priority: JobPriority,
-        ) -> anyhow::Result<JobId> {
-            unimplemented!()
-        }
+    impl StubWorkerQueue for MockWorkerQueue {
         async fn reassess_indexing_request(
             &self,
             _indexing_request_id: IndexingRequestId,
@@ -639,25 +591,6 @@ mod tests {
             _priority: JobPriority,
         ) -> anyhow::Result<JobId> {
             Ok(JobId::default())
-        }
-        async fn cancel_rejected_agreement_on_chain(
-            &self,
-            _agreement_id: IndexingAgreementId,
-            _accept: Option<crate::worker::service::ChainAccept>,
-            _priority: JobPriority,
-        ) -> anyhow::Result<JobId> {
-            unimplemented!()
-        }
-        async fn submit_offer(
-            &self,
-            _agreement_id: IndexingAgreementId,
-            _indexing_request_id: IndexingRequestId,
-            _indexer_url: Url,
-            _deployment_id: DeploymentId,
-            _deployment_chain_id: ChainId,
-            _priority: JobPriority,
-        ) -> anyhow::Result<JobId> {
-            unimplemented!()
         }
     }
 

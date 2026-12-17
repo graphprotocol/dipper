@@ -921,7 +921,6 @@ mod lifecycle_event_tests {
     use dipper_iisa::{
         CandidateSelection, PriceCeilings, SelectedIndexer, SelectionContext, SelectionError,
     };
-    use dipper_rpc::indexer::indexer_client::sol::RecurringCollectionAgreement;
     use thegraph_core::{
         DeploymentId, IndexerId,
         alloy::{
@@ -934,7 +933,7 @@ mod lifecycle_event_tests {
 
     use super::{Ctx, Duration, JobError, JobResult, KeyWait, Message, handle};
     use crate::{
-        chain_client::{AgreementOnChain, ChainClient, ChainClientError},
+        chain_client::{AgreementOnChain, ChainClientError, StubChainClient},
         config::{IndexingAgreementChainPrices, IndexingAgreementConfig},
         network::{
             provider::NetworkProviderService,
@@ -946,9 +945,9 @@ mod lifecycle_event_tests {
         registry::{
             AgreementFeeRate, Indexer, IndexerDenylistRegistry, IndexingAgreement,
             IndexingAgreementStatus, IndexingAgreementTerms, IndexingAgreementTermsMetadata,
-            IndexingRequest, IndexingRequestRegistry, IndexingRequestStatus, NewAgreementParams,
-            PendingCancellation, PendingCancellationRegistry, Result as RegistryResult,
-            SetTargetOutcome, WithheldIndexers,
+            IndexingRequest, IndexingRequestStatus, NewAgreementParams, PendingCancellation,
+            PendingCancellationRegistry, Result as RegistryResult, StubIndexingRequestRegistry,
+            WithheldIndexers,
         },
         signing::eip712::Eip712Signer,
         test_support::{CapturedEvent, CapturingEventsProducer},
@@ -1033,7 +1032,7 @@ mod lifecycle_event_tests {
     }
 
     #[async_trait]
-    impl crate::worker::service::WorkerQueue for MockQueue {
+    impl crate::worker::service::StubWorkerQueue for MockQueue {
         async fn send_indexing_agreement_proposal(
             &self,
             candidate_url: Url,
@@ -1045,38 +1044,6 @@ mod lifecycle_event_tests {
         ) -> anyhow::Result<crate::worker::queue::JobId> {
             self.proposals.lock().unwrap().push(candidate_url);
             Ok(crate::worker::queue::JobId::default())
-        }
-
-        async fn reassess_indexing_request(
-            &self,
-            _indexing_request_id: IndexingRequestId,
-            _deployment_id: DeploymentId,
-            _deployment_chain_id: ChainId,
-            _num_candidates: usize,
-            _priority: crate::worker::queue::JobPriority,
-        ) -> anyhow::Result<crate::worker::queue::JobId> {
-            unimplemented!("not exercised by reassess handler")
-        }
-
-        async fn cancel_rejected_agreement_on_chain(
-            &self,
-            _agreement_id: IndexingAgreementId,
-            _accept: Option<crate::worker::service::ChainAccept>,
-            _priority: crate::worker::queue::JobPriority,
-        ) -> anyhow::Result<crate::worker::queue::JobId> {
-            unimplemented!()
-        }
-
-        async fn submit_offer(
-            &self,
-            _agreement_id: IndexingAgreementId,
-            _indexing_request_id: IndexingRequestId,
-            _indexer_url: Url,
-            _deployment_id: DeploymentId,
-            _deployment_chain_id: ChainId,
-            _priority: crate::worker::queue::JobPriority,
-        ) -> anyhow::Result<crate::worker::queue::JobId> {
-            unimplemented!("not exercised by reassess handler")
         }
     }
 
@@ -1095,18 +1062,11 @@ mod lifecycle_event_tests {
     }
 
     #[async_trait]
-    impl ChainClient for MockChainClient {
+    impl StubChainClient for MockChainClient {
         async fn latest_block_timestamp(&self) -> std::result::Result<u64, ChainClientError> {
             Err(ChainClientError::RpcError(anyhow::anyhow!(
                 "latest_block_timestamp not mocked"
             )))
-        }
-
-        async fn offer_via_manager(
-            &self,
-            _rca: &RecurringCollectionAgreement,
-        ) -> std::result::Result<Option<B256>, ChainClientError> {
-            Ok(None)
         }
 
         async fn cancel_via_manager(
@@ -1126,21 +1086,6 @@ mod lifecycle_event_tests {
                 self.marked_at_cancel.lock().unwrap().push(was_marked);
             }
             Ok(Some(B256::repeat_byte(0xcd)))
-        }
-
-        async fn reconcile_provider(
-            &self,
-            _collector: Address,
-            _provider: Address,
-        ) -> std::result::Result<Option<B256>, ChainClientError> {
-            Ok(None)
-        }
-        async fn reconcile_agreement(
-            &self,
-            _collector: Address,
-            _agreement_id: &[u8; 16],
-        ) -> Result<Option<B256>, ChainClientError> {
-            unimplemented!()
         }
 
         async fn agreement_on_chain(
@@ -1199,49 +1144,12 @@ mod lifecycle_event_tests {
     }
 
     #[async_trait]
-    impl IndexingRequestRegistry for MockRegistry {
-        async fn set_indexing_target_candidates(
-            &self,
-            _requested_by: Address,
-            _deployment_id: DeploymentId,
-            _deployment_chain_id: ChainId,
-            _num_candidates: usize,
-        ) -> RegistryResult<SetTargetOutcome> {
-            unimplemented!()
-        }
-        async fn get_indexing_requests_page(
-            &self,
-            _after: Option<IndexingRequestId>,
-            _status: Option<crate::registry::IndexingRequestStatus>,
-            _limit: u32,
-        ) -> crate::registry::Result<crate::registry::RequestsPage> {
-            unimplemented!()
-        }
+    impl StubIndexingRequestRegistry for MockRegistry {
         async fn get_indexing_request_by_id(
             &self,
             id: &IndexingRequestId,
         ) -> RegistryResult<Option<IndexingRequest>> {
             Ok(self.request.clone().filter(|request| request.id == *id))
-        }
-        async fn get_indexing_requests_by_deployment_id(
-            &self,
-            _deployment_id: &DeploymentId,
-        ) -> RegistryResult<Vec<IndexingRequest>> {
-            unimplemented!()
-        }
-        async fn get_open_indexing_requests_for_reassessment(
-            &self,
-            _min_age_seconds: i64,
-            _batch_size: i64,
-        ) -> RegistryResult<Vec<IndexingRequest>> {
-            unimplemented!()
-        }
-        async fn get_short_requests_on_deployments_with_ended_agreements(
-            &self,
-            _since_seconds: i64,
-            _batch_size: i64,
-        ) -> crate::registry::Result<Vec<crate::registry::IndexingRequest>> {
-            unimplemented!()
         }
         async fn set_indexing_request_shortfall_active(
             &self,
@@ -3677,11 +3585,10 @@ mod deadline_clock_tests {
 
     use async_trait::async_trait;
     use dipper_core::time::now_secs;
-    use thegraph_core::alloy::primitives::{Address, B256};
 
     use super::{JobError, resolve_deadline_clock};
     use crate::{
-        chain_client::{AgreementOnChain, ChainClient, ChainClientError},
+        chain_client::{ChainClientError, StubChainClient},
         network::service::{
             chain_events::Cursor,
             chain_listener::{ChainListenerState, ChainListenerStateRegistry},
@@ -3694,49 +3601,10 @@ mod deadline_clock_tests {
     }
 
     #[async_trait]
-    impl ChainClient for MockChainClient {
+    impl StubChainClient for MockChainClient {
         async fn latest_block_timestamp(&self) -> Result<u64, ChainClientError> {
             self.head
                 .ok_or_else(|| ChainClientError::RpcError(anyhow::anyhow!("head read failed")))
-        }
-
-        async fn offer_via_manager(
-            &self,
-            _rca: &dipper_rpc::indexer::indexer_client::sol::RecurringCollectionAgreement,
-        ) -> Result<Option<B256>, ChainClientError> {
-            Ok(None)
-        }
-
-        async fn cancel_via_manager(
-            &self,
-            _collector: Address,
-            _agreement_id: &[u8; 16],
-            _version_hash: B256,
-            _options: u16,
-        ) -> Result<Option<B256>, ChainClientError> {
-            Ok(None)
-        }
-
-        async fn reconcile_provider(
-            &self,
-            _collector: Address,
-            _provider: Address,
-        ) -> Result<Option<B256>, ChainClientError> {
-            Ok(None)
-        }
-        async fn reconcile_agreement(
-            &self,
-            _collector: Address,
-            _agreement_id: &[u8; 16],
-        ) -> Result<Option<B256>, ChainClientError> {
-            unimplemented!()
-        }
-
-        async fn agreement_on_chain(
-            &self,
-            _agreement_id: &[u8; 16],
-        ) -> Result<AgreementOnChain, ChainClientError> {
-            Ok(AgreementOnChain::NotLive)
         }
     }
 
