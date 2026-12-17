@@ -251,9 +251,10 @@ pub enum Status {
 
 impl std::fmt::Display for Status {
     fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        use dipper_core::status::request as name;
         let status = match self {
-            Status::Open => "OPEN",
-            Status::Canceled => "CANCELED",
+            Status::Open => name::OPEN,
+            Status::Canceled => name::CANCELED,
         };
         f.write_str(status)
     }
@@ -327,6 +328,12 @@ impl From<dipper_pgregistry::IndexingRequestSetTargetOutcome> for SetTargetOutco
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn each_status_is_shown_by_its_name() {
+        assert_eq!(Status::Open.to_string(), "OPEN");
+        assert_eq!(Status::Canceled.to_string(), "CANCELED");
+    }
 
     /// `count` ids, in the order they were made.
     fn ids(count: usize) -> Vec<IndexingRequestId> {

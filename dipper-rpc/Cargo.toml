@@ -20,6 +20,7 @@ time = { workspace = true, features = ["formatting", "parsing", "serde"], option
 
 [dev-dependencies]
 prost = "0.14"
+serde_json.workspace = true
 
 [lints]
 workspace = true
