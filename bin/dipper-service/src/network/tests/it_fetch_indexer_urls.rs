@@ -19,14 +19,6 @@ use crate::{
 
 const ZERO_CURSOR: &str = "0x0000000000000000000000000000000000000000";
 
-/// The subgraph at `endpoint`, read with `api_key` when given.
-fn subgraph_at(
-    endpoint: Url,
-    api_key: Option<dipper_core::config::Hidden<String>>,
-) -> subgraph::Client {
-    subgraph::Client::new(endpoint.into(), api_key, Duration::from_secs(30)).unwrap()
-}
-
 /// 20-byte hex address with `n` as its numeric value.
 fn addr(n: u32) -> String {
     format!("0x{n:040x}")
@@ -73,7 +65,8 @@ async fn fetch_paginates_past_a_full_page_and_skips_invalid_entries() {
         .await;
 
     //* When
-    let client = subgraph_at(
+    let client = subgraph::Client::new(
+        reqwest::Client::new(),
         server.uri().parse().unwrap(),
         Some(dipper_core::config::Hidden("it-test-key".to_owned())),
     );
@@ -105,7 +98,7 @@ async fn fetch_without_api_key_sends_no_authorization_header() {
         .await;
 
     //* When
-    let client = subgraph_at(server.uri().parse().unwrap(), None);
+    let client = subgraph::Client::new(reqwest::Client::new(), server.uri().parse().unwrap(), None);
     let snapshot = fetch_snapshot(&client).await.expect("fetch should succeed");
 
     //* Then
@@ -131,7 +124,7 @@ async fn fetch_surfaces_graphql_errors() {
         .await;
 
     //* When
-    let client = subgraph_at(server.uri().parse().unwrap(), None);
+    let client = subgraph::Client::new(reqwest::Client::new(), server.uri().parse().unwrap(), None);
     let result = fetch_snapshot(&client).await;
 
     //* Then
@@ -150,7 +143,7 @@ async fn fetch_names_the_http_status_of_a_refused_request() {
         .await;
 
     //* When
-    let client = subgraph_at(server.uri().parse().unwrap(), None);
+    let client = subgraph::Client::new(reqwest::Client::new(), server.uri().parse().unwrap(), None);
     let result = fetch_snapshot(&client).await;
 
     //* Then
@@ -164,7 +157,7 @@ async fn fetch_leaves_the_url_out_of_a_connection_error() {
     let endpoint = crate::test_support::refused_url_with_key("secret-key");
 
     //* When
-    let client = subgraph_at(endpoint, None);
+    let client = subgraph::Client::new(reqwest::Client::new(), endpoint, None);
     let result = fetch_snapshot(&client).await;
 
     //* Then
@@ -181,7 +174,8 @@ fn spawn_service(server: &MockServer) -> (Handle, IndexerId, Url) {
 
     let (handle, service) = new(
         Ctx {
-            subgraph: subgraph_at(server.uri().parse().unwrap(), None),
+            endpoint: server.uri().parse().unwrap(),
+            api_key: None,
             update_interval: Duration::from_millis(50),
             addresses: crate::indexer_addresses::AddressRule::PublicOnly,
         },

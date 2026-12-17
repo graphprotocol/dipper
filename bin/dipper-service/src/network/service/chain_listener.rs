@@ -260,9 +260,7 @@ where
             endpoint = %config
                 .subgraph_endpoint
                 .as_ref()
-                .map_or_else(|| "none".to_string(), |url| {
-                    crate::config::endpoint_name(url.expose())
-                }),
+                .map_or_else(|| "none".to_string(), crate::config::endpoint_name),
             "chain listener service started"
         );
 

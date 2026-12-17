@@ -1,19 +1,17 @@
 //! Reads of a subgraph over GraphQL. Every read goes through [`Client`], which sends the API key as
 //! a bearer token and leaves the endpoint, whose URL can hold a key, out of every error.
 
-use std::time::Duration;
-
 use dipper_core::config::Hidden;
 use serde::{Deserialize, de::DeserializeOwned};
+use url::Url;
 
-use crate::{config::SecretUrl, log_text::with_causes};
+use crate::log_text::with_causes;
 
 /// A subgraph's endpoint, the API key it is sent, if any, and the HTTP client that sends each
-/// query.
-#[derive(Clone)]
+/// query, which sets limits such as how long a query may take.
 pub struct Client {
     http: reqwest::Client,
-    endpoint: SecretUrl,
+    endpoint: Url,
     api_key: Option<Hidden<String>>,
 }
 
@@ -32,17 +30,9 @@ pub enum Error {
     Send(reqwest::Error),
     /// The subgraph answered with a status other than success.
     Status(reqwest::StatusCode),
-    /// The answer's body stopped before its end, such as when it took too long to arrive.
-    Body(reqwest::Error),
-    /// The answer came in whole but is not a GraphQL answer of the shape asked for.
-    Decode(DecodeError),
+    /// The answer could not be read as a GraphQL answer of the shape asked for.
+    Decode(reqwest::Error),
 }
-
-/// An answer that is not a GraphQL answer of the shape asked for, named as the HTTP client names
-/// one, so that its text reads as it did when the client decoded answers.
-#[derive(Debug, thiserror::Error)]
-#[error("error decoding response body")]
-pub struct DecodeError(#[source] serde_json::Error);
 
 impl Error {
     /// This error as a failed read of `what`, such as "indexers page".
@@ -50,21 +40,9 @@ impl Error {
         match self {
             Self::Send(err) => anyhow::anyhow!("failed to query {what}: {}", with_causes(&err)),
             Self::Status(status) => anyhow::anyhow!("{what} request failed: HTTP {status}"),
-            Self::Body(err) => anyhow::anyhow!("failed to decode {what}: {}", with_causes(&err)),
             Self::Decode(err) => anyhow::anyhow!("failed to decode {what}: {}", with_causes(&err)),
         }
     }
-}
-
-/// Errors the subgraph sent with a page's data. The data is still used, so they are only logged.
-fn warn_errors_beside_data(what: &str, errors: &[serde_json::Value]) {
-    let errors = serde_json::to_string(errors).unwrap_or_default();
-    tracing::warn!(
-        event = "subgraph_errors_beside_data",
-        read = what,
-        errors = %crate::log_text::untrusted(&errors),
-        "the subgraph sent errors beside the data; using the data"
-    );
 }
 
 /// A query that lists entities in order of their `id`, `page_size` at a time, each page starting
@@ -77,8 +55,7 @@ pub struct Pages<'a> {
     pub variables: fn(&str) -> serde_json::Value,
     /// An `id` below every real one, so that the first page starts at the first entity.
     pub first_id: &'a str,
-    /// How many entities the query asks for at a time. A shorter page is the last, as is an empty
-    /// one, whatever the size.
+    /// How many entities the query asks for at a time. A shorter page is the last.
     pub page_size: usize,
 }
 
@@ -89,23 +66,13 @@ pub trait Entity {
 
 impl Client {
     /// A client for the subgraph at `endpoint`, sending `api_key` with each query when there is
-    /// one, and giving each query up to `timeout`. Fails when the HTTP client can't be built.
-    pub fn new(
-        endpoint: SecretUrl,
-        api_key: Option<Hidden<String>>,
-        timeout: Duration,
-    ) -> Result<Self, reqwest::Error> {
-        let http = reqwest::Client::builder().timeout(timeout).build()?;
-        Ok(Self {
+    /// one. `http` sends the queries.
+    pub fn new(http: reqwest::Client, endpoint: Url, api_key: Option<Hidden<String>>) -> Self {
+        Self {
             http,
             endpoint,
             api_key,
-        })
-    }
-
-    /// The subgraph's endpoint.
-    pub fn endpoint(&self) -> &SecretUrl {
-        &self.endpoint
+        }
     }
 
     /// Send `query` with `variables`, and read the answer whatever errors it reports.
@@ -119,7 +86,7 @@ impl Client {
         E: DeserializeOwned,
     {
         let body = serde_json::json!({ "query": query, "variables": variables });
-        let mut request = self.http.post(self.endpoint.expose().as_str()).json(&body);
+        let mut request = self.http.post(self.endpoint.as_str()).json(&body);
         if let Some(key) = &self.api_key {
             request = request.bearer_auth(key.as_ref());
         }
@@ -132,12 +99,10 @@ impl Client {
         if !status.is_success() {
             return Err(Error::Status(status));
         }
-        // Read apart from decoding, so that a body that stops early is told from one that is wrong.
-        let body = response
-            .bytes()
+        response
+            .json()
             .await
-            .map_err(|err| Error::Body(err.without_url()))?;
-        serde_json::from_slice(&body).map_err(|err| Error::Decode(DecodeError(err)))
+            .map_err(|err| Error::Decode(err.without_url()))
     }
 
     /// Read every page of `pages`, giving each entity to `take` as its page arrives. `entities`
@@ -155,18 +120,10 @@ impl Client {
     {
         let mut last_id = pages.first_id.to_owned();
         loop {
-            let response: Response<T> = self
+            let response = self
                 .query(pages.query, &(pages.variables)(&last_id))
                 .await
                 .map_err(|err| err.reading(pages.what))?;
-            if response.data.is_some()
-                && let Some(errors) = response
-                    .errors
-                    .as_deref()
-                    .filter(|errors| !errors.is_empty())
-            {
-                warn_errors_beside_data(pages.what, errors);
-            }
             let page = entities(response)?;
             let count = page.len();
             for entity in page {
@@ -174,7 +131,7 @@ impl Client {
                 last_id = entity.id().to_owned();
                 take(entity);
             }
-            if count == 0 || count < pages.page_size {
+            if count < pages.page_size {
                 return Ok(());
             }
         }
@@ -184,7 +141,6 @@ impl Client {
 #[cfg(test)]
 mod tests {
     use serde_json::json;
-    use url::Url;
     use wiremock::{
         Mock, MockServer, ResponseTemplate,
         matchers::{body_json, body_partial_json, header, method},
@@ -209,8 +165,11 @@ mod tests {
     }
 
     fn client_at(endpoint: Url, api_key: Option<&str>) -> Client {
-        let api_key = api_key.map(|key| Hidden(key.to_owned()));
-        Client::new(endpoint.into(), api_key, Duration::from_secs(5)).unwrap()
+        Client::new(
+            reqwest::Client::new(),
+            endpoint,
+            api_key.map(|key| Hidden(key.to_owned())),
+        )
     }
 
     fn client_for(server: &MockServer, api_key: Option<&str>) -> Client {
@@ -310,8 +269,7 @@ mod tests {
             "{refused:?}"
         );
         assert!(
-            matches!(&unreadable, Error::Decode(err)
-                if with_causes(err).starts_with("error decoding response body: ")),
+            matches!(&unreadable, Error::Decode(err) if err.url().is_none()),
             "{unreadable:?}"
         );
         assert!(
@@ -319,32 +277,6 @@ mod tests {
             "{unreachable:?}"
         );
         assert!(!format!("{unreachable:?}").contains("secret-key"));
-    }
-
-    #[tokio::test]
-    async fn a_body_that_stops_early_is_told_from_one_that_is_wrong() {
-        //* Given
-        let endpoint = crate::test_support::body_cut_short_url().await;
-
-        //* When
-        let err = client_at(endpoint, None)
-            .query::<Rows, Vec<serde_json::Value>>("{ rows }", &json!({}))
-            .await
-            .expect_err("the query fails");
-
-        //* Then
-        assert!(
-            matches!(&err, Error::Body(err) if err.url().is_none()),
-            "{err:?}"
-        );
-        assert_eq!(
-            err.reading("rows page")
-                .to_string()
-                .split(": ")
-                .take(2)
-                .collect::<Vec<_>>(),
-            ["failed to decode rows page", "error decoding response body"]
-        );
     }
 
     /// Pages of up to 2 rows, read after the id given as `after`.
@@ -391,70 +323,6 @@ mod tests {
 
         //* Then
         assert_eq!(taken, ["a", "b", "c", "d", "e"]);
-    }
-
-    #[tokio::test]
-    async fn errors_beside_a_page_are_logged_and_its_entities_still_taken() {
-        //* Given
-        let server = MockServer::start().await;
-        page_after(
-            &server,
-            "",
-            ResponseTemplate::new(200).set_body_json(json!({
-                "data": { "rows": [{ "id": "a" }] },
-                "errors": [{ "message": "indexing error" }]
-            })),
-        )
-        .await;
-        let mut taken = Vec::new();
-
-        //* When
-        let logs = crate::test_support::logged(async {
-            client_for(&server, None)
-                .query_pages(
-                    &pages("rows page"),
-                    |response: Response<Rows>| Ok(response.data.unwrap().rows),
-                    |row| taken.push(row.id),
-                )
-                .await
-                .unwrap();
-        })
-        .await;
-
-        //* Then
-        assert_eq!(taken, ["a"]);
-        let line = logs
-            .lines()
-            .find(|line| line.contains(r#"event="subgraph_errors_beside_data""#))
-            .unwrap_or_else(|| panic!("no warning in {logs}"));
-        assert!(line.contains("WARN"), "{line}");
-        assert!(line.contains(r#"read="rows page""#), "{line}");
-        assert!(line.contains("indexing error"), "{line}");
-    }
-
-    #[tokio::test]
-    async fn an_empty_page_ends_the_read_even_with_a_page_size_of_0() {
-        //* Given
-        let server = MockServer::start().await;
-        page_after(&server, "", rows(&[])).await;
-        let pages = Pages {
-            page_size: 0,
-            ..pages("rows page")
-        };
-
-        //* When
-        let client = client_for(&server, None);
-        let read = client.query_pages(
-            &pages,
-            |response: Response<Rows>| Ok(response.data.unwrap().rows),
-            |_| {},
-        );
-
-        //* Then
-        tokio::time::timeout(std::time::Duration::from_secs(5), read)
-            .await
-            .expect("the read ends")
-            .unwrap();
     }
 
     #[tokio::test]
