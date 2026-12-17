@@ -5,7 +5,9 @@ use std::{
 };
 
 use dipper_core::{ids::IndexingRequestId, time::now_secs};
-use dipper_iisa::{CandidateSelection, PriceCeilings, SelectedIndexer, SelectionError};
+use dipper_iisa::{
+    CandidateSelection, PriceCeilings, SelectedIndexer, SelectionContext, SelectionError,
+};
 use dipper_producer::{events::SubgraphIndexingAgreementEventsProducer, proto};
 use graph_networks_registry::NetworksRegistry;
 use jsonrpsee::core::Serialize;
@@ -99,23 +101,9 @@ pub struct Message {
     pub num_candidates: usize,
 }
 
-#[expect(
-    clippy::cast_possible_truncation,
-    clippy::cast_possible_wrap,
-    clippy::cognitive_complexity,
-    clippy::expect_used,
-    clippy::too_many_lines,
-    reason = "predates this lint; fix when next touched"
-)]
-pub async fn handle<R, W, I, T>(
-    ctx: Ctx<R, W, I, T>,
-    Message {
-        indexing_request_id,
-        deployment_id,
-        deployment_chain_id,
-        num_candidates: _,
-    }: &Message,
-) -> JobResult<()>
+/// Reassess the request in steps: read where it stands, ask IISA for the target group, work out
+/// what to add and cancel, then register and queue the additions before cancelling anything.
+pub async fn handle<R, W, I, T>(ctx: Ctx<R, W, I, T>, msg: &Message) -> JobResult<()>
 where
     R: IndexingRequestRegistry
         + AgreementRegistry
@@ -127,6 +115,11 @@ where
     I: CandidateSelection,
     T: ChainClient,
 {
+    let Message {
+        indexing_request_id,
+        deployment_id,
+        ..
+    } = msg;
     // Only one reassessment runs globally at a time; if another loop holds the
     // lock this pass would diff the same baseline, so defer ~1s rather than park
     // this loop. Deferral isn't a failure: no backoff, no attempt count.
@@ -135,13 +128,156 @@ where
         Err(_) => return Err(JobError::Deferred(Duration::from_secs(1))),
     };
 
-    // Use the request's target as it stands now, not when this job was queued: a burst of target
-    // changes queues a job each, and only the latest should take effect. Cancelled means zero.
-    let num_candidates = match ctx
-        .registry
+    let Some(baseline) = load_baseline(&ctx.registry, indexing_request_id).await? else {
+        return Ok(());
+    };
+    let global_cap = ctx.agreement_conf.max_in_flight_offers_total;
+    defer_while_window_full(msg, &baseline, global_cap)?;
+
+    let (context, ceilings) = selection_context_for(&ctx, msg).await?;
+    let target_selected = select_targets(&ctx, msg, baseline.num_candidates, &context).await?;
+    let target_ids: HashSet<IndexerId> = target_selected.iter().map(|s| s.id).collect();
+    let (mut offers, unofferable) =
+        offers_for_new_picks(&ctx, msg, &baseline, &target_selected, &ceilings);
+
+    // An agreement that an offer in the target is set to replace is cancelled once that offer is
+    // accepted, and kept if the offer fails, so this pass leaves it alone.
+    let awaiting_replacement =
+        awaiting_replacement(&ctx.registry, &baseline.active_agreements, &target_ids).await?;
+
+    let changes = plan_changes(
+        &target_selected,
+        &baseline.current_ids,
+        baseline.held.len(),
+        &offers,
+        &awaiting_replacement,
+        baseline.num_candidates,
+    );
+
+    log_diff(
+        msg,
+        &baseline,
+        target_selected.len(),
+        awaiting_replacement.len(),
+        &changes,
+        unofferable,
+    );
+
+    signal_shortfall(
+        &ctx,
+        msg,
+        baseline.num_candidates,
+        target_selected.len() - unofferable as usize,
+    )
+    .await;
+
+    if changes.to_cancel.is_empty() && changes.to_add.is_empty() {
+        tracing::debug!(
+            indexing_request_id=%indexing_request_id,
+            deployment_id=%deployment_id,
+            "reassessment: no changes needed"
+        );
+        return Ok(());
+    }
+
+    // Pre-compute old agreements to cancel so we can pair replacements
+    // atomically during registration.
+    let mut old_to_cancel: Vec<_> = baseline
+        .active_agreements
+        .iter()
+        .filter(|a| changes.to_cancel.contains(&a.indexer.id))
+        .collect();
+
+    // Offers wait out a key too new for indexers to trust, held like paced ones.
+    let key_wait = ctx.new_key_wait.remaining(time::OffsetDateTime::now_utc());
+
+    // Offer pacing: create only as many agreements as the network can accept before the deadline,
+    // so a burst does not queue offers that expire unaccepted. Adds left out for held slots count
+    // as withheld, and the agreements they would replace stay until a later pass replaces them.
+    let per_indexer_cap = ctx.agreement_conf.max_in_flight_offers_per_indexer;
+    let pacing = pace_additions(
+        &changes,
+        old_to_cancel.len(),
+        key_wait.is_some(),
+        &baseline,
+        per_indexer_cap,
+        global_cap,
+    );
+    log_pacing(
+        msg,
+        &pacing,
+        key_wait,
+        &baseline,
+        per_indexer_cap,
+        global_cap,
+    );
+
+    // `now` sets `terms.deadline`, which the expiration service checks against chain time. Wall
+    // time tracks chain time in production. In local-network `evm_increaseTime` moves chain time
+    // alone, so `bypass_chain_clock_defenses` reads chain time to keep new agreements unexpired.
+    let now = resolve_deadline_clock(
+        ctx.bypass_chain_clock_defenses,
+        ctx.chain_listener_chain_id,
+        &ctx.registry,
+        &ctx.chain_client,
+    )
+    .await?;
+
+    // Hold back the olds whose replacement pairing was lost to withheld adds;
+    // olds beyond the pairing count are true surplus and still cancel now.
+    old_to_cancel.truncate(old_to_cancel.len() - pacing.reserved);
+    let mut old_iter = old_to_cancel.into_iter();
+
+    // Add before cancelling so the request is never short: an agreement being replaced stays until
+    // the chain_listener sees its replacement accepted on-chain.
+    let added = add_agreements(&ctx, msg, &pacing.allowed, &mut offers, &mut old_iter, now).await;
+
+    announce_proposed(&ctx, *deployment_id, added.proposed_candidates, now);
+
+    let cancelled = cancel_unpaired_olds(&ctx, indexing_request_id, old_iter).await;
+    log_summary(
+        msg,
+        added.new_ids.len(),
+        &cancelled,
+        unofferable + added.failures,
+    );
+
+    if !added.new_ids.is_empty() {
+        ctx.chain_listener_notify.notify_one();
+    }
+
+    defer_withheld_additions(&pacing, key_wait, indexing_request_id)
+}
+
+/// Where the request stands before the pass, read once so the check for a full in-flight window
+/// and the diff share it.
+struct Baseline {
+    /// The request's target as it stands now, not when this job was queued: a burst of target
+    /// changes queues a job each, and only the latest should take effect. Cancelled means 0.
+    num_candidates: usize,
+    active_agreements: Vec<crate::registry::IndexingAgreement>,
+    current_ids: HashSet<IndexerId>,
+    /// Indexers that stopped serving an agreement keep its slot while it may still be paid, so it
+    /// isn't replaced while both are paid. Held slots only limit what is added, never what is
+    /// cancelled.
+    held: HashSet<IndexerId>,
+    in_flight_per_indexer: HashMap<IndexerId, u64>,
+    global_in_flight: u64,
+}
+
+/// Read the request's target, its active agreements, the slots held for it and the offers in
+/// flight. `None`, logged, when the request doesn't exist.
+async fn load_baseline<R>(
+    registry: &R,
+    indexing_request_id: &IndexingRequestId,
+) -> JobResult<Option<Baseline>>
+where
+    R: IndexingRequestRegistry + AgreementRegistry,
+{
+    let num_candidates = match registry
         .get_indexing_request_by_id(indexing_request_id)
         .await
-        .map_err(|err| JobError::Fatal(err.into()))?
+        .map_err(JobError::registry)?
     {
         Some(request) if request.status == IndexingRequestStatus::Open => request.num_candidates,
         Some(_) => 0,
@@ -150,64 +286,87 @@ where
                 indexing_request_id = %indexing_request_id,
                 "Reassessing an indexing request that doesn't exist; nothing to do"
             );
-            return Ok(());
+            return Ok(None);
         }
     };
 
-    // Get current active agreements for this indexing request. Fetched once here
-    // (before the IISA call) so the saturated short-circuit below and the diff
-    // further down share the same baseline without a second query.
-    let active_agreements = ctx
-        .registry
+    let active_agreements = registry
         .get_active_indexing_agreements_by_indexing_request_id(indexing_request_id)
         .await
-        .map_err(|err| JobError::Fatal(err.into()))?;
-
+        .map_err(JobError::registry)?;
     let current_ids: HashSet<IndexerId> = active_agreements
         .iter()
         .map(|agreement| agreement.indexer.id)
         .collect();
 
-    // An agreement whose indexer stopped serving it keeps its slot while it may still be paid,
-    // so it isn't replaced while both are paid; once it can't be, its replacement is queued.
-    // Held slots only limit what is added, never what is cancelled.
-    let held: HashSet<IndexerId> = ctx
-        .registry
+    let held: HashSet<IndexerId> = registry
         .get_abandoned_indexers_holding_slots(indexing_request_id)
         .await
-        .map_err(|err| JobError::Fatal(err.into()))?
+        .map_err(JobError::registry)?
         .into_iter()
         .collect();
 
-    // In-flight offer counts, fetched once and reused by both the saturated
-    // short-circuit (global figure only) and the per-indexer cap after IISA.
-    let (in_flight_per_indexer, global_in_flight) = ctx
-        .registry
+    // In-flight offer counts, reused by both the saturated check (global figure only) and the
+    // per-indexer cap after IISA.
+    let (in_flight_per_indexer, global_in_flight) = registry
         .count_created_agreements_by_indexer()
         .await
-        .map_err(|err| JobError::Fatal(err.into()))?;
-    let global_cap = ctx.agreement_conf.max_in_flight_offers_total;
+        .map_err(JobError::registry)?;
 
-    // When the in-flight window is known-full a top-up can't proceed, so defer
-    // before paying for selection context and an IISA call. Anything else runs:
-    // shrinks free slots and satisfied requests finish instead of polling.
-    if should_defer_saturated(
+    Ok(Some(Baseline {
+        num_candidates,
+        active_agreements,
+        current_ids,
+        held,
+        in_flight_per_indexer,
         global_in_flight,
-        global_cap,
-        num_candidates.saturating_sub(held.len()),
-        active_agreements.len(),
-    ) {
-        tracing::debug!(
-            event = "offer_pacing_saturated",
-            indexing_request_id = %indexing_request_id,
-            deployment_id = %deployment_id,
-            global_in_flight,
-            global_cap = ?global_cap,
-            "in-flight window full; deferring before IISA selection"
-        );
-        return Err(JobError::Deferred(pacing_defer_delay(indexing_request_id)));
-    }
+    }))
+}
 
+/// When the in-flight window is known-full a top-up can't proceed, so defer
+/// before paying for selection context and an IISA call. Anything else runs:
+/// shrinks free slots and satisfied requests finish instead of polling.
+fn defer_while_window_full(
+    Message {
+        indexing_request_id,
+        deployment_id,
+        ..
+    }: &Message,
+    baseline: &Baseline,
+    global_cap: Option<u32>,
+) -> JobResult<()> {
+    if !should_defer_saturated(
+        baseline.global_in_flight,
+        global_cap,
+        baseline.num_candidates.saturating_sub(baseline.held.len()),
+        baseline.active_agreements.len(),
+    ) {
+        return Ok(());
+    }
+    tracing::debug!(
+        event = "offer_pacing_saturated",
+        indexing_request_id = %indexing_request_id,
+        deployment_id = %deployment_id,
+        global_in_flight = baseline.global_in_flight,
+        global_cap = ?global_cap,
+        "in-flight window full; deferring before IISA selection"
+    );
+    Err(JobError::Deferred(pacing_defer_delay(indexing_request_id)))
+}
+
+/// The context IISA selects with, and the chain's price ceilings, which price the picks too.
+async fn selection_context_for<R, W, I, T>(
+    ctx: &Ctx<R, W, I, T>,
+    Message {
+        deployment_id,
+        deployment_chain_id,
+        ..
+    }: &Message,
+) -> JobResult<(SelectionContext, PriceCeilings)>
+where
+    R: AgreementRegistry + IndexerDenylistRegistry,
+    I: CandidateSelection,
+{
     // Gather load balancing context for IISA, including chain/ceiling info
     let (mut context, unresponsive) = gather_selection_context(
         &ctx.registry,
@@ -237,37 +396,16 @@ where
     // the denominator matches the indexers the unresponsive numerator is drawn from.
     let ceilings = price_ceilings_for(&ctx.agreement_conf, &chain_name);
 
-    // Per-chain mass-unresponsive breaker: when a large fraction of this chain's
-    // DIPs-accepting pool is unresponsive at once it's a dipper-side outage, so
-    // suppress this chain's exclusion rather than benching everyone serving it.
     if !unresponsive.is_empty() {
-        let snapshot = ctx
-            .dips_accepting_cache
-            .get_or_fetch(&ctx.iisa, &chain_name, ceilings)
-            .await;
-        let suppress = ctx.unresponsive_breaker.evaluate(
+        apply_unresponsive_breaker(
+            ctx,
             &chain_name,
+            ceilings,
             &unresponsive,
-            snapshot.as_deref(),
-            ctx.agreement_conf.mass_unresponsive_trip_fraction,
-            ctx.agreement_conf.mass_unresponsive_reset_fraction,
-            ctx.agreement_conf.dips_accepting_snapshot_max_age_hours,
-        );
-        if suppress {
-            tracing::debug!(
-                chain = chain_name.as_str(),
-                would_bench = unresponsive.len(),
-                "unresponsive breaker tripped; skipping this chain's unresponsive exclusion"
-            );
-        } else {
-            // Sent as declined, which only stops new offers. IISA drops a group member on the
-            // denylist, which would cancel an agreement it still serves.
-            add_declined(
-                &mut context.declined_indexers,
-                *deployment_id,
-                &unresponsive,
-            );
-        }
+            &mut context,
+            *deployment_id,
+        )
+        .await;
     }
 
     context.chain_id = Some(chain_name.clone());
@@ -275,25 +413,79 @@ where
     context.max_grt_per_billion_entities_per_30_days =
         ceilings.max_grt_per_billion_entities_per_30_days;
     context.max_agreement_grt_per_30_days = Some(ctx.agreement_conf.max_agreement_grt_per_30_days);
+    Ok((context, ceilings))
+}
 
-    // If IISA is unreachable or refuses the request, the job is retried, by default twice after 1
-    // then 2 minutes, then dropped. Falling back to another selection could swap good indexers for
-    // random ones. A dropped request waits for the daily pass, which skips requests under 1 day.
-    let target_selected: Vec<SelectedIndexer> = match ctx
+/// Per-chain mass-unresponsive breaker: when a large fraction of this chain's
+/// DIPs-accepting pool is unresponsive at once it's a dipper-side outage, so
+/// suppress this chain's exclusion rather than benching everyone serving it.
+async fn apply_unresponsive_breaker<R, W, I, T>(
+    ctx: &Ctx<R, W, I, T>,
+    chain_name: &str,
+    ceilings: PriceCeilings,
+    unresponsive: &[IndexerId],
+    context: &mut SelectionContext,
+    deployment_id: DeploymentId,
+) where
+    I: CandidateSelection,
+{
+    let snapshot = ctx
+        .dips_accepting_cache
+        .get_or_fetch(&ctx.iisa, chain_name, ceilings)
+        .await;
+    let suppress = ctx.unresponsive_breaker.evaluate(
+        chain_name,
+        unresponsive,
+        snapshot.as_deref(),
+        ctx.agreement_conf.mass_unresponsive_trip_fraction,
+        ctx.agreement_conf.mass_unresponsive_reset_fraction,
+        ctx.agreement_conf.dips_accepting_snapshot_max_age_hours,
+    );
+    if suppress {
+        tracing::debug!(
+            chain = chain_name,
+            would_bench = unresponsive.len(),
+            "unresponsive breaker tripped; skipping this chain's unresponsive exclusion"
+        );
+    } else {
+        // Sent as declined, which only stops new offers. IISA drops a group member on the
+        // denylist, which would cancel an agreement it still serves.
+        add_declined(&mut context.declined_indexers, deployment_id, unresponsive);
+    }
+}
+
+/// Ask IISA for the target group of `num_candidates` indexers. If IISA is unreachable or refuses
+/// the request, the job is retried, by default 2 times after 1 then 2 minutes, then dropped.
+/// Falling back to another selection could swap good indexers for random ones.
+async fn select_targets<R, W, I, T>(
+    ctx: &Ctx<R, W, I, T>,
+    Message {
+        indexing_request_id,
+        deployment_id,
+        ..
+    }: &Message,
+    num_candidates: usize,
+    context: &SelectionContext,
+) -> JobResult<Vec<SelectedIndexer>>
+where
+    I: CandidateSelection,
+{
+    // A dropped request waits for the daily pass, which skips requests under 1 day.
+    match ctx
         .iisa
-        .select_indexers(*deployment_id, num_candidates, &context)
+        .select_indexers(*deployment_id, num_candidates, context)
         .await
     {
-        Ok(indexers) => indexers,
+        Ok(indexers) => Ok(indexers),
         Err(SelectionError::IisaServiceUnavailable) => {
             tracing::warn!(
                 indexing_request_id=%indexing_request_id,
                 "IISA service unavailable for reassessment, will retry"
             );
-            return Err(JobError::Retryable(
+            Err(JobError::Retryable(
                 SelectionError::IisaServiceUnavailable.into(),
                 Duration::from_secs(60),
-            ));
+            ))
         }
         // Retried like an outage, not dropped: a rejection is usually fixed by a
         // deploy (bad config, a rotated token, a version mismatch mid-rollout).
@@ -304,26 +496,37 @@ where
                 error=%err,
                 "IISA rejected the selection request for reassessment, will retry"
             );
-            return Err(JobError::Retryable(err.into(), Duration::from_secs(60)));
+            Err(JobError::Retryable(err.into(), Duration::from_secs(60)))
         }
-        Err(SelectionError::Error(e)) => return Err(JobError::Fatal(e)),
-    };
+        Err(SelectionError::Error(e)) => Err(JobError::Fatal(e)),
+    }
+}
 
-    let target_ids: HashSet<IndexerId> = target_selected.iter().map(|s| s.id).collect();
-
-    // What dipper would offer each new pick. A pick it can't offer to takes no slot, and the
-    // old agreement it would have replaced stays, as for a withheld offer.
+/// What dipper would offer each new pick, by indexer, and how many picks it can't offer to. A pick
+/// it can't offer to takes no slot, and the agreement it would have replaced stays, as for a
+/// withheld offer.
+fn offers_for_new_picks<R, W, I, T>(
+    ctx: &Ctx<R, W, I, T>,
+    Message {
+        indexing_request_id,
+        deployment_chain_id,
+        ..
+    }: &Message,
+    baseline: &Baseline,
+    target_selected: &[SelectedIndexer],
+    ceilings: &PriceCeilings,
+) -> (HashMap<IndexerId, NewOffer>, u32) {
     let fallback_prices = ctx.chain_price.get(deployment_chain_id);
     let mut offers: HashMap<IndexerId, NewOffer> = HashMap::new();
     let mut unofferable = 0u32;
     for pick in target_selected
         .iter()
-        .filter(|s| !current_ids.contains(&s.id) && !held.contains(&s.id))
+        .filter(|s| !baseline.current_ids.contains(&s.id) && !baseline.held.contains(&s.id))
     {
         match new_offer(
             &ctx.network,
             pick,
-            &ceilings,
+            ceilings,
             fallback_prices,
             deployment_chain_id,
             indexing_request_id,
@@ -334,49 +537,205 @@ where
             None => unofferable += 1,
         }
     }
+    (offers, unofferable)
+}
 
-    // An agreement that an offer in the target is set to replace is cancelled once that offer is
-    // accepted, and kept if the offer fails, so this pass leaves it alone.
-    let awaiting_replacement =
-        awaiting_replacement(&ctx.registry, &active_agreements, &target_ids).await?;
+/// What a pass changes to bring the request's agreements to IISA's target.
+#[derive(Debug, PartialEq, Eq)]
+struct Changes {
+    /// Picks to make a new offer to: only those dipper can offer to, and no more than the
+    /// agreements kept and the held slots leave room for. IISA's order decides which picks fill
+    /// that room, but the set keeps no order: the in-flight caps admit picks by address.
+    to_add: HashSet<IndexerId>,
+    /// Indexers whose agreement leaves the target, apart from those an offer is set to replace.
+    to_cancel: HashSet<IndexerId>,
+    /// Picks that are new to the target, offerable or not, which pair with cancels.
+    diff_add_count: usize,
+}
 
-    // Compute the diff. New offers fill only what the agreements kept and the held slots leave
-    // of the target, in IISA's order, and never for an indexer holding a slot.
-    let to_cancel: HashSet<&IndexerId> = current_ids
+/// Compute the diff between the request's agreements and IISA's `target`. New offers fill only
+/// what the agreements kept and the `held` slots leave of `num_candidates`, in IISA's order, and
+/// only for picks in `offers`, which never holds an indexer with a slot.
+fn plan_changes<V>(
+    target: &[SelectedIndexer],
+    current_ids: &HashSet<IndexerId>,
+    held: usize,
+    offers: &HashMap<IndexerId, V>,
+    awaiting_replacement: &HashSet<IndexerId>,
+    num_candidates: usize,
+) -> Changes {
+    let target_ids: HashSet<IndexerId> = target.iter().map(|s| s.id).collect();
+    let to_cancel: HashSet<IndexerId> = current_ids
         .difference(&target_ids)
         .filter(|id| !awaiting_replacement.contains(*id))
+        .copied()
         .collect();
-    let diff_add_count = target_ids.difference(&current_ids).count();
+    let diff_add_count = target_ids.difference(current_ids).count();
     let kept = current_ids.intersection(&target_ids).count();
-    let room = num_candidates.saturating_sub(held.len() + kept);
-    let to_add: HashSet<&IndexerId> = target_selected
+    let room = num_candidates.saturating_sub(held + kept);
+    let to_add: HashSet<IndexerId> = target
         .iter()
-        .map(|s| &s.id)
-        .filter(|id| offers.contains_key(*id))
+        .map(|s| s.id)
+        .filter(|id| offers.contains_key(id))
         .take(room)
         .collect();
+    Changes {
+        to_add,
+        to_cancel,
+        diff_add_count,
+    }
+}
 
-    // Logs IISA's outcome with the diff, so "everyone declined" reads apart from "already synced".
-    // `iisa_returned_count` below `requested_num_candidates` means IISA filtered candidates out,
-    // usually declined or denylisted ones. `unofferable_count` counts picks dipper couldn't offer.
+/// Log IISA's outcome with the diff, so "everyone declined" reads apart from "already synced".
+/// `iisa_returned_count` below `requested_num_candidates` means IISA filtered candidates out,
+/// usually declined or denylisted ones. `unofferable_count` counts picks dipper couldn't offer.
+fn log_diff(
+    Message {
+        indexing_request_id,
+        deployment_id,
+        ..
+    }: &Message,
+    baseline: &Baseline,
+    iisa_returned_count: usize,
+    awaiting_replacement_count: usize,
+    changes: &Changes,
+    unofferable_count: u32,
+) {
     tracing::info!(
         indexing_request_id=%indexing_request_id,
         deployment_id=%deployment_id,
-        requested_num_candidates = num_candidates,
-        held_slots = held.len(),
-        iisa_returned_count = target_selected.len(),
-        current_active_count = current_ids.len(),
-        awaiting_replacement_count = awaiting_replacement.len(),
-        to_add_count = to_add.len(),
-        to_cancel_count = to_cancel.len(),
-        unofferable_count = unofferable,
+        requested_num_candidates = baseline.num_candidates,
+        held_slots = baseline.held.len(),
+        iisa_returned_count,
+        current_active_count = baseline.current_ids.len(),
+        awaiting_replacement_count,
+        to_add_count = changes.to_add.len(),
+        to_cancel_count = changes.to_cancel.len(),
+        unofferable_count,
         "reassessment diff computed"
     );
+}
 
-    // Fewer offerable picks than requested (IISA returned fewer, or some lack a price or URL) is a
-    // shortfall. `n_indexers_unavailable` fires once on entering it, even with an empty diff, and
-    // the latch clears on recovery. The atomic latch update keeps a retried run from firing again.
-    let offerable_picks = target_selected.len() - unofferable as usize;
+/// How many of the planned additions go out this pass.
+#[derive(Debug, PartialEq, Eq)]
+struct Pacing {
+    /// The additions that go out now.
+    allowed: HashSet<IndexerId>,
+    /// The additions held for a later pass.
+    withheld: usize,
+    /// Old agreements kept for a later pass to replace, as the addition paired with each is held.
+    reserved: usize,
+}
+
+/// Pace the additions of `changes`: none go out while dipper's key is too new for indexers to
+/// trust, and otherwise only as many as the in-flight caps allow. `cancels` counts the agreements
+/// leaving the target, of which those paired with a held addition are reserved.
+fn pace_additions(
+    changes: &Changes,
+    cancels: usize,
+    key_too_new: bool,
+    in_flight: &Baseline,
+    per_indexer_cap: Option<u32>,
+    global_cap: Option<u32>,
+) -> Pacing {
+    if changes.to_add.is_empty() || key_too_new {
+        return Pacing {
+            allowed: HashSet::new(),
+            withheld: changes.to_add.len(),
+            reserved: reserved_cancel_count(cancels, changes.diff_add_count, 0),
+        };
+    }
+    let (allowed, withheld) = plan_capped_additions(
+        changes.to_add.iter().copied().collect(),
+        &in_flight.in_flight_per_indexer,
+        in_flight.global_in_flight,
+        per_indexer_cap,
+        global_cap,
+    );
+    Pacing {
+        reserved: reserved_cancel_count(cancels, changes.diff_add_count, allowed.len()),
+        allowed: allowed.into_iter().collect(),
+        withheld,
+    }
+}
+
+/// Defer the job when additions were held, without counting an attempt, so it runs again to
+/// top them up: acceptance events don't trigger a reassessment, and the next run diffs again, so
+/// agreements already created drop out of what it adds.
+fn defer_withheld_additions(
+    pacing: &Pacing,
+    key_wait: Option<Duration>,
+    indexing_request_id: &IndexingRequestId,
+) -> JobResult<()> {
+    if pacing.withheld == 0 {
+        return Ok(());
+    }
+    let delay = pacing_defer_delay(indexing_request_id);
+    Err(JobError::Deferred(
+        key_wait.map_or(delay, |wait| wait.saturating_add(delay)),
+    ))
+}
+
+/// Log the additions [`pace_additions`] held for a later pass, and why.
+fn log_pacing(
+    Message {
+        indexing_request_id,
+        deployment_id,
+        ..
+    }: &Message,
+    pacing: &Pacing,
+    key_wait: Option<Duration>,
+    baseline: &Baseline,
+    per_indexer_cap: Option<u32>,
+    global_cap: Option<u32>,
+) {
+    if pacing.withheld == 0 {
+        return;
+    }
+    if let Some(wait) = key_wait {
+        tracing::info!(
+            event = "offers_held_for_new_key",
+            indexing_request_id = %indexing_request_id,
+            deployment_id = %deployment_id,
+            withheld_count = pacing.withheld,
+            wait_secs = wait.as_secs(),
+            "dipper's key is too new for every indexer to trust yet; holding offers until it is"
+        );
+    } else {
+        tracing::info!(
+            event = "offer_pacing_capped",
+            indexing_request_id = %indexing_request_id,
+            deployment_id = %deployment_id,
+            withheld_count = pacing.withheld,
+            reserved_cancel_count = pacing.reserved,
+            global_in_flight = baseline.global_in_flight,
+            global_cap = ?global_cap,
+            per_indexer_cap = ?per_indexer_cap,
+            "withholding offers to stay within in-flight caps"
+        );
+    }
+}
+
+/// Latch whether the request is short of offerable picks, as IISA returned fewer or some lack a
+/// price or URL. `n_indexers_unavailable` fires once on entering it, even with an empty diff, and
+/// the latch clears on recovery; the atomic update keeps a retried run from firing again.
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_possible_wrap,
+    reason = "predates this lint; fix when next touched"
+)]
+async fn signal_shortfall<R, W, I, T>(
+    ctx: &Ctx<R, W, I, T>,
+    Message {
+        indexing_request_id,
+        deployment_id,
+        ..
+    }: &Message,
+    num_candidates: usize,
+    offerable_picks: usize,
+) where
+    R: IndexingRequestRegistry,
+{
     let in_shortfall = offerable_picks < num_candidates;
     let shortfall_changed = ctx
         .registry
@@ -401,143 +760,41 @@ where
                 },
             );
     }
+}
 
-    if to_cancel.is_empty() && to_add.is_empty() {
-        tracing::debug!(
-            indexing_request_id=%indexing_request_id,
-            deployment_id=%deployment_id,
-            "reassessment: no changes needed"
-        );
-        return Ok(());
-    }
+/// What the additions of a pass came to.
+#[derive(Debug, Default)]
+struct Added {
+    new_ids: Vec<dipper_core::ids::IndexingAgreementId>,
+    /// 0x addresses of the indexers sent a proposal, for the `proposed` lifecycle event.
+    proposed_candidates: Vec<String>,
+    failures: u32,
+}
 
-    // Pre-compute old agreements to cancel so we can pair replacements
-    // atomically during registration.
-    let mut old_to_cancel: Vec<_> = active_agreements
-        .iter()
-        .filter(|a| to_cancel.contains(&a.indexer.id))
-        .collect();
-
-    // Offers wait out a key too new for indexers to trust, held like paced ones.
-    let key_wait = ctx.new_key_wait.remaining(time::OffsetDateTime::now_utc());
-
-    // Offer pacing: create only as many agreements as the network can accept before the deadline,
-    // so a burst does not queue offers that expire unaccepted. Adds left out for held slots count
-    // as withheld, and the agreements they would replace stay until a later pass replaces them.
-    let (capped_to_add, offer_pacing_withheld, reserved_cancel_count) = if to_add.is_empty() {
-        let reserved = reserved_cancel_count(old_to_cancel.len(), diff_add_count, 0);
-        (HashSet::new(), 0usize, reserved)
-    } else if let Some(wait) = key_wait {
-        tracing::info!(
-            event = "offers_held_for_new_key",
-            indexing_request_id = %indexing_request_id,
-            deployment_id = %deployment_id,
-            withheld_count = to_add.len(),
-            wait_secs = wait.as_secs(),
-            "dipper's key is too new for every indexer to trust yet; holding offers until it is"
-        );
-        let reserved = reserved_cancel_count(old_to_cancel.len(), diff_add_count, 0);
-        (HashSet::new(), to_add.len(), reserved)
-    } else {
-        // Reuse the in-flight counts and global cap fetched at the top of the pass.
-        let per_indexer_cap = ctx.agreement_conf.max_in_flight_offers_per_indexer;
-        let candidates: Vec<IndexerId> = to_add.iter().map(|id| **id).collect();
-        let (allowed, withheld) = plan_capped_additions(
-            candidates,
-            &in_flight_per_indexer,
-            global_in_flight,
-            per_indexer_cap,
-            global_cap,
-        );
-        let reserved = reserved_cancel_count(old_to_cancel.len(), diff_add_count, allowed.len());
-        if withheld > 0 {
-            tracing::info!(
-                event = "offer_pacing_capped",
-                indexing_request_id = %indexing_request_id,
-                deployment_id = %deployment_id,
-                withheld_count = withheld,
-                reserved_cancel_count = reserved,
-                global_in_flight,
-                global_cap = ?global_cap,
-                per_indexer_cap = ?per_indexer_cap,
-                "withholding offers to stay within in-flight caps"
-            );
-        }
-        (
-            allowed.into_iter().collect::<HashSet<IndexerId>>(),
-            withheld,
-            reserved,
-        )
-    };
-
-    // `now` sets `terms.deadline`, which the expiration service checks against chain time. Wall
-    // time tracks chain time in production. In local-network `evm_increaseTime` moves chain time
-    // alone, so `bypass_chain_clock_defenses` reads chain time to keep new agreements unexpired.
-    let now = resolve_deadline_clock(
-        ctx.bypass_chain_clock_defenses,
-        ctx.chain_listener_chain_id,
-        &ctx.registry,
-        &ctx.chain_client,
-    )
-    .await?;
-
-    // Hold back the olds whose replacement pairing was lost to withheld adds;
-    // olds beyond the pairing count are true surplus and still cancel now.
-    old_to_cancel.truncate(old_to_cancel.len() - reserved_cancel_count);
-    let mut old_iter = old_to_cancel.into_iter();
-
-    let mut successful_new_ids: Vec<dipper_core::ids::IndexingAgreementId> = vec![];
-    // 0x addresses of the indexers we successfully sent proposals to this cycle,
-    // for the `proposed` lifecycle event emitted after the loop.
-    let mut proposed_candidates: Vec<String> = vec![];
-    let mut add_failures = unofferable;
-    let mut _pending_recorded = 0u32;
-    // Add before cancelling so the request is never short: an agreement being replaced stays until
-    // the chain_listener sees its replacement accepted on-chain.
-    for indexer_id in &capped_to_add {
-        let NewOffer {
-            indexer: candidate,
-            tokens_per_second,
-            tokens_per_entity_per_second,
-        } = offers
+/// Register an agreement for each of `allowed`, paired with the next of `olds` while any are
+/// left, then queue its proposal.
+#[expect(
+    clippy::expect_used,
+    reason = "predates this lint; fix when next touched"
+)]
+async fn add_agreements<'a, R, W, I, T>(
+    ctx: &Ctx<R, W, I, T>,
+    msg: &Message,
+    allowed: &HashSet<IndexerId>,
+    offers: &mut HashMap<IndexerId, NewOffer>,
+    olds: &mut impl Iterator<Item = &'a crate::registry::IndexingAgreement>,
+    now: u64,
+) -> Added
+where
+    R: AgreementRegistry,
+    W: WorkerQueue,
+{
+    let mut added = Added::default();
+    for indexer_id in allowed {
+        let offer = offers
             .remove(indexer_id)
             .expect("ID from to_add must have an offer");
-
-        let terms_metadata = IndexingAgreementTermsMetadata {
-            tokens_per_second,
-            tokens_per_entity_per_second,
-            subgraph_deployment_id: *deployment_id,
-            protocol_network: ctx.signer.chain_id(),
-            chain_id: *deployment_chain_id,
-            // Same clock as `deadline` below, so the expiry event's two timestamps agree.
-            proposed_at: now,
-        };
-
-        // 1 flat contract cap for every chain: at large subgraph sizes the per-entity rate swamps
-        // per-chain differences in the base rate, and the cap still bites if metadata is bad.
-        let agreement_cap_grt = ctx.agreement_conf.max_agreement_grt_per_30_days;
-
-        // The RecurringAgreementManager contract is the payer and is flagged as
-        // the agreement owner via the conditions bit.
-        let payer = ctx.agreement_conf.recurring_agreement_manager;
-
-        let terms = IndexingAgreementTerms {
-            payer,
-            service_provider: candidate.id.into_inner(),
-            data_service: ctx.agreement_conf.data_service,
-            ends_at: now.saturating_add(ctx.agreement_conf.duration_seconds),
-            // 0 for now: the contract adds it to the first collection's allowance, so any other
-            // value lets the first month claim past the monthly ceiling. The ongoing rate pays for
-            // the initial sync instead.
-            max_initial_tokens: U256::ZERO,
-            max_ongoing_tokens_per_second:
-                super::selection_helpers::grt_per_30_days_to_wei_per_second(agreement_cap_grt),
-            min_seconds_per_collection: ctx.agreement_conf.min_seconds_per_collection,
-            max_seconds_per_collection: ctx.agreement_conf.max_seconds_per_collection,
-            deadline: now.saturating_add(ctx.agreement_conf.deadline_seconds),
-            conditions: CONDITION_AGREEMENT_OWNER,
-            metadata: terms_metadata,
-        };
+        let terms = agreement_terms(&ctx.agreement_conf, ctx.signer.chain_id(), msg, &offer, now);
 
         // Generate a UUID for nonce derivation, then compute the on-chain ID
         // which becomes the agreement's primary key.
@@ -552,101 +809,43 @@ where
             &ctx.rca_domain,
         ));
 
-        // If this add replaces an old agreement, register both atomically
-        // so a crash cannot leave an agreement without its pending cancellation.
-        let agreement_id = if let Some(old_agreement) = old_iter.next() {
-            match ctx
-                .registry
-                .register_agreement_with_pending_cancellation(
-                    NewAgreementParams {
-                        agreement_id: agreement_id_candidate,
-                        nonce_uuid,
-                        request_id: *indexing_request_id,
-                        deployment_id: *deployment_id,
-                        indexer_id: candidate.id,
-                        indexer_url: candidate.url.clone(),
-                        terms,
-                        terms_version_hash,
-                    },
-                    old_agreement.id,
-                )
-                .await
-            {
-                Ok(id) => {
-                    tracing::info!(
-                        agreement_id = %id,
-                        indexing_request_id = %indexing_request_id,
-                        old_status = "none",
-                        new_status = %IndexingAgreementStatus::Created,
-                        reason = "reassessment_replacement",
-                        "agreement state transition"
-                    );
-                    _pending_recorded += 1;
-                    id
-                }
-                Err(err) => {
-                    add_failures += 1;
-                    tracing::error!(
-                        error=%err,
-                        indexer_id=%indexer_id,
-                        old_agreement_id=%old_agreement.id,
-                        "Failed to register replacement agreement, skipping indexer"
-                    );
-                    continue;
-                }
-            }
-        } else {
-            match ctx
-                .registry
-                .register_new_indexing_agreement(NewAgreementParams {
-                    agreement_id: agreement_id_candidate,
-                    nonce_uuid,
-                    request_id: *indexing_request_id,
-                    deployment_id: *deployment_id,
-                    indexer_id: candidate.id,
-                    indexer_url: candidate.url.clone(),
-                    terms,
-                    terms_version_hash,
-                })
-                .await
-            {
-                Ok(id) => {
-                    tracing::info!(
-                        agreement_id = %id,
-                        indexing_request_id = %indexing_request_id,
-                        old_status = "none",
-                        new_status = %IndexingAgreementStatus::Created,
-                        reason = "reassessment_addition",
-                        "agreement state transition"
-                    );
-                    id
-                }
-                Err(err) => {
-                    add_failures += 1;
-                    tracing::error!(
-                        error=%err,
-                        indexer_id=%indexer_id,
-                        "Failed to register new indexing agreement, skipping indexer"
-                    );
-                    continue;
-                }
-            }
+        let params = NewAgreementParams {
+            agreement_id: agreement_id_candidate,
+            nonce_uuid,
+            request_id: msg.indexing_request_id,
+            deployment_id: msg.deployment_id,
+            indexer_id: offer.indexer.id,
+            indexer_url: offer.indexer.url.clone(),
+            terms,
+            terms_version_hash,
+        };
+        let Some(agreement_id) = register(
+            &ctx.registry,
+            params,
+            olds.next(),
+            &msg.indexing_request_id,
+            indexer_id,
+        )
+        .await
+        else {
+            added.failures += 1;
+            continue;
         };
 
         if let Err(err) = ctx
             .queue
             .send_indexing_agreement_proposal(
-                candidate.url,
+                offer.indexer.url,
                 agreement_id,
-                *indexing_request_id,
-                *deployment_id,
-                *deployment_chain_id,
+                msg.indexing_request_id,
+                msg.deployment_id,
+                msg.deployment_chain_id,
                 // Background: a downstream proposal job (see JobPriority).
                 JobPriority::Background,
             )
             .await
         {
-            add_failures += 1;
+            added.failures += 1;
             tracing::error!(
                 error=%err,
                 "Failed to queue task: 'send_indexing_agreement_proposal'"
@@ -657,35 +856,170 @@ where
                 indexer_id = %indexer_id,
                 "proposal queued"
             );
-            successful_new_ids.push(agreement_id);
-            proposed_candidates.push(indexer_id.to_string());
+            added.new_ids.push(agreement_id);
+            added.proposed_candidates.push(indexer_id.to_string());
         }
     }
+    added
+}
 
-    // Offers went out but none is accepted yet: emit `proposed` with this cycle's candidates and
-    // the acceptance deadline. Later reassessments emit it again when they send new offers.
-    if !proposed_candidates.is_empty() {
-        ctx.subgraph_indexing_agreements_events_emitter
-            .produce_subgraph_indexing_agreement_proposed(
-                *deployment_id,
-                ctx.signer.chain_id(),
-                proto::SubgraphIndexingAgreementProposed {
-                    candidates: proposed_candidates,
-                    request_expires_at: now.saturating_add(ctx.agreement_conf.deadline_seconds),
-                },
-            );
+/// Offers went out but none is accepted yet: emit `proposed` with this cycle's `candidates` and
+/// the acceptance deadline. Later reassessments emit it again when they send new offers.
+fn announce_proposed<R, W, I, T>(
+    ctx: &Ctx<R, W, I, T>,
+    deployment_id: DeploymentId,
+    candidates: Vec<String>,
+    now: u64,
+) {
+    if candidates.is_empty() {
+        return;
     }
+    ctx.subgraph_indexing_agreements_events_emitter
+        .produce_subgraph_indexing_agreement_proposed(
+            deployment_id,
+            ctx.signer.chain_id(),
+            proto::SubgraphIndexingAgreementProposed {
+                candidates,
+                request_expires_at: now.saturating_add(ctx.agreement_conf.deadline_seconds),
+            },
+        );
+}
 
-    // Cancel old agreements that have no replacement to pair with: these indexers
-    // leave the target group with nothing taking their place.
-    let mut directly_cancelled = 0u32;
-    let mut cancel_failures = 0u32;
-    for old_agreement in old_iter {
-        let new_status = match cancel_unpaired(&ctx, old_agreement).await {
+/// The terms dipper offers `offer` on the deployment of `msg`, starting `now`, under the chain
+/// `protocol_network` it signs for. The contracts and indexer-rs read these fields, and
+/// `terms_version_hash_matches_frozen_golden_value` pins them.
+fn agreement_terms(
+    conf: &IndexingAgreementConfig,
+    protocol_network: ChainId,
+    msg: &Message,
+    offer: &NewOffer,
+    now: u64,
+) -> IndexingAgreementTerms {
+    let terms_metadata = IndexingAgreementTermsMetadata {
+        tokens_per_second: offer.tokens_per_second,
+        tokens_per_entity_per_second: offer.tokens_per_entity_per_second,
+        subgraph_deployment_id: msg.deployment_id,
+        protocol_network,
+        chain_id: msg.deployment_chain_id,
+        // Same clock as `deadline` below, so the expiry event's 2 timestamps agree.
+        proposed_at: now,
+    };
+
+    // 1 flat contract cap for every chain: at large subgraph sizes the per-entity rate swamps
+    // per-chain differences in the base rate, and the cap still bites if metadata is bad.
+    let agreement_cap_grt = conf.max_agreement_grt_per_30_days;
+
+    // The RecurringAgreementManager contract is the payer and is flagged as
+    // the agreement owner via the conditions bit.
+    let payer = conf.recurring_agreement_manager;
+
+    IndexingAgreementTerms {
+        payer,
+        service_provider: offer.indexer.id.into_inner(),
+        data_service: conf.data_service,
+        ends_at: now.saturating_add(conf.duration_seconds),
+        // 0 for now: the contract adds it to the first collection's allowance, so any other
+        // value lets the first month claim past the monthly ceiling. The ongoing rate pays for
+        // the initial sync instead.
+        max_initial_tokens: U256::ZERO,
+        max_ongoing_tokens_per_second: super::selection_helpers::grt_per_30_days_to_wei_per_second(
+            agreement_cap_grt,
+        ),
+        min_seconds_per_collection: conf.min_seconds_per_collection,
+        max_seconds_per_collection: conf.max_seconds_per_collection,
+        deadline: now.saturating_add(conf.deadline_seconds),
+        conditions: CONDITION_AGREEMENT_OWNER,
+        metadata: terms_metadata,
+    }
+}
+
+/// Register a new agreement for `indexer_id`. One that replaces another is registered with the
+/// replaced agreement's pending cancellation in 1 transaction, so a crash can't leave a replacement
+/// without it. `None`, logged, when registering fails.
+async fn register<R: AgreementRegistry>(
+    registry: &R,
+    params: NewAgreementParams,
+    replaces: Option<&crate::registry::IndexingAgreement>,
+    indexing_request_id: &IndexingRequestId,
+    indexer_id: &IndexerId,
+) -> Option<dipper_core::ids::IndexingAgreementId> {
+    let (registered, reason) = match replaces {
+        Some(old_agreement) => (
+            registry
+                .register_agreement_with_pending_cancellation(params, old_agreement.id)
+                .await,
+            "reassessment_replacement",
+        ),
+        None => (
+            registry.register_new_indexing_agreement(params).await,
+            "reassessment_addition",
+        ),
+    };
+    match registered {
+        Ok(id) => {
+            tracing::info!(
+                agreement_id = %id,
+                indexing_request_id = %indexing_request_id,
+                old_status = "none",
+                new_status = %IndexingAgreementStatus::Created,
+                reason,
+                "agreement state transition"
+            );
+            Some(id)
+        }
+        Err(err) => {
+            log_register_failure(&err, indexer_id, replaces);
+            None
+        }
+    }
+}
+
+/// Log that registering the agreement for `indexer_id`, replacing `replaces` if any, failed.
+fn log_register_failure(
+    err: &crate::registry::Error,
+    indexer_id: &IndexerId,
+    replaces: Option<&crate::registry::IndexingAgreement>,
+) {
+    match replaces {
+        Some(old_agreement) => tracing::error!(
+            error=%err,
+            indexer_id=%indexer_id,
+            old_agreement_id=%old_agreement.id,
+            "Failed to register replacement agreement, skipping indexer"
+        ),
+        None => tracing::error!(
+            error=%err,
+            indexer_id=%indexer_id,
+            "Failed to register new indexing agreement, skipping indexer"
+        ),
+    }
+}
+
+/// How the cancels of a pass went.
+#[derive(Debug, Default)]
+struct Cancelled {
+    cancelled: u32,
+    failures: u32,
+}
+
+/// Cancel old agreements that have no replacement to pair with: these indexers leave the target
+/// group with nothing taking their place.
+async fn cancel_unpaired_olds<'a, R, W, I, T>(
+    ctx: &Ctx<R, W, I, T>,
+    indexing_request_id: &IndexingRequestId,
+    olds: impl Iterator<Item = &'a crate::registry::IndexingAgreement>,
+) -> Cancelled
+where
+    R: AgreementRegistry + Sync,
+    T: ChainClient,
+{
+    let mut outcome = Cancelled::default();
+    for old_agreement in olds {
+        let new_status = match cancel_unpaired(ctx, old_agreement).await {
             Unpaired::Moved(new_status) => new_status,
             Unpaired::AlreadyEnding => continue,
             Unpaired::Failed => {
-                cancel_failures += 1;
+                outcome.failures += 1;
                 continue;
             }
         };
@@ -697,9 +1031,22 @@ where
             reason = "reassessment_not_in_target_group",
             "agreement state transition"
         );
-        directly_cancelled += 1;
+        outcome.cancelled += 1;
     }
+    outcome
+}
 
+/// Log how the pass went: the additions and cancels that failed, then a summary.
+fn log_summary(
+    Message {
+        indexing_request_id,
+        deployment_id,
+        ..
+    }: &Message,
+    created: usize,
+    cancelled: &Cancelled,
+    add_failures: u32,
+) {
     if add_failures > 0 {
         tracing::warn!(
             indexing_request_id=%indexing_request_id,
@@ -708,13 +1055,13 @@ where
         );
     }
 
-    if cancel_failures > 0 {
+    if cancelled.failures > 0 {
         // An agreement that couldn't be marked keeps its status: the orphan-cancel sweep
         // retries it once the request is Canceled, the periodic reassignment service
         // (24 h) while it is Open.
         tracing::warn!(
             indexing_request_id=%indexing_request_id,
-            failures=cancel_failures,
+            failures=cancelled.failures,
             "some agreements could not be marked for cancelling during reassessment; retry \
              will fire via the orphan-cancel sweep (Canceled requests) or the periodic \
              reassignment service (Open requests over-target)"
@@ -724,28 +1071,12 @@ where
     tracing::info!(
         indexing_request_id = %indexing_request_id,
         deployment_id = %deployment_id,
-        created = successful_new_ids.len(),
-        canceled = directly_cancelled,
-        cancel_failures,
+        created,
+        canceled = cancelled.cancelled,
+        cancel_failures = cancelled.failures,
         add_failures,
         "reassessment summary"
     );
-
-    if !successful_new_ids.is_empty() {
-        ctx.chain_listener_notify.notify_one();
-    }
-
-    // Deferred re-queues without counting an attempt, so we poll to top up the
-    // withheld adds: acceptance events don't re-trigger reassessment, and the
-    // re-run re-diffs so already-created agreements drop out of to_add.
-    if offer_pacing_withheld > 0 {
-        let delay = pacing_defer_delay(indexing_request_id);
-        return Err(JobError::Deferred(
-            key_wait.map_or(delay, |wait| wait.saturating_add(delay)),
-        ));
-    }
-
-    Ok(())
 }
 
 /// An indexer dipper can offer an agreement to, and the prices it would offer.
