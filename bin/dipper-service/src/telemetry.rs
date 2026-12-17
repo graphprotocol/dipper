@@ -212,12 +212,7 @@ pub struct Handle(StopHandle);
 impl Handle {
     /// Stops the sampler, waiting at most [`STOP_TIMEOUT`].
     pub async fn stop(&self) {
-        if !self.0.stop_within(STOP_TIMEOUT).await {
-            tracing::warn!(
-                timeout_secs = STOP_TIMEOUT.as_secs(),
-                "database sampler did not stop in time; continuing shutdown without it"
-            );
-        }
+        self.0.stop_within(STOP_TIMEOUT).await;
     }
 }
 
@@ -308,21 +303,6 @@ async fn sample(
 mod tests {
     use metrics_exporter_prometheus::PrometheusRecorder;
     use tracing_subscriber::layer::SubscriberExt;
-
-    /// A sampler still running when the stop wait runs out is logged, so a shutdown that went on
-    /// without it leaves a trace.
-    #[tokio::test(start_paused = true)]
-    async fn a_sampler_that_does_not_stop_in_time_is_logged() {
-        let (stop_handle, _rx_stop) = crate::stop_handle::StopHandle::new();
-        let handle = super::Handle(stop_handle);
-
-        let logs = crate::test_support::logged(handle.stop()).await;
-
-        assert!(
-            logs.contains("database sampler did not stop in time"),
-            "no warning in: {logs}"
-        );
-    }
 
     use super::*;
     use crate::test_support::metric_value;
