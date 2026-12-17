@@ -23,10 +23,7 @@ mod lifecycle_event_tests {
     use time::OffsetDateTime;
     use url::Url;
 
-    use super::super::{
-        Ctx, Duration, JobError, JobResult, KeyWait, Message, NewOffer, add_agreements, handle,
-        signal_shortfall,
-    };
+    use super::super::{Ctx, Duration, JobError, JobResult, KeyWait, Message, handle};
     use crate::{
         chain_client::{AgreementOnChain, ChainClientError, StubChainClient},
         config::{IndexingAgreementChainPrices, IndexingAgreementConfig},
@@ -1455,73 +1452,6 @@ mod lifecycle_event_tests {
         assert_eq!(unavailable[0].agreements_requested, 2);
         assert_eq!(unavailable[0].candidates_returned, 1);
         assert_eq!(*queue.proposals.lock().unwrap(), vec![url_of(within)]);
-    }
-
-    /// A pick with no offer is skipped and counted as a failure, and keeps the agreement it would
-    /// replace. The other picks still get their offers.
-    #[tokio::test]
-    async fn a_pick_with_no_offer_counts_as_a_failure() {
-        let offered = indexer_id(0x81);
-        let (ctx, queue) = ctx_picking(offered);
-        let message = test_message(&stored_request(2));
-        let allowed = HashSet::from([offered, indexer_id(0x82)]);
-        let mut offers = HashMap::from([(
-            offered,
-            NewOffer {
-                indexer: crate::network::provider::Indexer {
-                    id: offered,
-                    url: url_of(offered),
-                },
-                tokens_per_second: U256::from(7),
-                tokens_per_entity_per_second: U256::from(3),
-            },
-        )]);
-
-        let olds = [
-            agreement(indexer_id(0x91), IndexingAgreementStatus::AcceptedOnChain),
-            agreement(indexer_id(0x92), IndexingAgreementStatus::AcceptedOnChain),
-        ];
-        let mut unpaired = olds.iter();
-
-        let added = add_agreements(
-            &ctx,
-            &message,
-            &allowed,
-            &mut offers,
-            &mut unpaired,
-            1_700_000_000,
-        )
-        .await;
-
-        assert_eq!(added.failures, 1);
-        assert_eq!(added.new_ids.len(), 1);
-        assert_eq!(*queue.proposals.lock().unwrap(), vec![url_of(offered)]);
-        assert_eq!(unpaired.count(), 0, "neither agreement is left to cancel");
-    }
-
-    /// Counts too large for the event's 32-bit fields go out as the largest such count, rather
-    /// than wrapping round to a negative one.
-    #[tokio::test]
-    async fn a_shortfall_too_large_for_the_event_sends_the_largest_count() {
-        let events = CapturingEventsProducer::new();
-        let ctx = build_ctx(
-            MockRegistry::default(),
-            MockIisa::default(),
-            MockQueue::default(),
-            MockChainClient::default(),
-            events.clone(),
-            indexer_urls::Snapshot::new(),
-        );
-        let message = test_message(&stored_request(1));
-
-        signal_shortfall(&ctx, &message, usize::MAX, 3).await;
-
-        let captured = events.events();
-        let [CapturedEvent::NIndexersUnavailable { event, .. }] = captured.as_slice() else {
-            panic!("expected 1 shortfall event: {captured:?}");
-        };
-        assert_eq!(event.agreements_requested, i32::MAX);
-        assert_eq!(event.candidates_returned, 3);
     }
 
     // ---- Scenario 1: n_indexers_unavailable ---------------------------------

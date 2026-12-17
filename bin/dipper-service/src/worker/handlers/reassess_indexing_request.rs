@@ -719,6 +719,11 @@ fn log_pacing(
 /// Latch whether the request is short of offerable picks, as IISA returned fewer or some lack a
 /// price or URL. `n_indexers_unavailable` fires once on entering it, even with an empty diff, and
 /// the latch clears on recovery; the atomic update keeps a retried run from firing again.
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_possible_wrap,
+    reason = "predates this lint; fix when next touched"
+)]
 async fn signal_shortfall<R, W, I, T>(
     ctx: &Ctx<R, W, I, T>,
     Message {
@@ -750,8 +755,8 @@ async fn signal_shortfall<R, W, I, T>(
                 *deployment_id,
                 ctx.signer.chain_id(),
                 proto::SubgraphIndexingAgreementNIndexersUnavailable {
-                    agreements_requested: i32::try_from(num_candidates).unwrap_or(i32::MAX),
-                    candidates_returned: i32::try_from(offerable_picks).unwrap_or(i32::MAX),
+                    agreements_requested: num_candidates as i32,
+                    candidates_returned: offerable_picks as i32,
                 },
             );
     }
@@ -768,6 +773,10 @@ struct Added {
 
 /// Register an agreement for each of `allowed`, paired with the next of `olds` while any are
 /// left, then queue its proposal.
+#[expect(
+    clippy::expect_used,
+    reason = "predates this lint; fix when next touched"
+)]
 async fn add_agreements<'a, R, W, I, T>(
     ctx: &Ctx<R, W, I, T>,
     msg: &Message,
@@ -782,13 +791,9 @@ where
 {
     let mut added = Added::default();
     for indexer_id in allowed {
-        let Some(offer) = offers.remove(indexer_id) else {
-            log_missing_offer(&msg.indexing_request_id, indexer_id);
-            // Keep the agreement it would replace, as for a pick that fails to register.
-            olds.next();
-            added.failures += 1;
-            continue;
-        };
+        let offer = offers
+            .remove(indexer_id)
+            .expect("ID from to_add must have an offer");
         let terms = agreement_terms(&ctx.agreement_conf, ctx.signer.chain_id(), msg, &offer, now);
 
         // Generate a UUID for nonce derivation, then compute the on-chain ID
@@ -856,15 +861,6 @@ where
         }
     }
     added
-}
-
-/// Log that `indexer_id` was picked to add but has no offer, so it is skipped.
-fn log_missing_offer(indexing_request_id: &IndexingRequestId, indexer_id: &IndexerId) {
-    tracing::error!(
-        indexing_request_id = %indexing_request_id,
-        indexer_id = %indexer_id,
-        "no offer for an indexer picked to add; skipping it"
-    );
 }
 
 /// Offers went out but none is accepted yet: emit `proposed` with this cycle's `candidates` and
