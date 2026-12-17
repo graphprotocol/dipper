@@ -587,7 +587,7 @@ impl StallChange {
 }
 
 /// Count the polls in a row that read the same subgraph head, given the `head` this poll read.
-/// A head of 0 never counts as stalled, and a head that goes back starts the count again.
+/// A head of 0 never counts as stalled, and a head that goes back leaves the count as it is.
 fn track_stall(stall: &mut Stall, head: u64) -> StallChange {
     let change = if head == stall.last_head && head > 0 {
         stall.polls += 1;
@@ -606,7 +606,6 @@ fn track_stall(stall: &mut Stall, head: u64) -> StallChange {
         stall.polls = 0;
         recovered
     } else {
-        stall.polls = 0;
         StallChange::Quiet
     };
     stall.last_head = head;
@@ -6521,17 +6520,27 @@ mod tests {
         }
     }
 
-    /// A head that moves on ends the stall, naming where it stood and for how many polls.
+    /// A head that moves on ends the stall, naming where it stood and for how many polls. A head
+    /// that goes back leaves the count as it is.
     #[test]
     fn a_head_that_moves_on_ends_the_stall() {
         let mut stall = Stall {
             last_head: 100,
             polls: 3,
         };
+        assert_eq!(track_stall(&mut stall, 90), StallChange::Quiet);
+        assert_eq!(
+            stall,
+            Stall {
+                last_head: 90,
+                polls: 3
+            },
+            "a head that goes back"
+        );
         assert_eq!(
             track_stall(&mut stall, 120),
             StallChange::Recovered {
-                previous_head: 100,
+                previous_head: 90,
                 polls: 3
             }
         );
@@ -6543,32 +6552,6 @@ mod tests {
             }
         );
         assert_eq!(track_stall(&mut stall, 130), StallChange::Quiet);
-    }
-
-    /// A head that goes back starts the count again, so a later recovery names the head the
-    /// subgraph stood at and only the polls it stood there.
-    #[test]
-    fn a_head_that_goes_back_starts_the_count_again() {
-        let mut stall = Stall {
-            last_head: 100,
-            polls: 3,
-        };
-        assert_eq!(track_stall(&mut stall, 90), StallChange::Quiet);
-        assert_eq!(
-            stall,
-            Stall {
-                last_head: 90,
-                polls: 0
-            }
-        );
-        assert_eq!(track_stall(&mut stall, 90), StallChange::Quiet);
-        assert_eq!(
-            track_stall(&mut stall, 120),
-            StallChange::Recovered {
-                previous_head: 90,
-                polls: 1
-            }
-        );
     }
 
     /// The lag is the wall clock less the chain time, so a chain that runs ahead lags by a negative
