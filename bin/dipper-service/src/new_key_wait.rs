@@ -154,9 +154,12 @@ async fn fetch_grant(
             crate::log_text::with_causes(&err.without_url())
         )
     };
+    let http = reqwest::Client::builder()
+        .timeout(timeout)
+        .build()
+        .map_err(|err| failed("failed to build the subgraph client", err))?;
     let response: subgraph::Response<GrantData, serde_json::Value> =
-        subgraph::Client::new(endpoint.clone(), api_key.cloned(), timeout)
-            .map_err(|err| failed("failed to build the subgraph client", err))?
+        subgraph::Client::new(http, endpoint.clone(), api_key.cloned())
             .query(GRANT_QUERY, &serde_json::json!({ "id": id }))
             .await
             .map_err(|err| match err {

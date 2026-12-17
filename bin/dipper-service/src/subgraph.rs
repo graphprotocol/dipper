@@ -1,8 +1,6 @@
 //! Reads of a subgraph over GraphQL. Every read goes through [`Client`], which sends the API key as
 //! a bearer token and leaves the endpoint, whose URL can hold a key, out of every error.
 
-use std::time::Duration;
-
 use dipper_core::config::Hidden;
 use serde::{Deserialize, de::DeserializeOwned};
 use url::Url;
@@ -10,8 +8,7 @@ use url::Url;
 use crate::log_text::with_causes;
 
 /// A subgraph's endpoint, the API key it is sent, if any, and the HTTP client that sends each
-/// query.
-#[derive(Clone)]
+/// query, which sets limits such as how long a query may take.
 pub struct Client {
     http: reqwest::Client,
     endpoint: Url,
@@ -69,23 +66,13 @@ pub trait Entity {
 
 impl Client {
     /// A client for the subgraph at `endpoint`, sending `api_key` with each query when there is
-    /// one, and giving each query up to `timeout`. Fails when the HTTP client can't be built.
-    pub fn new(
-        endpoint: Url,
-        api_key: Option<Hidden<String>>,
-        timeout: Duration,
-    ) -> Result<Self, reqwest::Error> {
-        let http = reqwest::Client::builder().timeout(timeout).build()?;
-        Ok(Self {
+    /// one. `http` sends the queries.
+    pub fn new(http: reqwest::Client, endpoint: Url, api_key: Option<Hidden<String>>) -> Self {
+        Self {
             http,
             endpoint,
             api_key,
-        })
-    }
-
-    /// The subgraph's endpoint.
-    pub fn endpoint(&self) -> &Url {
-        &self.endpoint
+        }
     }
 
     /// Send `query` with `variables`, and read the answer whatever errors it reports.
@@ -178,8 +165,11 @@ mod tests {
     }
 
     fn client_at(endpoint: Url, api_key: Option<&str>) -> Client {
-        let api_key = api_key.map(|key| Hidden(key.to_owned()));
-        Client::new(endpoint, api_key, Duration::from_secs(5)).unwrap()
+        Client::new(
+            reqwest::Client::new(),
+            endpoint,
+            api_key.map(|key| Hidden(key.to_owned())),
+        )
     }
 
     fn client_for(server: &MockServer, api_key: Option<&str>) -> Client {
