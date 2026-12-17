@@ -59,7 +59,7 @@ impl Error {
 /// Errors the subgraph sent with a page's data. The data is still used, so they are only logged,
 /// once per read.
 fn warn_errors_beside_data(what: &str, errors: &[serde_json::Value]) {
-    let errors = serde_json::to_string(errors).unwrap_or_default();
+    let errors = serde_json::Value::from(errors.to_vec()).to_string();
     tracing::warn!(
         event = "subgraph_errors_beside_data",
         read = what,
