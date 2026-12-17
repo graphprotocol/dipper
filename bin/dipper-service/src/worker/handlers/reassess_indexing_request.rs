@@ -183,7 +183,7 @@ where
         .count_created_agreements_by_indexer()
         .await
         .map_err(|err| JobError::Fatal(err.into()))?;
-    let global_cap = ctx.agreement_conf.max_in_flight_offers_total();
+    let global_cap = ctx.agreement_conf.max_in_flight_offers_total;
 
     // When the in-flight window is known-full a top-up can't proceed, so defer
     // before paying for selection context and an IISA call. Anything else runs:
@@ -209,12 +209,12 @@ where
     let (mut context, unresponsive) = gather_selection_context(
         &ctx.registry,
         deployment_id,
-        ctx.agreement_conf.declined_indexer_lookback_days(),
-        ctx.agreement_conf.price_rejection_lookback_days(),
-        ctx.agreement_conf.transient_rejection_lookback_minutes(),
-        ctx.agreement_conf.uncertain_rejection_lookback_days(),
-        ctx.agreement_conf.unresponsive_indexer_lookback_days(),
-        ctx.agreement_conf.non_accepting_test_interval_minutes(),
+        ctx.agreement_conf.declined_indexer_lookback_days,
+        ctx.agreement_conf.price_rejection_lookback_days,
+        ctx.agreement_conf.transient_rejection_lookback_minutes,
+        ctx.agreement_conf.uncertain_rejection_lookback_days,
+        ctx.agreement_conf.unresponsive_indexer_lookback_days,
+        ctx.agreement_conf.non_accepting_test_interval_minutes,
         *deployment_chain_id,
         &ctx.entity_count_cache,
     )
@@ -240,8 +240,7 @@ where
     let ceilings = PriceCeilings {
         max_grt_per_30_days: Some(ctx.agreement_conf.max_grt_per_30_days_for(&chain_name)),
         max_grt_per_billion_entities_per_30_days: Some(
-            ctx.agreement_conf
-                .max_grt_per_billion_entities_per_30_days(),
+            ctx.agreement_conf.max_grt_per_billion_entities_per_30_days,
         ),
     };
 
@@ -257,9 +256,9 @@ where
             &chain_name,
             &unresponsive,
             snapshot.as_deref(),
-            ctx.agreement_conf.mass_unresponsive_trip_fraction(),
-            ctx.agreement_conf.mass_unresponsive_reset_fraction(),
-            ctx.agreement_conf.dips_accepting_snapshot_max_age_hours(),
+            ctx.agreement_conf.mass_unresponsive_trip_fraction,
+            ctx.agreement_conf.mass_unresponsive_reset_fraction,
+            ctx.agreement_conf.dips_accepting_snapshot_max_age_hours,
         );
         if suppress {
             tracing::debug!(
@@ -283,8 +282,7 @@ where
     context.max_grt_per_30_days = ceilings.max_grt_per_30_days;
     context.max_grt_per_billion_entities_per_30_days =
         ceilings.max_grt_per_billion_entities_per_30_days;
-    context.max_agreement_grt_per_30_days =
-        Some(ctx.agreement_conf.max_agreement_grt_per_30_days());
+    context.max_agreement_grt_per_30_days = Some(ctx.agreement_conf.max_agreement_grt_per_30_days);
 
     // If IISA is unreachable or refuses the request, the job is retried, by default twice after 1
     // then 2 minutes, then dropped. Falling back to another selection could swap good indexers for
@@ -450,7 +448,7 @@ where
         (HashSet::new(), to_add.len(), reserved)
     } else {
         // Reuse the in-flight counts and global cap fetched at the top of the pass.
-        let per_indexer_cap = ctx.agreement_conf.max_in_flight_offers_per_indexer();
+        let per_indexer_cap = ctx.agreement_conf.max_in_flight_offers_per_indexer;
         let candidates: Vec<IndexerId> = to_add.iter().map(|id| **id).collect();
         let (allowed, withheld) = plan_capped_additions(
             candidates,
@@ -525,26 +523,26 @@ where
 
         // 1 flat contract cap for every chain: at large subgraph sizes the per-entity rate swamps
         // per-chain differences in the base rate, and the cap still bites if metadata is bad.
-        let agreement_cap_grt = ctx.agreement_conf.max_agreement_grt_per_30_days();
+        let agreement_cap_grt = ctx.agreement_conf.max_agreement_grt_per_30_days;
 
         // The RecurringAgreementManager contract is the payer and is flagged as
         // the agreement owner via the conditions bit.
-        let payer = ctx.agreement_conf.recurring_agreement_manager();
+        let payer = ctx.agreement_conf.recurring_agreement_manager;
 
         let terms = IndexingAgreementTerms {
             payer,
             service_provider: candidate.id.into_inner(),
-            data_service: ctx.agreement_conf.data_service(),
-            ends_at: now.saturating_add(ctx.agreement_conf.duration_seconds()),
+            data_service: ctx.agreement_conf.data_service,
+            ends_at: now.saturating_add(ctx.agreement_conf.duration_seconds),
             // 0 for now: the contract adds it to the first collection's allowance, so any other
             // value lets the first month claim past the monthly ceiling. The ongoing rate pays for
             // the initial sync instead.
             max_initial_tokens: U256::ZERO,
             max_ongoing_tokens_per_second:
                 super::selection_helpers::grt_per_30_days_to_wei_per_second(agreement_cap_grt),
-            min_seconds_per_collection: ctx.agreement_conf.min_seconds_per_collection(),
-            max_seconds_per_collection: ctx.agreement_conf.max_seconds_per_collection(),
-            deadline: now.saturating_add(ctx.agreement_conf.deadline_seconds()),
+            min_seconds_per_collection: ctx.agreement_conf.min_seconds_per_collection,
+            max_seconds_per_collection: ctx.agreement_conf.max_seconds_per_collection,
+            deadline: now.saturating_add(ctx.agreement_conf.deadline_seconds),
             conditions: CONDITION_AGREEMENT_OWNER,
             metadata: terms_metadata,
         };
@@ -681,7 +679,7 @@ where
                 ctx.signer.chain_id(),
                 proto::SubgraphIndexingAgreementProposed {
                     candidates: proposed_candidates,
-                    request_expires_at: now.saturating_add(ctx.agreement_conf.deadline_seconds()),
+                    request_expires_at: now.saturating_add(ctx.agreement_conf.deadline_seconds),
                 },
             );
     }

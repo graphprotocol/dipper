@@ -110,7 +110,7 @@ pub(crate) fn table_prices_above_ceilings(
 ) -> Vec<String> {
     const OFFERED_ANYWAY: &str =
         "an indexer IISA has no price for is offered the table price, which no ceiling limits";
-    let entity_ceiling = agreement_conf.max_grt_per_billion_entities_per_30_days();
+    let entity_ceiling = agreement_conf.max_grt_per_billion_entities_per_30_days;
     let entity_ceiling_wei =
         grt_per_billion_entities_per_30_days_to_wei_per_entity_per_second(entity_ceiling);
     let mut notes = Vec::new();

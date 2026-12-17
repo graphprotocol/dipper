@@ -65,6 +65,7 @@ impl BasePriceCeilings {
     }
 
     /// The ceiling for a chain that has none of its own.
+    #[cfg(test)]
     pub fn fallback(&self) -> f64 {
         self.fallback_over(&self.minimums())
     }

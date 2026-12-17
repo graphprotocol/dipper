@@ -36,7 +36,7 @@ async fn cancel_agreement_on_chain<T: ChainClient>(
     };
     let tx_hash = match chain_client
         .cancel_via_manager(
-            config.recurring_collector(),
+            config.recurring_collector,
             agreement.id.as_bytes(),
             version_hash,
             SCOPE_BOTH,
@@ -291,7 +291,7 @@ async fn record_cancel<R: AgreementRegistry + Sync>(
     tx_hash: Option<B256>,
     config: &IndexingAgreementConfig,
 ) {
-    let manager = config.recurring_agreement_manager().to_string();
+    let manager = config.recurring_agreement_manager.to_string();
     let tx = tx_hash.map(|hash| hash.to_string());
     if let Err(err) = registry
         .record_cancel_audit(&agreement.id, now_secs(), &manager, tx.as_deref())
