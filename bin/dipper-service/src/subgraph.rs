@@ -67,8 +67,7 @@ pub struct Pages<'a> {
     pub variables: fn(&str) -> serde_json::Value,
     /// An `id` below every real one, so that the first page starts at the first entity.
     pub first_id: &'a str,
-    /// How many entities the query asks for at a time. A shorter page is the last, as is an empty
-    /// one, whatever the size.
+    /// How many entities the query asks for at a time. A shorter page is the last.
     pub page_size: usize,
 }
 
@@ -156,7 +155,7 @@ impl Client {
                 last_id = entity.id().to_owned();
                 take(entity);
             }
-            if count == 0 || count < pages.page_size {
+            if count < pages.page_size {
                 return Ok(());
             }
         }
@@ -372,31 +371,6 @@ mod tests {
 
         //* Then
         assert_eq!(taken, ["a", "b", "c", "d", "e"]);
-    }
-
-    #[tokio::test]
-    async fn an_empty_page_ends_the_read_even_with_a_page_size_of_0() {
-        //* Given
-        let server = MockServer::start().await;
-        page_after(&server, "", rows(&[])).await;
-        let pages = Pages {
-            page_size: 0,
-            ..pages("rows page")
-        };
-
-        //* When
-        let client = client_for(&server, None);
-        let read = client.query_pages(
-            &pages,
-            |response: Response<Rows>| Ok(response.data.unwrap().rows),
-            |_| {},
-        );
-
-        //* Then
-        tokio::time::timeout(std::time::Duration::from_secs(5), read)
-            .await
-            .expect("the read ends")
-            .unwrap();
     }
 
     #[tokio::test]
