@@ -41,6 +41,17 @@ fn grt_per_billion_entities_per_30_days_to_wei_per_entity_per_second(grt: f64) -
     U256::from(wei_per_second)
 }
 
+/// The price ceilings dipper offers under on `chain`: its cap for the chain, and the flat cap per
+/// billion entities.
+pub(crate) fn price_ceilings_for(conf: &IndexingAgreementConfig, chain: &str) -> PriceCeilings {
+    PriceCeilings {
+        max_grt_per_30_days: Some(conf.max_grt_per_30_days_for(chain)),
+        max_grt_per_billion_entities_per_30_days: Some(
+            conf.max_grt_per_billion_entities_per_30_days,
+        ),
+    }
+}
+
 /// Resolve pricing for a selected indexer: IISA's per-indexer price when it has one, else the
 /// static pricing_table. `None` when neither has a price, or IISA's is outside `ceilings`.
 pub(crate) fn resolve_pricing(
@@ -200,6 +211,29 @@ mod tests {
             max_grt_per_30_days: base,
             max_grt_per_billion_entities_per_30_days: per_entity,
         }
+    }
+
+    /// The ceilings for a chain are its own cap, or the fallback for a chain with none, and the
+    /// per-entity cap every chain shares.
+    #[test]
+    fn price_ceilings_take_the_chain_cap_and_the_shared_per_entity_cap() {
+        let conf = IndexingAgreementConfig {
+            base_price_ceilings: Arc::new(BasePriceCeilings::set(
+                BTreeMap::from([("arbitrum-one".to_string(), 1_800.0)]),
+                900.0,
+            )),
+            max_grt_per_billion_entities_per_30_days: 800.0,
+            ..IndexingAgreementConfig::for_tests()
+        };
+
+        assert_eq!(
+            price_ceilings_for(&conf, "arbitrum-one"),
+            caps(Some(1_800.0), Some(800.0))
+        );
+        assert_eq!(
+            price_ceilings_for(&conf, "mainnet"),
+            caps(Some(900.0), Some(800.0))
+        );
     }
 
     /// A table price is what dipper offers an indexer that IISA has no price for, whatever

@@ -10,7 +10,7 @@ use std::{
 };
 
 use dipper_core::ids::IndexingRequestId;
-use dipper_iisa::{CandidateSelection, DipsAcceptingSnapshot, PriceCeilings};
+use dipper_iisa::{CandidateSelection, DipsAcceptingSnapshot};
 use graph_networks_registry::NetworksRegistry;
 use thegraph_core::{IndexerId, alloy::primitives::ChainId};
 use time::OffsetDateTime;
@@ -23,10 +23,9 @@ use crate::{
     },
     stop_handle::StopHandle,
     worker::{
-        DipsAcceptingCache, add_declined, is_active_agreement, offerable_indexers,
-        resolve_chain_name,
+        AwaitReads, DipsAcceptingCache, OfferExclusions, is_active_agreement, offerable_indexers,
+        price_ceilings_for, resolve_chain_name,
         service::{JobPriority, WorkerQueue},
-        withheld_unless_dipper_fault,
     },
 };
 
@@ -274,26 +273,8 @@ where
         return Ok(short);
     }
 
-    let conf = &ctx.agreement_conf;
-    let mut declined = db(ctx.registry.get_declined_indexers_by_deployment(
-        conf.declined_indexer_lookback_days,
-        conf.price_rejection_lookback_days,
-        conf.transient_rejection_lookback_minutes,
-        conf.uncertain_rejection_lookback_days,
-    ))
-    .await?;
-    let denylist = db(ctx.registry.get_indexer_denylist()).await?;
-    // Declined on every subgraph, as selection treats them, until their test offer is due.
-    let withheld = withheld_unless_dipper_fault(
-        db(ctx
-            .registry
-            .get_indexers_to_withhold_offers_from(conf.non_accepting_test_interval_minutes))
-        .await?,
-    );
-    // Benched on every subgraph, as selection treats them, for not trusting dipper's key.
-    let untrusting = db(ctx.registry.get_indexers_benched_for_not_trusting_dipper()).await?;
-    // Benched on every subgraph, as selection treats them, for being too busy to take offers.
-    let busy = db(ctx.registry.get_indexers_benched_for_being_busy()).await?;
+    let mut exclusions =
+        OfferExclusions::load(&ctx.registry, &ctx.agreement_conf, &WithinQueryTimeout).await?;
 
     let mut chains: HashMap<ChainId, Option<ChainPool>> = HashMap::new();
     let mut fillable = Vec::new();
@@ -324,15 +305,13 @@ where
             continue;
         }
 
-        add_declined(&mut declined, request.deployment_id, &withheld);
-        add_declined(&mut declined, request.deployment_id, &untrusting);
-        add_declined(&mut declined, request.deployment_id, &busy);
+        exclusions.hold_back_on(request.deployment_id);
         let free = offerable_indexers(
             &chain.dips.indexers,
             request.deployment_id,
             &agreements,
-            &declined,
-            &denylist,
+            exclusions.declined(),
+            exclusions.denylist(),
             &chain.unresponsive,
             &held,
         );
@@ -380,15 +359,13 @@ where
         );
         return Ok(None);
     };
-    let ceilings = PriceCeilings {
-        max_grt_per_30_days: Some(ctx.agreement_conf.max_grt_per_30_days_for(&chain)),
-        max_grt_per_billion_entities_per_30_days: Some(
-            ctx.agreement_conf.max_grt_per_billion_entities_per_30_days,
-        ),
-    };
     let Some(dips) = ctx
         .dips_accepting_cache
-        .get_or_fetch(&ctx.iisa, &chain, ceilings)
+        .get_or_fetch(
+            &ctx.iisa,
+            &chain,
+            price_ceilings_for(&ctx.agreement_conf, &chain),
+        )
         .await
     else {
         tracing::warn!(
@@ -492,6 +469,20 @@ fn log_cycle(pass: &'static str, listed: usize, queued: usize) {
     }
 }
 
+/// Each read [`OfferExclusions::load`] makes in the top-up pass, through [`db`].
+struct WithinQueryTimeout;
+
+impl AwaitReads for WithinQueryTimeout {
+    type Error = anyhow::Error;
+
+    fn read<T: Send>(
+        &self,
+        read: impl Future<Output = crate::registry::Result<T>> + Send,
+    ) -> impl Future<Output = anyhow::Result<T>> + Send {
+        db(read)
+    }
+}
+
 /// Await a database read, failing it if it takes longer than `DB_QUERY_TIMEOUT`.
 async fn db<T, E>(read: impl Future<Output = Result<T, E>>) -> anyhow::Result<T>
 where
@@ -508,7 +499,7 @@ mod tests {
     use std::sync::Mutex;
 
     use async_trait::async_trait;
-    use dipper_iisa::{SelectedIndexer, SelectionContext, SelectionError};
+    use dipper_iisa::{PriceCeilings, SelectedIndexer, SelectionContext, SelectionError};
     use thegraph_core::{DeploymentId, alloy::primitives::Address};
 
     use super::*;
