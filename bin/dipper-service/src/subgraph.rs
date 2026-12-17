@@ -56,7 +56,8 @@ impl Error {
     }
 }
 
-/// Errors the subgraph sent with a page's data. The data is still used, so they are only logged.
+/// Errors the subgraph sent with a page's data. The data is still used, so they are only logged,
+/// once per read.
 fn warn_errors_beside_data(what: &str, errors: &[serde_json::Value]) {
     let errors = serde_json::to_string(errors).unwrap_or_default();
     tracing::warn!(
@@ -154,18 +155,21 @@ impl Client {
         R: Entity,
     {
         let mut last_id = pages.first_id.to_owned();
+        let mut warned = false;
         loop {
             let response: Response<T> = self
                 .query(pages.query, &(pages.variables)(&last_id))
                 .await
                 .map_err(|err| err.reading(pages.what))?;
-            if response.data.is_some()
+            if !warned
+                && response.data.is_some()
                 && let Some(errors) = response
                     .errors
                     .as_deref()
                     .filter(|errors| !errors.is_empty())
             {
                 warn_errors_beside_data(pages.what, errors);
+                warned = true;
             }
             let page = entities(response)?;
             let count = page.len();
@@ -430,6 +434,41 @@ mod tests {
         assert!(line.contains("WARN"), "{line}");
         assert!(line.contains(r#"read="rows page""#), "{line}");
         assert!(line.contains("indexing error"), "{line}");
+    }
+
+    #[tokio::test]
+    async fn errors_beside_every_page_are_logged_once_per_read() {
+        //* Given
+        let server = MockServer::start().await;
+        let with_errors = |ids: &[&str]| {
+            let rows: Vec<_> = ids.iter().map(|id| json!({ "id": id })).collect();
+            ResponseTemplate::new(200).set_body_json(json!({
+                "data": { "rows": rows },
+                "errors": [{ "message": "indexing error" }]
+            }))
+        };
+        page_after(&server, "", with_errors(&["a", "b"])).await;
+        page_after(&server, "b", with_errors(&["c"])).await;
+
+        //* When
+        let logs = crate::test_support::logged(async {
+            client_for(&server, None)
+                .query_pages(
+                    &pages("rows page"),
+                    |response: Response<Rows>| Ok(response.data.unwrap().rows),
+                    |_| {},
+                )
+                .await
+                .unwrap();
+        })
+        .await;
+
+        //* Then
+        let warnings = logs
+            .lines()
+            .filter(|line| line.contains(r#"event="subgraph_errors_beside_data""#))
+            .count();
+        assert_eq!(warnings, 1, "{logs}");
     }
 
     #[tokio::test]
