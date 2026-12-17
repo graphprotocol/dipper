@@ -57,7 +57,9 @@ use tokio::{
     time::MissedTickBehavior,
 };
 
-use super::chain_events::{AgreementState, AgreementStateSnapshot, ChainEventSource, Cursor};
+use super::chain_events::{
+    AgreementState, AgreementStateSnapshot, ChainEventSource, ChangedAgreementsResult, Cursor,
+};
 use crate::{
     chain_client::ChainClient,
     config::ChainListenerConfig,
@@ -265,15 +267,12 @@ where
         );
 
         let chain_id = config.chain_id;
-        let reorg_buffer_blocks = config.reorg_buffer_blocks;
-        let chain_ts_drift_tolerance_secs = config.chain_ts_drift_tolerance_secs;
-        let bypass_chain_clock_defenses = config.bypass_chain_clock_defenses;
 
         // Get initial state from DB or start at genesis. We track
         // `(block, id)` together so a same-block-tie that crashed mid-page
         // is resumed from the right entity rather than re-played from the
         // block boundary.
-        let (mut cursor, mut last_persisted_timestamp, mut last_seen_timestamp) =
+        let (cursor, last_persisted_timestamp, last_seen_timestamp) =
             match registry.get_chain_listener_state(chain_id).await {
                 Ok(Some(state)) => {
                     tracing::info!(
@@ -299,6 +298,18 @@ where
                     return Err(err.into());
                 }
             };
+        let mut drain_state =
+            DrainState::new(cursor, last_persisted_timestamp, last_seen_timestamp);
+        let drainer = Drainer {
+            chain_id,
+            reorg_buffer_blocks: config.reorg_buffer_blocks,
+            chain_ts_drift_tolerance_secs: config.chain_ts_drift_tolerance_secs,
+            bypass_chain_clock_defenses: config.bypass_chain_clock_defenses,
+            registry: &registry,
+            chain_client: &chain_client,
+            event_source: &event_source,
+            config: &agreement_conf,
+        };
 
         // Adaptive polling: fast (config.poll_interval) while any agreement is
         // Created or AcceptedOnChain, slow (`SLOW_POLL_INTERVAL`) when none is.
@@ -308,14 +319,8 @@ where
         timer.set_missed_tick_behavior(MissedTickBehavior::Skip);
         let mut using_fast_interval = true;
 
-        // Track consecutive failures for adaptive backoff
-        let mut consecutive_failures: u32 = 0;
-        let mut cursor_hold: Option<CursorHold> = None;
-
-        // Observability: heartbeat and stall detection
+        // Observability: heartbeat
         let mut polls_since_last_event: u64 = 0;
-        let mut last_subgraph_head: u64 = 0;
-        let mut stall_count: u32 = 0;
         // Counts up to SWEEP_POLLS, then trips the cancellation sweep.
         // Starts at SWEEP_POLLS so the first poll runs the sweep,
         // recovering any pre-startup orphans.
@@ -366,6 +371,7 @@ where
             }
 
             // Apply adaptive backoff on consecutive failures
+            let consecutive_failures = drain_state.consecutive_failures;
             if consecutive_failures > 0 {
                 let backoff = FAILURE_BACKOFF_BASE
                     .saturating_mul(2u32.saturating_pow(consecutive_failures.min(6)));
@@ -392,26 +398,9 @@ where
                 return Ok(());
             }
 
-            let outcome = match drain_once(
-                &mut cursor,
-                &mut cursor_hold,
-                &mut last_persisted_timestamp,
-                &mut last_seen_timestamp,
-                &mut last_subgraph_head,
-                &mut stall_count,
-                &mut consecutive_failures,
-                chain_id,
-                reorg_buffer_blocks,
-                chain_ts_drift_tolerance_secs,
-                bypass_chain_clock_defenses,
-                &registry,
-                &chain_client,
-                &mut live_checks,
-                &event_source,
-                &mut rx_stop,
-                &agreement_conf,
-            )
-            .await
+            let outcome = match drainer
+                .drain_once(&mut drain_state, &mut live_checks, &mut rx_stop)
+                .await
             {
                 Ok(outcome) => outcome,
                 Err(()) => continue,
@@ -432,14 +421,14 @@ where
                     "Reconciled agreement snapshots (drain)"
                 );
                 polls_since_last_event = 0;
-            } else if outcome.latest_block <= cursor.block {
+            } else if outcome.latest_block <= drain_state.cursor.block {
                 polls_since_last_event += 1;
                 if polls_since_last_event.is_multiple_of(HEARTBEAT_POLLS) || !using_fast_interval {
                     tracing::info!(
                         pages_per_tick = outcome.pages,
                         drain_duration_ms = outcome.duration_ms,
                         subgraph_lag_seconds = outcome.subgraph_lag_seconds,
-                        last_processed_block = cursor.block,
+                        last_processed_block = drain_state.cursor.block,
                         subgraph_head = outcome.latest_block,
                         polls_idle = polls_since_last_event,
                         fast_mode = using_fast_interval,
@@ -511,246 +500,374 @@ struct DrainOutcome {
     stopped: bool,
 }
 
-/// Run one drain cycle: page through new agreement snapshots from the
-/// subgraph, apply reconciliation transitions, persist cursor + timestamp
-/// progress per-page, and emit observability fields. Mutates the long-lived
-/// state in place; the returned [`DrainOutcome`] carries only stats. `Err(())`
-/// signals the subgraph fetch itself failed so the outer loop skips the
-/// heartbeat block.
-#[allow(clippy::too_many_arguments)]
-#[expect(
-    clippy::cast_possible_wrap,
-    clippy::cognitive_complexity,
-    clippy::too_many_lines,
-    reason = "predates this lint; fix when next touched"
-)]
-async fn drain_once<R, E, T, W>(
-    cursor: &mut Cursor,
-    cursor_hold: &mut Option<CursorHold>,
-    last_persisted_timestamp: &mut Option<u64>,
-    last_seen_timestamp: &mut Option<u64>,
-    last_subgraph_head: &mut u64,
-    stall_count: &mut u32,
-    consecutive_failures: &mut u32,
+/// What the drain carries from 1 poll to the next.
+#[derive(Debug)]
+struct DrainState {
+    /// How far the saved progress goes: every change before it is applied or set aside.
+    cursor: Cursor,
+    /// Where the cursor is held before a page whose changes failed to apply, and since when.
+    cursor_hold: Option<CursorHold>,
+    /// The time saved for expiration, up to which every change is saved or set aside.
+    last_persisted_timestamp: Option<u64>,
+    /// The newest block time saved as read.
+    last_seen_timestamp: Option<u64>,
+    /// Whether the subgraph head has stopped moving.
+    stall: Stall,
+    /// Fetches from the subgraph that failed back to back.
+    consecutive_failures: u32,
+}
+
+impl DrainState {
+    /// The state the listener starts from: the saved cursor and times, with nothing held, stalled
+    /// or failing.
+    fn new(
+        cursor: Cursor,
+        last_persisted_timestamp: Option<u64>,
+        last_seen_timestamp: Option<u64>,
+    ) -> Self {
+        Self {
+            cursor,
+            cursor_hold: None,
+            last_persisted_timestamp,
+            last_seen_timestamp,
+            stall: Stall::default(),
+            consecutive_failures: 0,
+        }
+    }
+}
+
+/// The subgraph head the last poll read, and how many polls in a row read it again.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct Stall {
+    last_head: u64,
+    polls: u32,
+}
+
+/// What a poll's subgraph head says about a stall.
+#[derive(Debug, PartialEq, Eq)]
+enum StallChange {
+    /// Nothing to log.
+    Quiet,
+    /// The head has stayed put for [`STALL_WARN_THRESHOLD`] polls.
+    Warn { polls: u32 },
+    /// The head has stayed put for [`STALL_ERROR_THRESHOLD`] polls.
+    Error { polls: u32 },
+    /// The head moved on from `previous_head`, where it stayed put for `polls` polls.
+    Recovered { previous_head: u64, polls: u32 },
+}
+
+impl StallChange {
+    /// Log the change, with `head` the subgraph head this poll read.
+    fn log(&self, head: u64) {
+        match *self {
+            Self::Quiet => {}
+            Self::Warn { polls } => tracing::warn!(
+                subgraph_head = head,
+                stall_polls = polls,
+                "Subgraph has not advanced, may be paused or behind"
+            ),
+            Self::Error { polls } => tracing::error!(
+                subgraph_head = head,
+                stall_polls = polls,
+                "Subgraph appears stalled — on-chain events may be delayed"
+            ),
+            Self::Recovered {
+                previous_head,
+                polls,
+            } => tracing::info!(
+                previous_head,
+                new_head = head,
+                stall_polls = polls,
+                "Subgraph recovered from stall"
+            ),
+        }
+    }
+}
+
+/// Count the polls in a row that read the same subgraph head, given the `head` this poll read.
+/// A head of 0 never counts as stalled, and a head that goes back leaves the count as it is.
+fn track_stall(stall: &mut Stall, head: u64) -> StallChange {
+    let change = if head == stall.last_head && head > 0 {
+        stall.polls += 1;
+        if stall.polls == STALL_ERROR_THRESHOLD {
+            StallChange::Error { polls: stall.polls }
+        } else if stall.polls == STALL_WARN_THRESHOLD {
+            StallChange::Warn { polls: stall.polls }
+        } else {
+            StallChange::Quiet
+        }
+    } else if stall.polls > 0 && head > stall.last_head {
+        let recovered = StallChange::Recovered {
+            previous_head: stall.last_head,
+            polls: stall.polls,
+        };
+        stall.polls = 0;
+        recovered
+    } else {
+        StallChange::Quiet
+    };
+    stall.last_head = head;
+    change
+}
+
+/// The time to save for expiration's clock once a page read at `read` is settled, given the
+/// time `saved` so far. It never goes below the saved time, so a rolled-back subgraph can't drag
+/// the clock back, and [`apply_chain_ts_drift_cap`] holds it to the wall clock `now_secs`.
+fn ratchet_timestamp(
+    read: Option<u64>,
+    saved: Option<u64>,
+    now_secs: u64,
+    chain_ts_drift_tolerance_secs: u64,
+    bypass_chain_clock_defenses: bool,
+) -> Option<u64> {
+    match (read, saved) {
+        (Some(new_ts), Some(cached_ts)) if new_ts < cached_ts => {
+            tracing::warn!(
+                new_timestamp_secs = new_ts,
+                persisted_timestamp_secs = cached_ts,
+                "Subgraph reported timestamp below persisted value; ignoring (ratchet up only)"
+            );
+            Some(cached_ts)
+        }
+        (Some(new_ts), cached_ts) => Some(apply_chain_ts_drift_cap(
+            new_ts,
+            cached_ts.unwrap_or(0),
+            now_secs,
+            chain_ts_drift_tolerance_secs,
+            bypass_chain_clock_defenses,
+        )),
+        (None, _) => saved,
+    }
+}
+
+/// The settings and services a drain works with, the same on every poll.
+struct Drainer<'a, R, E, T> {
     chain_id: u64,
     reorg_buffer_blocks: u32,
     chain_ts_drift_tolerance_secs: u64,
     bypass_chain_clock_defenses: bool,
-    registry: &R,
-    chain_client: &T,
-    live_checks: &mut LiveChecks<W>,
-    event_source: &E,
-    rx_stop: &mut mpsc::Receiver<()>,
-    config: &crate::config::IndexingAgreementConfig,
-) -> Result<DrainOutcome, ()>
+    registry: &'a R,
+    chain_client: &'a T,
+    event_source: &'a E,
+    config: &'a crate::config::IndexingAgreementConfig,
+}
+
+/// What applying 1 page of changes came to.
+#[derive(Debug, Default)]
+struct PageApplied {
+    processed: u64,
+    errors: u64,
+    /// Agreements whose change failed to apply. The cursor stays before the page until none fail,
+    /// or they're set aside, as nothing else would look at them again.
+    unapplied: Vec<IndexingAgreementId>,
+    /// True when `rx_stop` fired part way, leaving the rest of the page unapplied.
+    stopped: bool,
+}
+
+impl<R, E, T> Drainer<'_, R, E, T>
 where
     R: AgreementRegistry
         + ChainListenerStateRegistry
         + PendingCancellationRegistry
         + SetAsideChangeRegistry
+        + crate::registry::IndexingRequestRegistry
         + Send
         + Sync,
     E: ChainEventSource,
     T: ChainClient + Send + Sync,
-    W: WorkerQueue + Sync,
-    R: crate::registry::IndexingRequestRegistry,
 {
-    // Read-side cursor backs off by `reorg_buffer_blocks` so a
-    // reorg that moves a state change across the boundary is still
-    // re-read. The committed cursor only moves forward; idempotent
-    // reconcile makes the duplicate work a no-op. The keyset `id`
-    // is intentionally dropped on backoff (the resume must re-read
-    // every row in the buffer window, not just the tail of the
-    // tied block at `cursor.block`).
-    let mut effective_cursor = if cursor.block > 0
-        && reorg_buffer_blocks > 0
-        && cursor.block > u64::from(reorg_buffer_blocks)
-    {
-        Cursor::at_block(cursor.block.saturating_sub(u64::from(reorg_buffer_blocks)))
-    } else {
-        cursor.clone()
-    };
-    live_checks.forget_before(effective_cursor.block);
+    /// Run 1 drain cycle: read new agreement snapshots page by page, apply them, and save the
+    /// cursor and times after each page. `Err(())` means the subgraph fetch failed, and the run
+    /// loop then skips the rest of that cycle: the heartbeat and the event and cancellation sweeps.
+    #[expect(
+        clippy::cast_possible_wrap,
+        reason = "predates this lint; fix when next touched"
+    )]
+    async fn drain_once<W: WorkerQueue + Sync>(
+        &self,
+        state: &mut DrainState,
+        live_checks: &mut LiveChecks<W>,
+        rx_stop: &mut mpsc::Receiver<()>,
+    ) -> Result<DrainOutcome, ()> {
+        // Read again from `reorg_buffer_blocks` back, without the keyset `id`, so a reorg that moves
+        // a change across the boundary is still read. The saved cursor only moves forward, and
+        // reconcile is idempotent, so reading a change twice does nothing new.
+        let reorg_buffer_blocks = u64::from(self.reorg_buffer_blocks);
+        let mut effective_cursor = if state.cursor.block > 0
+            && reorg_buffer_blocks > 0
+            && state.cursor.block > reorg_buffer_blocks
+        {
+            Cursor::at_block(state.cursor.block.saturating_sub(reorg_buffer_blocks))
+        } else {
+            state.cursor.clone()
+        };
+        live_checks.forget_before(effective_cursor.block);
 
-    let drain_start = std::time::Instant::now();
-    let mut pages_per_tick: u32 = 0;
-    let mut pinned_block: Option<u64> = None;
-    let mut drain_processed: u64 = 0;
-    let mut drain_errors: u64 = 0;
-    let mut drain_latest_block: u64;
-    let mut drain_latest_timestamp: Option<u64>;
-    let mut drain_stopped = false;
+        let drain_start = std::time::Instant::now();
+        let mut pages_per_tick: u32 = 0;
+        let mut pinned_block: Option<u64> = None;
+        let mut drain_processed: u64 = 0;
+        let mut drain_errors: u64 = 0;
+        let mut drain_latest_block: u64;
+        let mut drain_latest_timestamp: Option<u64>;
+        let mut drain_stopped = false;
 
-    'drain: loop {
-        let result = match event_source
-            .get_changed_agreements(&effective_cursor, pinned_block)
+        loop {
+            let page = self
+                .fetch_page(state, &effective_cursor, pinned_block, pages_per_tick)
+                .await?;
+
+            // Pin to page 1's snapshot so later pages in this drain
+            // see the same chain state.
+            if pinned_block.is_none() {
+                pinned_block = Some(page.latest_block);
+            }
+
+            drain_latest_block = page.latest_block;
+            drain_latest_timestamp = page.latest_block_timestamp;
+            let count = page.snapshots.len();
+
+            // Page 1 is the only meaningful sample for stall detection;
+            // pinned pages return the same `latest_block` by construction.
+            if pages_per_tick == 0 {
+                track_stall(&mut state.stall, page.latest_block).log(page.latest_block);
+            }
+
+            tracing::debug!(
+                from_block = effective_cursor.block + 1,
+                to_block = page.latest_block,
+                snapshot_count = count,
+                page = pages_per_tick + 1,
+                "Reconciling agreement snapshots (page)"
+            );
+
+            let applied = self
+                .apply_page(&page.snapshots, pages_per_tick + 1, live_checks, rx_stop)
+                .await;
+            drain_processed += applied.processed;
+            drain_errors += applied.errors;
+            if applied.stopped {
+                drain_stopped = true;
+                break;
+            }
+
+            pages_per_tick += 1;
+
+            if !self.commit_page(state, &page, &applied.unapplied).await {
+                // The page was empty, so there is nothing to do this tick, or the cursor is held
+                // (a parse failure, or a change that failed to apply); reconcile already ran on
+                // what was read, so the next tick tries again.
+                break;
+            }
+            effective_cursor = page.cursor;
+
+            // Drained?
+            if count < super::chain_events::SUBGRAPH_PAGE_SIZE {
+                break;
+            }
+
+            if pages_per_tick >= MAX_PAGES_PER_DRAIN {
+                tracing::warn!(
+                    pages_per_tick,
+                    max_pages = MAX_PAGES_PER_DRAIN,
+                    "Drain hit per-tick page ceiling; deferring remaining snapshots to next tick"
+                );
+                break;
+            }
+        }
+
+        let duration_ms: u64 = drain_start
+            .elapsed()
+            .as_millis()
+            .try_into()
+            .unwrap_or(u64::MAX);
+
+        // Positive = subgraph trailing wall clock; growing = falling
+        // behind. Sourced from `_meta.block.timestamp`.
+        let subgraph_lag_seconds: i64 = drain_latest_timestamp
+            .map(|ts| (dipper_core::time::now_secs() as i64).saturating_sub(ts as i64))
+            .unwrap_or(0);
+
+        Ok(DrainOutcome {
+            pages: pages_per_tick,
+            processed: drain_processed,
+            errors: drain_errors,
+            latest_block: drain_latest_block,
+            duration_ms,
+            subgraph_lag_seconds,
+            stopped: drain_stopped,
+        })
+    }
+
+    /// Read the page after `from`, at `pinned_block` once the drain has pinned one, counting the
+    /// fetches that fail back to back. `Err(())` once a failure is logged.
+    async fn fetch_page(
+        &self,
+        state: &mut DrainState,
+        from: &Cursor,
+        pinned_block: Option<u64>,
+        pages_drained: u32,
+    ) -> Result<ChangedAgreementsResult, ()> {
+        match self
+            .event_source
+            .get_changed_agreements(from, pinned_block)
             .await
         {
-            Ok(result) => {
-                if *consecutive_failures > 0 {
+            Ok(page) => {
+                if state.consecutive_failures > 0 {
                     tracing::info!(
-                        recovered_after = *consecutive_failures,
+                        recovered_after = state.consecutive_failures,
                         "chain listener recovered from consecutive fetch failures"
                     );
                 }
-                *consecutive_failures = 0;
-                result
+                state.consecutive_failures = 0;
+                Ok(page)
             }
             Err(err) => {
-                *consecutive_failures = consecutive_failures.saturating_add(1);
-                match fetch_failure_log(*consecutive_failures) {
-                    FetchFailureLog::Alert => tracing::error!(
-                        event = "chain_listener_fetch_failing",
-                        error = %err,
-                        consecutive_failures = *consecutive_failures,
-                        pages_drained = pages_per_tick,
-                        "Chain listener keeps failing to fetch agreement changes from the \
-                         subgraph; on-chain accepts and cancels go unrecorded until it recovers"
-                    ),
-                    FetchFailureLog::Error => tracing::error!(
-                        error = %err,
-                        consecutive_failures = *consecutive_failures,
-                        pages_drained = pages_per_tick,
-                        "Too many consecutive failures fetching changed agreements"
-                    ),
-                    FetchFailureLog::Warn => tracing::warn!(
-                        error = %err,
-                        consecutive_failures = *consecutive_failures,
-                        pages_drained = pages_per_tick,
-                        "Failed to fetch changed agreements from subgraph"
-                    ),
-                }
-                return Err(());
+                state.consecutive_failures = state.consecutive_failures.saturating_add(1);
+                log_fetch_failure(&err, state.consecutive_failures, pages_drained);
+                Err(())
             }
+        }
+    }
+
+    /// Apply 1 page of changes, all in 1 transaction, then finish each that applied. `page` numbers
+    /// the page in this drain from 1, for the logs. Nothing applies if told to stop part way.
+    async fn apply_page<W: WorkerQueue + Sync>(
+        &self,
+        snapshots: &[AgreementStateSnapshot],
+        page: u32,
+        live_checks: &mut LiveChecks<W>,
+        rx_stop: &mut mpsc::Receiver<()>,
+    ) -> PageApplied {
+        let mut applied = PageApplied::default();
+        let Some(prepared) = self
+            .prepare_page(snapshots, page, live_checks, rx_stop, &mut applied)
+            .await
+        else {
+            applied.stopped = true;
+            return applied;
         };
 
-        // Pin to page 1's snapshot so later pages in this drain
-        // see the same chain state.
-        if pinned_block.is_none() {
-            pinned_block = Some(result.latest_block);
-        }
-
-        drain_latest_block = result.latest_block;
-        drain_latest_timestamp = result.latest_block_timestamp;
-        let new_cursor = result.cursor.clone();
-        let new_timestamp = result.latest_block_timestamp;
-        let reaches_head = result.reaches_head;
-        let count = result.snapshots.len();
-
-        // Page 1 is the only meaningful sample for stall detection;
-        // pinned pages return the same `latest_block` by construction.
-        if pages_per_tick == 0 {
-            if result.latest_block == *last_subgraph_head && result.latest_block > 0 {
-                *stall_count += 1;
-                if *stall_count == STALL_ERROR_THRESHOLD {
-                    tracing::error!(
-                        subgraph_head = result.latest_block,
-                        stall_polls = *stall_count,
-                        "Subgraph appears stalled — on-chain events may be delayed"
-                    );
-                } else if *stall_count == STALL_WARN_THRESHOLD {
-                    tracing::warn!(
-                        subgraph_head = result.latest_block,
-                        stall_polls = *stall_count,
-                        "Subgraph has not advanced, may be paused or behind"
-                    );
-                }
-            } else if *stall_count > 0 && result.latest_block > *last_subgraph_head {
-                tracing::info!(
-                    previous_head = *last_subgraph_head,
-                    new_head = result.latest_block,
-                    stall_polls = *stall_count,
-                    "Subgraph recovered from stall"
-                );
-                *stall_count = 0;
-            }
-            *last_subgraph_head = result.latest_block;
-        }
-
-        tracing::debug!(
-            from_block = effective_cursor.block + 1,
-            to_block = result.latest_block,
-            snapshot_count = count,
-            page = pages_per_tick + 1,
-            "Reconciling agreement snapshots (page)"
-        );
-
-        // Single-shot batch lookup for every agreement referenced in this
-        // page. Snapshots whose id is not in the local registry (e.g.
-        // another payer's) drop out as `None` below.
-        let snapshot_ids: Vec<IndexingAgreementId> =
-            result.snapshots.iter().map(|s| s.agreement_id).collect();
-        // Each change's block, kept for setting aside those that fail to apply.
-        let page_changes: Vec<SetAsideChange> = result
-            .snapshots
-            .iter()
-            .map(|s| SetAsideChange {
-                agreement_id: s.agreement_id,
-                block: s.last_state_change_block,
-            })
-            .collect();
-        // Agreements whose change this page failed to apply. The cursor stays before the page
-        // until none fail, or they're set aside, as nothing else would look at them again.
-        let mut unapplied: Vec<IndexingAgreementId> = Vec::new();
-        let mut agreements_by_id =
-            match registry.get_indexing_agreements_by_ids(&snapshot_ids).await {
-                Ok(m) => m,
-                Err(err) => {
-                    tracing::warn!(
-                        error = %err,
-                        page = pages_per_tick + 1,
-                        snapshots = snapshot_ids.len(),
-                        "Failed to batch-fetch agreements for page; counting snapshots as errors"
-                    );
-                    drain_errors += snapshot_ids.len() as u64;
-                    unapplied.extend(&snapshot_ids);
-                    std::collections::HashMap::new()
-                }
-            };
-
-        let mut prepared: Vec<PreparedReconciliation> = Vec::with_capacity(count);
-        for snapshot in result.snapshots {
-            if rx_stop.try_recv().is_ok() {
-                drain_stopped = true;
-                break 'drain;
-            }
-
-            let agreement = agreements_by_id.remove(&snapshot.agreement_id);
-            match prepare_reconciliation(&snapshot, agreement, registry, live_checks).await {
-                Ok(Some(prep)) => prepared.push(prep),
-                Ok(None) => {}
-                Err(err) => {
-                    tracing::warn!(
-                        error = format!("{err:#}"),
-                        agreement_id = %snapshot.agreement_id,
-                        "Failed to prepare reconciliation for snapshot"
-                    );
-                    drain_errors += 1;
-                    unapplied.push(snapshot.agreement_id);
-                }
-            }
-        }
-
-        // On batch error the tx rolls back; the cursor is held so the
-        // next tick re-reads these rows. The successful path
-        // pre-fills every input id in `outcomes` (with `default()`
-        // for rows whose CAS guard didn't match), so a missing id
-        // is an unambiguous signal that the whole batch failed.
+        // A failed batch rolls back and holds the cursor, so the next tick reads these rows again.
+        // A batch that works gives every id an outcome, so an id with none means the batch failed.
         let items: Vec<ReconciliationItem> = prepared.iter().map(|p| p.item.clone()).collect();
         let outcomes = if items.is_empty() {
             std::collections::HashMap::new()
         } else {
-            match registry.apply_reconciliation_batch(&items).await {
+            match self.registry.apply_reconciliation_batch(&items).await {
                 Ok(o) => o,
                 Err(err) => {
                     tracing::warn!(
                         error = %err,
-                        page = pages_per_tick + 1,
+                        page,
                         items = items.len(),
                         "Batched apply_reconciliation failed; counting page items as errors"
                     );
-                    drain_errors += items.len() as u64;
-                    unapplied.extend(items.iter().map(|item| item.agreement_id));
+                    applied.errors += items.len() as u64;
+                    applied
+                        .unapplied
+                        .extend(items.iter().map(|item| item.agreement_id));
                     std::collections::HashMap::new()
                 }
             }
@@ -759,184 +876,283 @@ where
         let mut queued_reassessments = QueuedReassessments::default();
         for prep in prepared {
             // Items absent from outcomes are batch-failures, already
-            // counted as errors above — finalize would double-count.
+            // counted as errors above; finalize would double-count.
             let Some(outcome) = outcomes.get(&prep.agreement.id).copied() else {
                 continue;
             };
             match finalize_reconciliation(
                 &prep,
                 outcome,
-                registry,
-                chain_client,
-                config,
+                self.registry,
+                self.chain_client,
+                self.config,
                 &live_checks.queue,
                 &mut queued_reassessments,
             )
             .await
             {
-                Ok(()) => drain_processed += 1,
+                Ok(()) => applied.processed += 1,
                 Err(err) => {
                     tracing::warn!(
                         error = %err,
                         agreement_id = %prep.agreement.id,
                         "Failed to finalize reconciliation outcome"
                     );
-                    drain_errors += 1;
+                    applied.errors += 1;
                 }
             }
         }
-
-        pages_per_tick += 1;
-
-        // Persisted timestamp never decreases so a rolled-back subgraph
-        // can't drag expiration's clock backwards.
-        let now_instant = std::time::Instant::now();
-        let ratchet_timestamp = match (new_timestamp, *last_persisted_timestamp) {
-            (Some(new_ts), Some(cached_ts)) if new_ts < cached_ts => {
-                tracing::warn!(
-                    new_timestamp_secs = new_ts,
-                    persisted_timestamp_secs = cached_ts,
-                    "Subgraph reported timestamp below persisted value; ignoring (ratchet up only)"
-                );
-                Some(cached_ts)
-            }
-            (Some(new_ts), cached_ts) => Some(apply_chain_ts_drift_cap(
-                new_ts,
-                cached_ts.unwrap_or(0),
-                dipper_core::time::now_secs(),
-                chain_ts_drift_tolerance_secs,
-                bypass_chain_clock_defenses,
-            )),
-            (None, _) => *last_persisted_timestamp,
-        };
-
-        // Persist per-page so a crash mid-drain replays at most
-        // one page. Skip the write when neither cursor nor
-        // ratcheted timestamp moved.
-        let already_held = cursor_hold
-            .as_ref()
-            .is_some_and(|hold| hold.cursor == *cursor);
-        let hold_over = !unapplied.is_empty() && hold_expired(cursor_hold, cursor, now_instant);
-        // Moving past the page drops its changes from the read, so those that failed are recorded
-        // first, to be tried again every poll. Until that works, the cursor stays held.
-        let skip =
-            hold_over && set_aside_unapplied(registry, &page_changes, &unapplied, cursor).await;
-        if unapplied.is_empty() || skip {
-            *cursor_hold = None;
-        }
-        let advance_cursor = (unapplied.is_empty() || skip) && *cursor < new_cursor;
-        if skip {
-            tracing::error!(
-                event = "chain_listener_changes_skipped",
-                cursor_block = cursor.block,
-                agreement_count = unapplied.len(),
-                agreement_ids = %listed_ids(&unapplied),
-                "Set aside on-chain changes to agreements that kept failing to apply, moving past \
-                 them; they're tried again every poll until they apply"
-            );
-        } else if !unapplied.is_empty() && already_held {
-            // The hold started with the tagged ERROR below; a WARN on each poll it goes on, which
-            // can be every few seconds for 10 minutes, with no tag so it isn't alerted on again.
-            tracing::warn!(
-                cursor_block = cursor.block,
-                agreement_count = unapplied.len(),
-                agreement_ids = %listed_ids(&unapplied),
-                "Still failing to apply on-chain changes to agreements; re-reading them next poll"
-            );
-        } else if !unapplied.is_empty() {
-            tracing::error!(
-                event = "chain_listener_cursor_held",
-                cursor_block = cursor.block,
-                agreement_count = unapplied.len(),
-                agreement_ids = %listed_ids(&unapplied),
-                "Failed to apply on-chain changes to agreements; re-reading them next poll"
-            );
-        }
-        // Expiration reads the saved time as the point up to which every change is saved, so it
-        // moves only once a page reaching the head has each of its changes saved or set aside.
-        let timestamp_to_persist = if reaches_head && (unapplied.is_empty() || skip) {
-            ratchet_timestamp
-        } else {
-            *last_persisted_timestamp
-        };
-        let timestamp_changed = timestamp_to_persist != *last_persisted_timestamp;
-        // The newest block time read is saved whatever became of the page's changes, so a gap
-        // between it and the saved time above shows changes failing to save.
-        let seen_timestamp = ratchet_timestamp.max(*last_seen_timestamp);
-        let seen_changed = seen_timestamp != *last_seen_timestamp;
-        if advance_cursor || timestamp_changed || seen_changed {
-            let cursor_to_persist = if advance_cursor {
-                &new_cursor
-            } else {
-                &*cursor
-            };
-            match registry
-                .update_chain_listener_state(
-                    chain_id,
-                    cursor_to_persist,
-                    timestamp_to_persist,
-                    seen_timestamp,
-                )
-                .await
-            {
-                Ok(()) => {
-                    *last_persisted_timestamp = timestamp_to_persist;
-                    *last_seen_timestamp = seen_timestamp;
-                }
-                Err(err) => {
-                    tracing::error!(error = %err, "Failed to update chain listener state");
-                }
-            }
-        }
-        if advance_cursor {
-            *cursor = new_cursor.clone();
-            effective_cursor = new_cursor;
-        } else if count == 0 {
-            // Cursor didn't advance and the page was empty —
-            // nothing to do this tick.
-            break 'drain;
-        } else {
-            // Held-back cursor (parse failure, or a change that failed to
-            // apply); reconcile already ran on what we did read, retry next tick.
-            break 'drain;
-        }
-
-        // Drained?
-        if count < super::chain_events::SUBGRAPH_PAGE_SIZE {
-            break 'drain;
-        }
-
-        if pages_per_tick >= MAX_PAGES_PER_DRAIN {
-            tracing::warn!(
-                pages_per_tick,
-                max_pages = MAX_PAGES_PER_DRAIN,
-                "Drain hit per-tick page ceiling; deferring remaining snapshots to next tick"
-            );
-            break 'drain;
-        }
+        applied
     }
 
-    let duration_ms: u64 = drain_start
-        .elapsed()
-        .as_millis()
-        .try_into()
-        .unwrap_or(u64::MAX);
+    /// Read the page's agreements in 1 batch and work out each change, counting into `applied`
+    /// those that fail. `None` when told to stop part way.
+    async fn prepare_page<W: WorkerQueue + Sync>(
+        &self,
+        snapshots: &[AgreementStateSnapshot],
+        page: u32,
+        live_checks: &mut LiveChecks<W>,
+        rx_stop: &mut mpsc::Receiver<()>,
+        applied: &mut PageApplied,
+    ) -> Option<Vec<PreparedReconciliation>> {
+        // Single-shot batch lookup for every agreement referenced in this
+        // page. Snapshots whose id is not in the local registry (e.g.
+        // another payer's) drop out as `None` below.
+        let snapshot_ids: Vec<IndexingAgreementId> =
+            snapshots.iter().map(|s| s.agreement_id).collect();
+        let mut agreements_by_id = match self
+            .registry
+            .get_indexing_agreements_by_ids(&snapshot_ids)
+            .await
+        {
+            Ok(m) => m,
+            Err(err) => {
+                tracing::warn!(
+                    error = %err,
+                    page,
+                    snapshots = snapshot_ids.len(),
+                    "Failed to batch-fetch agreements for page; counting snapshots as errors"
+                );
+                applied.errors += snapshot_ids.len() as u64;
+                applied.unapplied.extend(&snapshot_ids);
+                std::collections::HashMap::new()
+            }
+        };
 
-    // Positive = subgraph trailing wall clock; growing = falling
-    // behind. Sourced from `_meta.block.timestamp`.
-    let subgraph_lag_seconds: i64 = drain_latest_timestamp
-        .map(|ts| (dipper_core::time::now_secs() as i64).saturating_sub(ts as i64))
-        .unwrap_or(0);
+        let mut prepared: Vec<PreparedReconciliation> = Vec::with_capacity(snapshots.len());
+        for snapshot in snapshots {
+            if rx_stop.try_recv().is_ok() {
+                return None;
+            }
 
-    Ok(DrainOutcome {
-        pages: pages_per_tick,
-        processed: drain_processed,
-        errors: drain_errors,
-        latest_block: drain_latest_block,
-        duration_ms,
-        subgraph_lag_seconds,
-        stopped: drain_stopped,
-    })
+            let agreement = agreements_by_id.remove(&snapshot.agreement_id);
+            match prepare_reconciliation(snapshot, agreement, self.registry, live_checks).await {
+                Ok(Some(prep)) => prepared.push(prep),
+                Ok(None) => {}
+                Err(err) => {
+                    tracing::warn!(
+                        error = format!("{err:#}"),
+                        agreement_id = %snapshot.agreement_id,
+                        "Failed to prepare reconciliation for snapshot"
+                    );
+                    applied.errors += 1;
+                    applied.unapplied.push(snapshot.agreement_id);
+                }
+            }
+        }
+        Some(prepared)
+    }
+
+    /// Settle the page's failed changes, then save how far the drain got, then move the cursor past
+    /// the page if it may go, in that order, so Postgres never runs ahead of what is applied or set
+    /// aside. True when the cursor moved.
+    async fn commit_page(
+        &self,
+        state: &mut DrainState,
+        page: &ChangedAgreementsResult,
+        unapplied: &[IndexingAgreementId],
+    ) -> bool {
+        // Persisted timestamp never decreases so a rolled-back subgraph
+        // can't drag expiration's clock backwards.
+        let ratchet = ratchet_timestamp(
+            page.latest_block_timestamp,
+            state.last_persisted_timestamp,
+            dipper_core::time::now_secs(),
+            self.chain_ts_drift_tolerance_secs,
+            self.bypass_chain_clock_defenses,
+        );
+        let passed = self
+            .settle_unapplied(state, &page.snapshots, unapplied)
+            .await;
+        let advance_cursor = passed && state.cursor < page.cursor;
+        // Expiration reads the saved time as the point up to which every change is saved, so it
+        // moves only once a page reaching the head has each of its changes saved or set aside.
+        let timestamp_to_persist = if page.reaches_head && passed {
+            ratchet
+        } else {
+            state.last_persisted_timestamp
+        };
+        // The newest block time read is saved whatever became of the page's changes, so a gap
+        // between it and the saved time above shows changes failing to save.
+        let seen_timestamp = ratchet.max(state.last_seen_timestamp);
+        self.save_progress(
+            state,
+            &page.cursor,
+            advance_cursor,
+            timestamp_to_persist,
+            seen_timestamp,
+        )
+        .await;
+        if advance_cursor {
+            state.cursor = page.cursor.clone();
+        }
+        advance_cursor
+    }
+
+    /// Settle the changes on the page that failed to apply: hold the cursor before the page, or,
+    /// once it has been held there for [`MAX_CURSOR_HOLD`], set them aside. True when the cursor
+    /// may move past the page, as none failed or those that did are set aside.
+    async fn settle_unapplied(
+        &self,
+        state: &mut DrainState,
+        snapshots: &[AgreementStateSnapshot],
+        unapplied: &[IndexingAgreementId],
+    ) -> bool {
+        let now_instant = std::time::Instant::now();
+        let already_held = state
+            .cursor_hold
+            .as_ref()
+            .is_some_and(|hold| hold.cursor == state.cursor);
+        let hold_over = !unapplied.is_empty()
+            && hold_expired(&mut state.cursor_hold, &state.cursor, now_instant);
+        // Each change's block, kept for setting aside those that fail to apply.
+        let page_changes: Vec<SetAsideChange> = snapshots
+            .iter()
+            .map(|s| SetAsideChange {
+                agreement_id: s.agreement_id,
+                block: s.last_state_change_block,
+            })
+            .collect();
+        // Moving past the page drops its changes from the read, so those that failed are recorded
+        // first, to be tried again every poll. Until that works, the cursor stays held.
+        let skip = hold_over
+            && set_aside_unapplied(self.registry, &page_changes, unapplied, &state.cursor).await;
+        let passed = unapplied.is_empty() || skip;
+        if passed {
+            state.cursor_hold = None;
+        }
+        log_unapplied(state.cursor.block, unapplied, skip, already_held);
+        passed
+    }
+
+    /// Save the cursor and both times, per page so a crash mid-drain replays at most 1 page, and
+    /// note the times saved. The cursor saved is `new_cursor` when `advance_cursor`, else the
+    /// current one. The write is skipped when neither the cursor nor either time moved.
+    async fn save_progress(
+        &self,
+        state: &mut DrainState,
+        new_cursor: &Cursor,
+        advance_cursor: bool,
+        timestamp_to_persist: Option<u64>,
+        seen_timestamp: Option<u64>,
+    ) {
+        let timestamp_changed = timestamp_to_persist != state.last_persisted_timestamp;
+        let seen_changed = seen_timestamp != state.last_seen_timestamp;
+        if !(advance_cursor || timestamp_changed || seen_changed) {
+            return;
+        }
+        let cursor_to_persist = if advance_cursor {
+            new_cursor
+        } else {
+            &state.cursor
+        };
+        match self
+            .registry
+            .update_chain_listener_state(
+                self.chain_id,
+                cursor_to_persist,
+                timestamp_to_persist,
+                seen_timestamp,
+            )
+            .await
+        {
+            Ok(()) => {
+                state.last_persisted_timestamp = timestamp_to_persist;
+                state.last_seen_timestamp = seen_timestamp;
+            }
+            Err(err) => {
+                tracing::error!(error = %err, "Failed to update chain listener state");
+            }
+        }
+    }
+}
+
+/// Log a failed fetch of a page, given how many have failed back to back and how many pages this
+/// drain read before it.
+fn log_fetch_failure(
+    err: &super::chain_events::ChainEventError,
+    consecutive_failures: u32,
+    pages_drained: u32,
+) {
+    match fetch_failure_log(consecutive_failures) {
+        FetchFailureLog::Alert => tracing::error!(
+            event = "chain_listener_fetch_failing",
+            error = %err,
+            consecutive_failures,
+            pages_drained,
+            "Chain listener keeps failing to fetch agreement changes from the \
+             subgraph; on-chain accepts and cancels go unrecorded until it recovers"
+        ),
+        FetchFailureLog::Error => tracing::error!(
+            error = %err,
+            consecutive_failures,
+            pages_drained,
+            "Too many consecutive failures fetching changed agreements"
+        ),
+        FetchFailureLog::Warn => tracing::warn!(
+            error = %err,
+            consecutive_failures,
+            pages_drained,
+            "Failed to fetch changed agreements from subgraph"
+        ),
+    }
+}
+
+/// Log what became of a page's changes that failed to apply, with the cursor held at
+/// `cursor_block`: set aside (`skip`), still held, or held from now on.
+fn log_unapplied(
+    cursor_block: u64,
+    unapplied: &[IndexingAgreementId],
+    skip: bool,
+    already_held: bool,
+) {
+    if skip {
+        tracing::error!(
+            event = "chain_listener_changes_skipped",
+            cursor_block,
+            agreement_count = unapplied.len(),
+            agreement_ids = %listed_ids(unapplied),
+            "Set aside on-chain changes to agreements that kept failing to apply, moving past \
+             them; they're tried again every poll until they apply"
+        );
+    } else if !unapplied.is_empty() && already_held {
+        // The hold started with the tagged ERROR below; a WARN on each poll it goes on, which
+        // can be every few seconds for 10 minutes, with no tag so it isn't alerted on again.
+        tracing::warn!(
+            cursor_block,
+            agreement_count = unapplied.len(),
+            agreement_ids = %listed_ids(unapplied),
+            "Still failing to apply on-chain changes to agreements; re-reading them next poll"
+        );
+    } else if !unapplied.is_empty() {
+        tracing::error!(
+            event = "chain_listener_cursor_held",
+            cursor_block,
+            agreement_count = unapplied.len(),
+            agreement_ids = %listed_ids(unapplied),
+            "Failed to apply on-chain changes to agreements; re-reading them next poll"
+        );
+    }
 }
 
 /// Record the changes on a page that failed to apply, at the block of each, so the cursor can
@@ -3606,6 +3822,31 @@ mod tests {
         }
     }
 
+    /// Drain once as the listener does, on chain 1337 with no reorg buffer and 10 seconds of clock
+    /// drift allowed.
+    async fn drain(
+        state: &mut DrainState,
+        registry: &MockRegistry,
+        chain_client: &MockChainClient,
+        event_source: &super::super::chain_events::mock::MockEventSource,
+        live_checks: &mut LiveChecks<MockWorkerQueue>,
+    ) -> Result<DrainOutcome, ()> {
+        let (_tx_stop, mut rx_stop) = mpsc::channel::<()>(1);
+        let config = test_agreement_conf();
+        Drainer {
+            chain_id: 1337,
+            reorg_buffer_blocks: 0,
+            chain_ts_drift_tolerance_secs: 10,
+            bypass_chain_clock_defenses: false,
+            registry,
+            chain_client,
+            event_source,
+            config: &config,
+        }
+        .drain_once(state, live_checks, &mut rx_stop)
+        .await
+    }
+
     /// Drain 1 page holding `snapshot` into `registry`, queueing on `queue`.
     async fn drain_page_of(
         snapshot: AgreementStateSnapshot,
@@ -3630,25 +3871,12 @@ mod tests {
         event_source.set_latest_block(last_block + 10);
         event_source.set_latest_block_timestamp(Some(1_700_000_000));
         event_source.add_snapshots(snapshots);
-        let (_tx_stop, mut rx_stop) = mpsc::channel::<()>(1);
-        drain_once(
-            &mut Cursor::genesis(),
-            &mut None,
-            &mut None,
-            &mut None,
-            &mut 0,
-            &mut 0,
-            &mut 0,
-            1337,
-            0,
-            10,
-            false,
+        drain(
+            &mut DrainState::new(Cursor::genesis(), None, None),
             registry,
             &MockChainClient::default(),
-            &mut LiveChecks::new(queue),
             &event_source,
-            &mut rx_stop,
-            test_agreement_conf().as_ref(),
+            &mut LiveChecks::new(queue),
         )
         .await
         .expect("the subgraph fetch succeeds")
@@ -5403,33 +5631,14 @@ mod tests {
             }]);
         }
 
-        let mut cursor = Cursor::genesis();
-        let mut last_persisted_timestamp: Option<u64> = None;
-        let mut last_seen_timestamp = last_persisted_timestamp;
-        let mut last_subgraph_head: u64 = 0;
-        let mut stall_count: u32 = 0;
-        let mut consecutive_failures: u32 = 0;
-        let (_tx_stop, mut rx_stop) = mpsc::channel::<()>(1);
         let mut live_checks = LiveChecks::new(MockWorkerQueue::default());
 
-        let outcome = drain_once(
-            &mut cursor,
-            &mut None,
-            &mut last_persisted_timestamp,
-            &mut last_seen_timestamp,
-            &mut last_subgraph_head,
-            &mut stall_count,
-            &mut consecutive_failures,
-            1337,
-            0,
-            10,
-            false,
+        let outcome = drain(
+            &mut DrainState::new(Cursor::genesis(), None, None),
             &registry,
             &chain_client,
-            &mut live_checks,
             &event_source,
-            &mut rx_stop,
-            test_agreement_conf().as_ref(),
+            &mut live_checks,
         )
         .await
         .expect("subgraph fetch itself succeeded; only the batch apply failed");
@@ -5503,44 +5712,26 @@ mod tests {
         held_since: Option<std::time::Instant>,
     ) -> (Cursor, Option<CursorHold>) {
         let chain_client = MockChainClient::default();
-        let mut cursor = Cursor::genesis();
-        let mut cursor_hold = held_since.map(|since| CursorHold {
+        let mut state = DrainState::new(Cursor::genesis(), None, None);
+        state.cursor_hold = held_since.map(|since| CursorHold {
             cursor: Cursor::genesis(),
             since,
         });
-        let mut last_persisted_timestamp: Option<u64> = None;
-        let mut last_seen_timestamp = last_persisted_timestamp;
-        let mut last_subgraph_head: u64 = 0;
-        let mut stall_count: u32 = 0;
-        let mut consecutive_failures: u32 = 0;
-        let (_tx_stop, mut rx_stop) = mpsc::channel::<()>(1);
         let mut live_checks = LiveChecks::new(MockWorkerQueue::default());
 
         for fails in apply_fails {
             registry.set_fail_batch(*fails);
-            drain_once(
-                &mut cursor,
-                &mut cursor_hold,
-                &mut last_persisted_timestamp,
-                &mut last_seen_timestamp,
-                &mut last_subgraph_head,
-                &mut stall_count,
-                &mut consecutive_failures,
-                1337,
-                0,
-                10,
-                false,
+            drain(
+                &mut state,
                 registry,
                 &chain_client,
-                &mut live_checks,
                 event_source,
-                &mut rx_stop,
-                test_agreement_conf().as_ref(),
+                &mut live_checks,
             )
             .await
             .expect("subgraph fetch succeeded");
         }
-        (cursor, cursor_hold)
+        (state.cursor, state.cursor_hold)
     }
 
     /// A page whose changes fail to apply keeps the cursor before it, so the next poll
@@ -5659,13 +5850,7 @@ mod tests {
         let event_source = super::super::chain_events::mock::MockEventSource::new();
         event_source.set_latest_block(100);
         event_source.set_latest_block_timestamp(Some(1_700_000_000));
-        let mut cursor = Cursor::genesis();
-        let mut last_persisted_timestamp: Option<u64> = None;
-        let mut last_seen_timestamp = last_persisted_timestamp;
-        let mut last_subgraph_head: u64 = 0;
-        let mut stall_count: u32 = 0;
-        let mut consecutive_failures: u32 = 0;
-        let (_tx_stop, mut rx_stop) = mpsc::channel::<()>(1);
+        let mut state = DrainState::new(Cursor::genesis(), None, None);
         let mut live_checks = LiveChecks::new(MockWorkerQueue::default());
         let fetch_fails = [vec![true; 15], vec![false], vec![true; 10]].concat();
 
@@ -5678,24 +5863,12 @@ mod tests {
                         ),
                     );
                 }
-                let drained = drain_once(
-                    &mut cursor,
-                    &mut None,
-                    &mut last_persisted_timestamp,
-                    &mut last_seen_timestamp,
-                    &mut last_subgraph_head,
-                    &mut stall_count,
-                    &mut consecutive_failures,
-                    1337,
-                    0,
-                    10,
-                    false,
+                let drained = drain(
+                    &mut state,
                     &registry,
                     &chain_client,
-                    &mut live_checks,
                     &event_source,
-                    &mut rx_stop,
-                    test_agreement_conf().as_ref(),
+                    &mut live_checks,
                 )
                 .await;
                 assert_eq!(drained.is_err(), fails);
@@ -5812,14 +5985,7 @@ mod tests {
         let agreement_id = IndexingAgreementId::from_bytes(rand::random());
         registry.add_agreement(agreement_id, status);
         event_source.add_snapshots(vec![make_snapshot(agreement_id, state, Address::ZERO)]);
-        let mut cursor = Cursor::genesis();
-        let mut cursor_hold = None;
-        let mut last_persisted_timestamp: Option<u64> = None;
-        let mut last_seen_timestamp = last_persisted_timestamp;
-        let mut last_subgraph_head: u64 = 0;
-        let mut stall_count: u32 = 0;
-        let mut consecutive_failures: u32 = 0;
-        let (_tx_stop, mut rx_stop) = mpsc::channel::<()>(1);
+        let mut state = DrainState::new(Cursor::genesis(), None, None);
         let queue = MockWorkerQueue::default();
         let mut live_checks = LiveChecks::new(queue.clone());
         let mut cursors = Vec::new();
@@ -5834,30 +6000,18 @@ mod tests {
                 .fail
                 .store(writes_fail, std::sync::atomic::Ordering::SeqCst);
             if from_start {
-                cursor = Cursor::genesis();
+                state.cursor = Cursor::genesis();
             }
-            drain_once(
-                &mut cursor,
-                &mut cursor_hold,
-                &mut last_persisted_timestamp,
-                &mut last_seen_timestamp,
-                &mut last_subgraph_head,
-                &mut stall_count,
-                &mut consecutive_failures,
-                1337,
-                0,
-                10,
-                false,
+            drain(
+                &mut state,
                 &registry,
                 &chain_client,
-                &mut live_checks,
                 &event_source,
-                &mut rx_stop,
-                test_agreement_conf().as_ref(),
+                &mut live_checks,
             )
             .await
             .expect("subgraph fetch succeeded");
-            cursors.push(cursor.clone());
+            cursors.push(state.cursor.clone());
         }
         assert_eq!(
             chain_client.reads.load(std::sync::atomic::Ordering::SeqCst),
@@ -6341,6 +6495,99 @@ mod tests {
         assert!(hold.is_some(), "the hold lasts until the page is passed");
     }
 
+    /// A subgraph head that stays put warns once at the 5th poll that reads it again and alerts
+    /// once at the 15th. A head of 0 never counts as stalled.
+    #[test]
+    fn a_head_that_stays_put_warns_then_alerts_once_each() {
+        let mut stall = Stall::default();
+        assert_eq!(track_stall(&mut stall, 0), StallChange::Quiet);
+        assert_eq!(track_stall(&mut stall, 0), StallChange::Quiet);
+        assert_eq!(stall.polls, 0, "a head of 0 is not a stall");
+        assert_eq!(track_stall(&mut stall, 100), StallChange::Quiet);
+
+        for poll in 1..=16u32 {
+            let expected = match poll {
+                STALL_WARN_THRESHOLD => StallChange::Warn { polls: poll },
+                STALL_ERROR_THRESHOLD => StallChange::Error { polls: poll },
+                _ => StallChange::Quiet,
+            };
+            assert_eq!(track_stall(&mut stall, 100), expected, "poll {poll}");
+        }
+    }
+
+    /// A head that moves on ends the stall, naming where it stood and for how many polls. A head
+    /// that goes back leaves the count as it is.
+    #[test]
+    fn a_head_that_moves_on_ends_the_stall() {
+        let mut stall = Stall {
+            last_head: 100,
+            polls: 3,
+        };
+        assert_eq!(track_stall(&mut stall, 90), StallChange::Quiet);
+        assert_eq!(
+            stall,
+            Stall {
+                last_head: 90,
+                polls: 3
+            },
+            "a head that goes back"
+        );
+        assert_eq!(
+            track_stall(&mut stall, 120),
+            StallChange::Recovered {
+                previous_head: 90,
+                polls: 3
+            }
+        );
+        assert_eq!(
+            stall,
+            Stall {
+                last_head: 120,
+                polls: 0
+            }
+        );
+        assert_eq!(track_stall(&mut stall, 130), StallChange::Quiet);
+    }
+
+    /// The time saved for expiration only goes up: a subgraph that reads an earlier time, or none,
+    /// leaves the saved time as it is.
+    #[test]
+    fn the_saved_chain_time_never_goes_back() {
+        let now = 1_700_000_000u64;
+        assert_eq!(
+            ratchet_timestamp(Some(now - 60), Some(now), now, 10, false),
+            Some(now)
+        );
+        assert_eq!(
+            ratchet_timestamp(None, Some(now), now, 10, false),
+            Some(now)
+        );
+        assert_eq!(ratchet_timestamp(None, None, now, 10, false), None);
+    }
+
+    /// A later time moves the saved time up, held to the wall clock plus the drift allowed, and so
+    /// is the first time ever read, unless the clock defenses are bypassed.
+    #[test]
+    fn a_later_chain_time_moves_the_saved_time_up_to_the_wall_clock() {
+        let now = 1_700_000_000u64;
+        assert_eq!(
+            ratchet_timestamp(Some(now + 5), Some(now - 60), now, 10, false),
+            Some(now + 5)
+        );
+        assert_eq!(
+            ratchet_timestamp(Some(now + 500), Some(now), now, 10, false),
+            Some(now + 10)
+        );
+        assert_eq!(
+            ratchet_timestamp(Some(now + 500), None, now, 10, false),
+            Some(now + 10)
+        );
+        assert_eq!(
+            ratchet_timestamp(Some(now + 500), None, now, 10, true),
+            Some(now + 500)
+        );
+    }
+
     #[test]
     fn lists_at_most_20_agreement_ids_in_their_0x_form() {
         let ids: Vec<IndexingAgreementId> = (0..25u8)
@@ -6372,38 +6619,20 @@ mod tests {
         event_source.set_latest_block(100);
         event_source.set_latest_block_timestamp(Some(attempted));
 
-        let mut cursor = Cursor::genesis();
-        let mut last_persisted_timestamp = Some(now);
-        let mut last_seen_timestamp = last_persisted_timestamp;
-        let mut last_subgraph_head: u64 = 0;
-        let mut stall_count: u32 = 0;
-        let mut consecutive_failures: u32 = 0;
-        let (_tx_stop, mut rx_stop) = mpsc::channel::<()>(1);
+        let mut state = DrainState::new(Cursor::genesis(), Some(now), Some(now));
         let mut live_checks = LiveChecks::new(MockWorkerQueue::default());
 
-        drain_once(
-            &mut cursor,
-            &mut None,
-            &mut last_persisted_timestamp,
-            &mut last_seen_timestamp,
-            &mut last_subgraph_head,
-            &mut stall_count,
-            &mut consecutive_failures,
-            1337,
-            0,
-            10,
-            false,
+        drain(
+            &mut state,
             &registry,
             &chain_client,
-            &mut live_checks,
             &event_source,
-            &mut rx_stop,
-            test_agreement_conf().as_ref(),
+            &mut live_checks,
         )
         .await
         .expect("poll must succeed");
 
-        let persisted = last_persisted_timestamp.expect("must be set");
+        let persisted = state.last_persisted_timestamp.expect("must be set");
         let latest_allowed = dipper_core::time::now_secs() + 10;
         assert!(
             (now..=latest_allowed).contains(&persisted),
@@ -6469,38 +6698,20 @@ mod tests {
         event_source.set_latest_block(100);
         event_source.set_latest_block_timestamp(Some(now + 55));
 
-        let mut cursor = Cursor::genesis();
-        let mut last_persisted_timestamp: Option<u64> = None;
-        let mut last_seen_timestamp = last_persisted_timestamp;
-        let mut last_subgraph_head: u64 = 0;
-        let mut stall_count: u32 = 0;
-        let mut consecutive_failures: u32 = 0;
-        let (_tx_stop, mut rx_stop) = mpsc::channel::<()>(1);
+        let mut state = DrainState::new(Cursor::genesis(), None, None);
         let mut live_checks = LiveChecks::new(MockWorkerQueue::default());
 
-        drain_once(
-            &mut cursor,
-            &mut None,
-            &mut last_persisted_timestamp,
-            &mut last_seen_timestamp,
-            &mut last_subgraph_head,
-            &mut stall_count,
-            &mut consecutive_failures,
-            1337,
-            0,
-            10,
-            false,
+        drain(
+            &mut state,
             &registry,
             &chain_client,
-            &mut live_checks,
             &event_source,
-            &mut rx_stop,
-            test_agreement_conf().as_ref(),
+            &mut live_checks,
         )
         .await
         .expect("poll must succeed");
 
-        let persisted = last_persisted_timestamp.expect("must be set");
+        let persisted = state.last_persisted_timestamp.expect("must be set");
         let latest_allowed = dipper_core::time::now_secs() + 10;
         assert!(
             persisted <= latest_allowed,
@@ -6522,38 +6733,24 @@ mod tests {
         event_source.set_latest_block(100);
         event_source.set_latest_block_timestamp(Some(now));
 
-        let mut cursor = Cursor::genesis();
-        let mut last_persisted_timestamp = Some(now - downtime_secs);
-        let mut last_seen_timestamp = last_persisted_timestamp;
-        let mut last_subgraph_head: u64 = 0;
-        let mut stall_count: u32 = 0;
-        let mut consecutive_failures: u32 = 0;
-        let (_tx_stop, mut rx_stop) = mpsc::channel::<()>(1);
+        let mut state = DrainState::new(
+            Cursor::genesis(),
+            Some(now - downtime_secs),
+            Some(now - downtime_secs),
+        );
         let mut live_checks = LiveChecks::new(MockWorkerQueue::default());
 
-        drain_once(
-            &mut cursor,
-            &mut None,
-            &mut last_persisted_timestamp,
-            &mut last_seen_timestamp,
-            &mut last_subgraph_head,
-            &mut stall_count,
-            &mut consecutive_failures,
-            1337,
-            0,
-            10,
-            false,
+        drain(
+            &mut state,
             &registry,
             &chain_client,
-            &mut live_checks,
             &event_source,
-            &mut rx_stop,
-            test_agreement_conf().as_ref(),
+            &mut live_checks,
         )
         .await
         .expect("post-restart poll must succeed");
 
-        assert_eq!(last_persisted_timestamp, Some(now));
+        assert_eq!(state.last_persisted_timestamp, Some(now));
     }
 
     /// Verify that notify_one() wakes the chain_listener from its idle
