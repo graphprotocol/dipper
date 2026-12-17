@@ -11,7 +11,7 @@ use std::{
 
 use thegraph_core::IndexerId;
 use tokio::{
-    sync::{Semaphore, mpsc},
+    sync::Semaphore,
     task::JoinSet,
     time::{Instant, MissedTickBehavior},
 };
@@ -25,29 +25,13 @@ use crate::{
     indexer_addresses::{AddressRule, Refused},
     network::provider::NetworkProviderService,
     registry::{DipsInfoChecks, DipsInfoRegistry},
+    stop_handle::StopHandle,
 };
 
 /// The longest `/dips/info` reply that is read. A real one is about 55 bytes for each network the
 /// indexer prices, so this fits over 1,000 networks. It is kept that close because parsing a
 /// reply can take about 16 times its length in memory, and several are read at once.
 const DIPS_INFO_REPLY_LIMIT_BYTES: usize = 64 * 1024;
-
-/// Handle for controlling the DIPs info watcher's lifecycle.
-#[derive(Clone)]
-pub struct Handle {
-    tx_stop: mpsc::Sender<()>,
-}
-
-impl Handle {
-    /// Stop the DIPs info watcher gracefully.
-    pub async fn stop(&self) {
-        if self.tx_stop.is_closed() {
-            return;
-        }
-        let _ = self.tx_stop.send(()).await;
-        self.tx_stop.closed().await;
-    }
-}
 
 /// Context required by the DIPs info watcher.
 pub struct Ctx<R> {
@@ -63,11 +47,11 @@ pub struct Ctx<R> {
 
 /// Create a new DIPs info watcher. Returns a handle for stopping it and a future that must be
 /// spawned on a runtime.
-pub fn new<R>(ctx: Ctx<R>) -> (Handle, impl Future<Output = anyhow::Result<()>>)
+pub fn new<R>(ctx: Ctx<R>) -> (StopHandle, impl Future<Output = anyhow::Result<()>>)
 where
     R: DipsInfoRegistry + Send + Sync,
 {
-    let (tx_stop, mut rx_stop) = mpsc::channel(1);
+    let (stop_handle, mut rx_stop) = StopHandle::new();
     let Ctx {
         registry,
         network,
@@ -105,7 +89,7 @@ where
         Ok(())
     };
 
-    (Handle { tx_stop }, service)
+    (stop_handle, service)
 }
 
 /// The HTTP client the watcher asks indexers with.

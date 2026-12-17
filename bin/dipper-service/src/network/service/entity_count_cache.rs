@@ -8,6 +8,8 @@ use thegraph_core::{DeploymentId, IndexerId};
 use tokio::sync::{RwLock, mpsc};
 use url::Url;
 
+use crate::stop_handle::StopHandle;
+
 /// Timeout for subgraph queries.
 const QUERY_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -81,23 +83,6 @@ impl Claims {
     }
 }
 
-/// Handle for controlling the entity count cache service.
-#[derive(Clone)]
-pub struct Handle {
-    tx_stop: mpsc::Sender<()>,
-}
-
-impl Handle {
-    /// Stop the service gracefully.
-    pub async fn stop(&self) {
-        if self.tx_stop.is_closed() {
-            return;
-        }
-        let _ = self.tx_stop.send(()).await;
-        self.tx_stop.closed().await;
-    }
-}
-
 /// Context for the entity count cache service.
 pub struct Ctx {
     /// The shared cache to populate.
@@ -112,12 +97,11 @@ pub struct Ctx {
 
 /// Create the service: a handle to stop it, and a future to spawn that reads every
 /// `IndexerDeploymentLatest` entity from the subgraph on a fixed interval into the cache.
-pub fn new(ctx: Ctx) -> (Handle, impl Future<Output = anyhow::Result<()>>) {
-    let (tx_stop, rx_stop) = mpsc::channel(1);
-    let handle = Handle { tx_stop };
+pub fn new(ctx: Ctx) -> (StopHandle, impl Future<Output = anyhow::Result<()>>) {
+    let (stop_handle, rx_stop) = StopHandle::new();
 
     let fut = run(ctx.cache, ctx.endpoint, ctx.api_key, ctx.interval, rx_stop);
-    (handle, fut)
+    (stop_handle, fut)
 }
 
 async fn run(

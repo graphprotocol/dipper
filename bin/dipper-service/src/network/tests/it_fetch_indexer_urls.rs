@@ -11,7 +11,10 @@ use wiremock::{
     matchers::{body_string_contains, header, method},
 };
 
-use crate::network::service::indexer_urls::{Ctx, Handle, Snapshot, fetch_snapshot, new};
+use crate::{
+    network::service::indexer_urls::{Ctx, Handle, Snapshot, fetch_snapshot, new},
+    stop_handle::Stop,
+};
 
 const ZERO_CURSOR: &str = "0x0000000000000000000000000000000000000000";
 

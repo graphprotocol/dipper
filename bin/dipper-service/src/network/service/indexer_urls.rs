@@ -5,13 +5,13 @@
 use std::{collections::BTreeMap, future::Future, time::Duration};
 
 use thegraph_core::IndexerId;
-use tokio::{
-    sync::{mpsc, watch},
-    time::MissedTickBehavior,
-};
+use tokio::{sync::watch, time::MissedTickBehavior};
 use url::Url;
 
-use crate::indexer_addresses::{AddressRule, ONLY_FOR_LOCAL_NETWORKS};
+use crate::{
+    indexer_addresses::{AddressRule, ONLY_FOR_LOCAL_NETWORKS},
+    stop_handle::{Stop, StopHandle},
+};
 
 /// Timeout for subgraph queries.
 const QUERY_TIMEOUT: Duration = Duration::from_secs(30);
@@ -41,8 +41,8 @@ pub struct Handle {
     /// The receiver for the latest snapshot
     rx_snapshot: watch::Receiver<Snapshot>,
 
-    /// The stop signal for the service
-    tx_stop: mpsc::Sender<()>,
+    /// Stops the service
+    stop: StopHandle,
 }
 
 impl Handle {
@@ -56,25 +56,17 @@ impl Handle {
     /// service, the handle only serves `get_indexer_url` reads.
     #[cfg(test)]
     pub(crate) fn for_test(snapshot: Snapshot) -> Self {
-        let (tx_stop, _rx_stop) = mpsc::channel(1);
+        let (stop, _rx_stop) = StopHandle::new();
         let (_tx_snapshot, rx_snapshot) = watch::channel(snapshot);
-        Self {
-            rx_snapshot,
-            tx_stop,
-        }
+        Self { rx_snapshot, stop }
     }
+}
 
+impl Stop for Handle {
     /// Signal the service to stop and wait for it to shut down; returns
     /// immediately if it is already stopped.
-    pub async fn stop(&self) {
-        if self.tx_stop.is_closed() {
-            return;
-        }
-
-        let _ = self.tx_stop.send(()).await;
-
-        // Wait for the channel to close
-        self.tx_stop.closed().await;
+    async fn stop(&self) {
+        self.stop.stop().await;
     }
 }
 
@@ -237,7 +229,7 @@ fn keep_allowed(mut snapshot: Snapshot, addresses: AddressRule) -> Snapshot {
     reason = "predates this lint; fix when next touched"
 )]
 pub fn new(ctx: Ctx, init: Snapshot) -> (Handle, impl Future<Output = anyhow::Result<()>>) {
-    let (tx_stop, mut rx_stop) = mpsc::channel(1);
+    let (stop, mut rx_stop) = StopHandle::new();
     let (tx_snapshot, rx_snapshot) = watch::channel(init);
 
     let service = async move {
@@ -310,13 +302,7 @@ pub fn new(ctx: Ctx, init: Snapshot) -> (Handle, impl Future<Output = anyhow::Re
         Ok(())
     };
 
-    (
-        Handle {
-            rx_snapshot,
-            tx_stop,
-        },
-        service,
-    )
+    (Handle { rx_snapshot, stop }, service)
 }
 
 const PAGE_SIZE: usize = 1000;

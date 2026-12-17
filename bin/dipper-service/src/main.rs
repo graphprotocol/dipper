@@ -15,7 +15,7 @@ use tracing_subscriber::{
 
 use self::{
     config::DEFAULT_MAX_CANDIDATES, registry::RegistryProvider, signing::eip712::Eip712Signer,
-    worker::queue::QueueImpl,
+    stop_handle::Stop, worker::queue::QueueImpl,
 };
 use crate::config::EventStreamingConfig;
 
@@ -37,6 +37,7 @@ mod request_chain_check;
 mod set_indexing_target;
 mod signing;
 mod startup;
+mod stop_handle;
 mod supervisor;
 mod telemetry;
 #[cfg(test)]
@@ -854,123 +855,102 @@ pub async fn main() -> anyhow::Result<()> {
         writer_token,
         writer::refusals(),
     );
-    let heartbeat_task_handle = task_tree.spawn(heartbeat);
-    tracing::debug!(task_id=%heartbeat_task_handle.id(), "Writer heartbeat started");
+    spawn_logged(&mut task_tree, "Writer heartbeat started", heartbeat);
     taken.settle().await?;
 
     // Spawn the entity count cache if enabled
-    let entity_count_handle = if let Some((handle, service)) = entity_count_service {
-        let task_handle = task_tree.spawn(service);
-        tracing::debug!(task_id=%task_handle.id(), "Entity count cache service started");
-        Some(handle)
-    } else {
-        None
-    };
+    let entity_count_handle = spawn_if_configured(
+        &mut task_tree,
+        "Entity count cache service started",
+        entity_count_service,
+    );
 
-    let indexer_urls_task_handle = task_tree.spawn(indexer_urls_service);
-    tracing::debug!(task_id=%indexer_urls_task_handle.id(), "Indexer URLs service started");
-
-    let worker_task_handle = task_tree.spawn(worker_service);
-    tracing::debug!(task_id=%worker_task_handle.id(), "Worker service started");
-
-    let domain_refresh_task_handle = task_tree.spawn(domain_refresh_service);
-    tracing::debug!(task_id=%domain_refresh_task_handle.id(), "RCA domain refresh started");
+    spawn_logged(
+        &mut task_tree,
+        "Indexer URLs service started",
+        indexer_urls_service,
+    );
+    spawn_logged(&mut task_tree, "Worker service started", worker_service);
+    spawn_logged(
+        &mut task_tree,
+        "RCA domain refresh started",
+        domain_refresh_service,
+    );
 
     // Spawn the fetch of indexer-rs's suggested minimum prices if anything follows them
-    let suggested_minimums_handle = if let Some((handle, service)) = suggested_minimums_service {
-        let task_handle = task_tree.spawn(service);
-        tracing::debug!(task_id=%task_handle.id(), "Suggested minimums service started");
-        Some(handle)
-    } else {
-        None
-    };
+    let suggested_minimums_handle = spawn_if_configured(
+        &mut task_tree,
+        "Suggested minimums service started",
+        suggested_minimums_service,
+    );
 
     // Spawn the reassignment service if enabled
-    let reassignment_stop_handle = if let Some((handle, service)) = reassignment_handle {
-        let task_handle = task_tree.spawn(service);
-        tracing::debug!(task_id=%task_handle.id(), "Reassignment service started");
-        Some(handle)
-    } else {
-        None
-    };
+    let reassignment_stop_handle = spawn_if_configured(
+        &mut task_tree,
+        "Reassignment service started",
+        reassignment_handle,
+    );
 
     // Spawn the expiration service if enabled
-    let expiration_stop_handle = if let Some((handle, service)) = expiration_handle {
-        let task_handle = task_tree.spawn(service);
-        tracing::debug!(task_id=%task_handle.id(), "Expiration service started");
-        Some(handle)
-    } else {
-        None
-    };
+    let expiration_stop_handle = spawn_if_configured(
+        &mut task_tree,
+        "Expiration service started",
+        expiration_handle,
+    );
 
     // Spawn the liveness checker service if enabled
-    let liveness_checker_stop_handle = if let Some((handle, service)) = liveness_checker_handle {
-        let task_handle = task_tree.spawn(service);
-        tracing::debug!(task_id=%task_handle.id(), "Liveness checker service started");
-        Some(handle)
-    } else {
-        None
-    };
+    let liveness_checker_stop_handle = spawn_if_configured(
+        &mut task_tree,
+        "Liveness checker service started",
+        liveness_checker_handle,
+    );
 
     // Spawn the DIPs info watcher if enabled
-    let dips_info_watcher_stop_handle = if let Some((handle, service)) = dips_info_watcher_handle {
-        let task_handle = task_tree.spawn(service);
-        tracing::debug!(task_id=%task_handle.id(), "DIPs info watcher started");
-        Some(handle)
-    } else {
-        None
-    };
+    let dips_info_watcher_stop_handle = spawn_if_configured(
+        &mut task_tree,
+        "DIPs info watcher started",
+        dips_info_watcher_handle,
+    );
 
     // Spawn the chain listener service if enabled
-    let chain_listener_stop_handle = if let Some((handle, service)) = chain_listener_handle {
-        let task_handle = task_tree.spawn(service);
-        tracing::debug!(task_id=%task_handle.id(), "Chain listener service started");
-        Some(handle)
-    } else {
-        None
-    };
+    let chain_listener_stop_handle = spawn_if_configured(
+        &mut task_tree,
+        "Chain listener service started",
+        chain_listener_handle,
+    );
 
-    let cancel_retry_task_handle = task_tree.spawn(cancel_retry_service);
-    tracing::debug!(task_id=%cancel_retry_task_handle.id(), "Cancel retry service started");
+    spawn_logged(
+        &mut task_tree,
+        "Cancel retry service started",
+        cancel_retry_service,
+    );
 
     // Spawn the escrow reconciler service if enabled
-    let escrow_reconciler_stop_handle = if let Some((handle, service)) = escrow_reconciler_handle {
-        let task_handle = task_tree.spawn(service);
-        tracing::debug!(task_id=%task_handle.id(), "Escrow reconciler service started");
-        Some(handle)
-    } else {
-        None
-    };
+    let escrow_reconciler_stop_handle = spawn_if_configured(
+        &mut task_tree,
+        "Escrow reconciler service started",
+        escrow_reconciler_handle,
+    );
 
     // Spawn the indexing request consumer service if enabled
-    let indexing_request_consumer_stop_handle =
-        if let Some((handle, service)) = indexing_request_consumer_handle {
-            let task_handle = task_tree.spawn(service);
-            tracing::debug!(task_id=%task_handle.id(), "Indexing request consumer service started");
-            Some(handle)
-        } else {
-            None
-        };
+    let indexing_request_consumer_stop_handle = spawn_if_configured(
+        &mut task_tree,
+        "Indexing request consumer service started",
+        indexing_request_consumer_handle,
+    );
 
     // Spawn the health endpoint if enabled
-    let health_stop_handle = if let Some((handle, service)) = health_handle {
-        let task_handle = task_tree.spawn(service);
-        tracing::debug!(task_id=%task_handle.id(), "Health endpoint started");
-        Some(handle)
-    } else {
-        None
-    };
+    let health_stop_handle =
+        spawn_if_configured(&mut task_tree, "Health endpoint started", health_handle);
 
-    let metrics_sampler_stop_handle = if let Some((handle, service)) = metrics_sampler {
-        let task_handle = task_tree.spawn(service);
-        tracing::debug!(task_id=%task_handle.id(), "Metrics sampler started");
-        Some(handle)
-    } else {
-        None
-    };
+    let metrics_sampler_stop_handle =
+        spawn_if_configured(&mut task_tree, "Metrics sampler started", metrics_sampler);
 
-    let admin_rpc_task_handle = task_tree.spawn(admin_rpc_service);
-    tracing::debug!(task_id=%admin_rpc_task_handle.id(), "Admin RPC service started");
+    spawn_logged(
+        &mut task_tree,
+        "Admin RPC service started",
+        admin_rpc_service,
+    );
 
     let shutdown_coordinator = shutdown.clone();
     let signal_handler_task_handle = task_tree.spawn(async move {
@@ -1009,34 +989,20 @@ pub async fn main() -> anyhow::Result<()> {
         // database); then the services those jobs read from, once no job is left.
         let mut all_stopped = true;
 
-        let mut feeders: Vec<(&'static str, Stopping)> = vec![
-            ("Admin RPC", Box::pin(async move { admin_rpc_handle.stop().await })),
-            ("Cancel retry", Box::pin(async move { cancel_retry_handle.stop().await })),
+        let mut feeders = vec![
+            stopping("Admin RPC", admin_rpc_handle),
+            stopping("Cancel retry", cancel_retry_handle),
         ];
-        if let Some(handle) = reassignment_stop_handle {
-            feeders.push(("Reassignment", Box::pin(async move { handle.stop().await })));
-        }
-        if let Some(handle) = expiration_stop_handle {
-            feeders.push(("Expiration", Box::pin(async move { handle.stop().await })));
-        }
-        if let Some(handle) = liveness_checker_stop_handle {
-            feeders.push(("Liveness checker", Box::pin(async move { handle.stop().await })));
-        }
-        if let Some(handle) = dips_info_watcher_stop_handle {
-            feeders.push(("DIPs info watcher", Box::pin(async move { handle.stop().await })));
-        }
-        if let Some(handle) = chain_listener_stop_handle {
-            feeders.push(("Chain listener", Box::pin(async move { handle.stop().await })));
-        }
-        if let Some(handle) = escrow_reconciler_stop_handle {
-            feeders.push(("Escrow reconciler", Box::pin(async move { handle.stop().await })));
-        }
-        if let Some(handle) = indexing_request_consumer_stop_handle {
-            feeders.push((
-                "Indexing request consumer",
-                Box::pin(async move { handle.stop().await }),
-            ));
-        }
+        feeders.extend(reassignment_stop_handle.map(|handle| stopping("Reassignment", handle)));
+        feeders.extend(expiration_stop_handle.map(|handle| stopping("Expiration", handle)));
+        feeders.extend(liveness_checker_stop_handle.map(|handle| stopping("Liveness checker", handle)));
+        feeders.extend(dips_info_watcher_stop_handle.map(|handle| stopping("DIPs info watcher", handle)));
+        feeders.extend(chain_listener_stop_handle.map(|handle| stopping("Chain listener", handle)));
+        feeders.extend(escrow_reconciler_stop_handle.map(|handle| stopping("Escrow reconciler", handle)));
+        feeders.extend(
+            indexing_request_consumer_stop_handle
+                .map(|handle| stopping("Indexing request consumer", handle)),
+        );
         let (drained, feeders_stopped) = tokio::join!(
             stop_service_within(
                 "Worker",
@@ -1047,19 +1013,12 @@ pub async fn main() -> anyhow::Result<()> {
         );
         all_stopped &= drained && feeders_stopped;
 
-        let mut sources: Vec<(&'static str, Stopping)> = vec![
-            ("indexer URLs", Box::pin(async move { indexer_urls_handle.stop().await })),
-            (
-                "RCA domain refresh",
-                Box::pin(async move { domain_refresh_handle.stop().await }),
-            ),
+        let mut sources = vec![
+            stopping("indexer URLs", indexer_urls_handle),
+            stopping("RCA domain refresh", domain_refresh_handle),
         ];
-        if let Some(handle) = entity_count_handle {
-            sources.push(("Entity count cache", Box::pin(async move { handle.stop().await })));
-        }
-        if let Some(handle) = suggested_minimums_handle {
-            sources.push(("Suggested minimums", Box::pin(async move { handle.stop().await })));
-        }
+        sources.extend(entity_count_handle.map(|handle| stopping("Entity count cache", handle)));
+        sources.extend(suggested_minimums_handle.map(|handle| stopping("Suggested minimums", handle)));
         all_stopped &= stop_services(sources).await;
 
         // Stop the health endpoint last, as Kubernetes probes /health for as long as the pod runs;
@@ -1201,6 +1160,37 @@ async fn stop_service_within(
 
 /// A service's stop, ready to run alongside others.
 type Stopping = std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>;
+
+/// The stop of the service `handle` stops, named `name` for [`stop_services`].
+fn stopping(name: &'static str, handle: impl Stop) -> (&'static str, Stopping) {
+    (name, Box::pin(async move { handle.stop().await }))
+}
+
+/// Spawns `service` on `task_tree`, logging `started` with its task id.
+fn spawn_logged<F>(task_tree: &mut JoinSet<F::Output>, started: &str, service: F)
+where
+    F: std::future::Future + Send + 'static,
+    F::Output: Send + 'static,
+{
+    let task_handle = task_tree.spawn(service);
+    tracing::debug!(task_id=%task_handle.id(), "{started}");
+}
+
+/// Spawns a service that may be turned off as [`spawn_logged`] does, returning its handle, or
+/// `None` when `service` is.
+fn spawn_if_configured<H, F>(
+    task_tree: &mut JoinSet<F::Output>,
+    started: &str,
+    service: Option<(H, F)>,
+) -> Option<H>
+where
+    F: std::future::Future + Send + 'static,
+    F::Output: Send + 'static,
+{
+    let (handle, service) = service?;
+    spawn_logged(task_tree, started, service);
+    Some(handle)
+}
 
 /// Stops `services` all at once, each capped as [`stop_service`] caps 1, and returns whether every
 /// one stopped in time. A stop that panics is logged with its service's name, and its panic carried

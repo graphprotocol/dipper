@@ -53,7 +53,7 @@ use std::{
 use dipper_core::ids::IndexingAgreementId;
 use thegraph_core::{DeploymentId, IndexerId};
 use time::OffsetDateTime;
-use tokio::{sync::mpsc, time::MissedTickBehavior};
+use tokio::time::MissedTickBehavior;
 use url::Url;
 
 use super::indexer_reply;
@@ -67,25 +67,9 @@ use crate::{
         AgreementRegistry, IndexingAgreement, IndexingRequestRegistry, IndexingRequestStatus,
         PendingCancellationRegistry,
     },
+    stop_handle::StopHandle,
     worker::service::{JobPriority, WorkerQueue},
 };
-
-/// Handle for controlling the liveness checker service lifecycle.
-#[derive(Clone)]
-pub struct Handle {
-    tx_stop: mpsc::Sender<()>,
-}
-
-impl Handle {
-    /// Stop the liveness checker service gracefully.
-    pub async fn stop(&self) {
-        if self.tx_stop.is_closed() {
-            return;
-        }
-        let _ = self.tx_stop.send(()).await;
-        self.tx_stop.closed().await;
-    }
-}
 
 /// Context required by the liveness checker service.
 pub struct Ctx<R, W, C> {
@@ -114,13 +98,13 @@ pub struct Ctx<R, W, C> {
     clippy::too_many_lines,
     reason = "predates this lint; fix when next touched"
 )]
-pub fn new<R, W, C>(ctx: Ctx<R, W, C>) -> (Handle, impl Future<Output = anyhow::Result<()>>)
+pub fn new<R, W, C>(ctx: Ctx<R, W, C>) -> (StopHandle, impl Future<Output = anyhow::Result<()>>)
 where
     R: AgreementRegistry + IndexingRequestRegistry + PendingCancellationRegistry + Send + Sync,
     W: WorkerQueue + Send + Sync,
     C: ChainClient + Send + Sync,
 {
-    let (tx_stop, mut rx_stop) = mpsc::channel(1);
+    let (stop_handle, mut rx_stop) = StopHandle::new();
 
     let Ctx {
         registry,
@@ -257,7 +241,7 @@ where
         Ok(())
     };
 
-    (Handle { tx_stop }, service)
+    (stop_handle, service)
 }
 
 /// The HTTP client the checker asks indexers with.
