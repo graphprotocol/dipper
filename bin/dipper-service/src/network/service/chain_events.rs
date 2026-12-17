@@ -41,8 +41,9 @@ use dipper_core::{config::Hidden, ids::IndexingAgreementId, time::now_secs};
 use rand::Rng;
 use serde::Deserialize;
 use thegraph_core::alloy::primitives::Address;
+use url::Url;
 
-use crate::{config::SecretUrl, log_text::with_causes, subgraph};
+use crate::{log_text::with_causes, subgraph};
 
 /// State of an agreement as recorded by the subgraph. Mirrors the
 /// `AgreementState` enum in the indexing-payments-subgraph schema.
@@ -245,7 +246,7 @@ pub trait ChainEventSource: Send + Sync {
 #[derive(Debug, Clone)]
 pub struct SubgraphEventSourceConfig {
     /// The subgraph endpoint URL
-    pub endpoint: SecretUrl,
+    pub endpoint: Url,
     /// API key for authentication (optional for local/test subgraphs)
     pub api_key: Option<Hidden<String>>,
     /// The payer address to filter events by
@@ -1145,8 +1146,6 @@ pub mod mock {
 
 #[cfg(test)]
 mod tests {
-    use url::Url;
-
     use super::*;
 
     #[test]
@@ -1313,7 +1312,7 @@ mod tests {
 
     fn event_source_at(endpoint: Url, max_retries: u32) -> SubgraphEventSource {
         SubgraphEventSource::new(SubgraphEventSourceConfig {
-            endpoint: endpoint.into(),
+            endpoint,
             api_key: None,
             payer_address: Address::ZERO,
             request_timeout: Duration::from_secs(5),
@@ -1322,26 +1321,6 @@ mod tests {
             bypass_chain_clock_defenses: false,
         })
         .unwrap()
-    }
-
-    #[test]
-    fn the_settings_show_the_endpoint_without_its_key() {
-        let config = SubgraphEventSourceConfig {
-            endpoint: "https://gateway.example.com/api/secret-key/subgraphs/id/x"
-                .parse()
-                .unwrap(),
-            api_key: None,
-            payer_address: Address::ZERO,
-            request_timeout: Duration::from_secs(5),
-            max_retries: 0,
-            wall_clock_skew_tolerance_secs: 60,
-            bypass_chain_clock_defenses: false,
-        };
-
-        let shown = format!("{config:?}");
-
-        assert!(shown.contains("gateway.example.com"), "{shown}");
-        assert!(!shown.contains("secret-key"), "{shown}");
     }
 
     fn event_source_for(server: &wiremock::MockServer) -> SubgraphEventSource {

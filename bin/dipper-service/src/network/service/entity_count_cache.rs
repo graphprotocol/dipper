@@ -112,7 +112,7 @@ async fn run(
 ) -> anyhow::Result<()> {
     tracing::info!(
         interval_secs = interval.as_secs(),
-        endpoint = %crate::config::endpoint_name(subgraph.endpoint().expose()),
+        endpoint = %crate::config::endpoint_name(subgraph.endpoint()),
         "entity count cache service starting"
     );
 
@@ -275,7 +275,7 @@ mod tests {
     /// The subgraph at `endpoint`, read with `api_key` when given.
     fn subgraph_at(endpoint: &Url, api_key: Option<&str>) -> subgraph::Client {
         let api_key = api_key.map(|key| Hidden(key.to_owned()));
-        subgraph::Client::new(endpoint.clone().into(), api_key, QUERY_TIMEOUT).unwrap()
+        subgraph::Client::new(endpoint.clone(), api_key, QUERY_TIMEOUT).unwrap()
     }
 
     #[test]
