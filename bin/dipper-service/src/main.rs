@@ -351,7 +351,10 @@ pub async fn main() -> anyhow::Result<()> {
             network::service::indexer_urls::QUERY_TIMEOUT,
         )
         .map_err(|err| {
-            anyhow::anyhow!("failed to build the indexer URLs subgraph client: {err}")
+            anyhow::anyhow!(
+                "failed to build the indexer URLs subgraph client: {}",
+                crate::log_text::with_causes(&err)
+            )
         })?;
 
         // Fetch the initial snapshot with bounded exponential-backoff retries.
@@ -567,7 +570,10 @@ pub async fn main() -> anyhow::Result<()> {
                 network::service::entity_count_cache::QUERY_TIMEOUT,
             )
             .map_err(|err| {
-                anyhow::anyhow!("failed to build the entity count cache subgraph client: {err}")
+                anyhow::anyhow!(
+                    "failed to build the entity count cache subgraph client: {}",
+                    crate::log_text::with_causes(&err)
+                )
             })?;
             Some(network::service::entity_count_cache::new(
                 network::service::entity_count_cache::Ctx {
@@ -701,7 +707,10 @@ pub async fn main() -> anyhow::Result<()> {
             let event_source =
                 network::service::chain_events::SubgraphEventSource::new(event_source_config)
                     .map_err(|err| {
-                        anyhow::anyhow!("failed to build the chain listener subgraph client: {err}")
+                        anyhow::anyhow!(
+                            "failed to build the chain listener subgraph client: {}",
+                            crate::log_text::with_causes(&err)
+                        )
                     })?;
 
             let ctx = network::service::chain_listener::Ctx {
