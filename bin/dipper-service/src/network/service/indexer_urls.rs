@@ -4,6 +4,7 @@
 
 use std::{collections::BTreeMap, future::Future, time::Duration};
 
+use dipper_core::config::Hidden;
 use thegraph_core::IndexerId;
 use tokio::{sync::watch, time::MissedTickBehavior};
 use url::Url;
@@ -11,6 +12,7 @@ use url::Url;
 use crate::{
     indexer_addresses::{AddressRule, ONLY_FOR_LOCAL_NETWORKS},
     stop_handle::{Stop, StopHandle},
+    subgraph,
 };
 
 /// Timeout for subgraph queries.
@@ -76,7 +78,7 @@ pub struct Ctx {
     /// The indexing-payments subgraph query endpoint.
     pub endpoint: Url,
     /// Bearer token for the endpoint (needed for gateway-served subgraphs).
-    pub api_key: Option<String>,
+    pub api_key: Option<Hidden<String>>,
     /// Refresh interval.
     pub update_interval: Duration,
     /// The addresses dipper may call indexers at.
@@ -87,72 +89,37 @@ pub struct Ctx {
 /// Fails on query or decode errors; an empty result is not an error (no
 /// indexers have registered yet).
 pub(in crate::network) async fn fetch_snapshot(
-    client: &reqwest::Client,
-    endpoint: &Url,
-    api_key: Option<&str>,
+    subgraph: &subgraph::Client,
 ) -> anyhow::Result<Snapshot> {
     let mut snapshot = Snapshot::new();
-    // `Indexer.id` is Bytes (an address); the all-zero address sorts below
-    // any real id, so it works as the initial keyset cursor.
-    let mut last_id = ZERO_ADDRESS.to_string();
-
-    loop {
-        let body = serde_json::json!({
-            "query": PAGINATED_QUERY,
-            "variables": {
-                "lastId": last_id,
-                "first": PAGE_SIZE,
+    let pages = subgraph::Pages {
+        what: "indexers page",
+        query: PAGINATED_QUERY,
+        variables: |last_id| serde_json::json!({ "lastId": last_id, "first": PAGE_SIZE }),
+        // `Indexer.id` is Bytes (an address), and the all-zero address sorts below any real id.
+        first_id: ZERO_ADDRESS,
+        page_size: PAGE_SIZE,
+    };
+    subgraph
+        .query_pages(
+            &pages,
+            |response: subgraph::Response<PageData>| match response.data {
+                Some(data) => Ok(data.indexers),
+                None => anyhow::bail!("subgraph errors in indexers page: {:?}", response.errors),
             },
-        });
-
-        let mut builder = client.post(endpoint.as_str()).json(&body);
-        if let Some(key) = api_key {
-            builder = builder.bearer_auth(key);
-        }
-
-        let response = builder.send().await.map_err(|err| {
-            anyhow::anyhow!(
-                "failed to query indexers page: {}",
-                crate::log_text::with_causes(&err.without_url())
-            )
-        })?;
-        let status = response.status();
-        if !status.is_success() {
-            anyhow::bail!("indexers page request failed: HTTP {status}");
-        }
-        let response: PageResponse = response.json().await.map_err(|err| {
-            anyhow::anyhow!(
-                "failed to decode indexers page: {}",
-                crate::log_text::with_causes(&err.without_url())
-            )
-        })?;
-
-        let Some(data) = response.data else {
-            anyhow::bail!("subgraph errors in indexers page: {:?}", response.errors);
-        };
-
-        let page_size = data.indexers.len();
-
-        for entry in data.indexers {
-            // Advance the cursor unconditionally so pagination continues
-            // even if this entry fails to parse.
-            last_id = entry.id.clone();
-            if let Some((id, url)) = parse_indexer_entry(&entry) {
-                snapshot.insert(id, url);
-            } else {
-                tracing::warn!(
-                    indexer = %entry.id,
-                    url = %crate::log_text::untrusted(&entry.url),
-                    "skipping indexer with unparseable id or invalid URL"
-                );
-            }
-        }
-
-        if page_size < PAGE_SIZE {
-            break;
-        }
-    }
-
+            |entry| {
+                if let Some((id, url)) = parse_indexer_entry(&entry) {
+                    snapshot.insert(id, url);
+                } else {
+                    tracing::warn!(
+                        indexer = %entry.id,
+                        url = %crate::log_text::untrusted(&entry.url),
+                        "skipping indexer with unparseable id or invalid URL"
+                    );
+                }
+            },
+        )
+        .await?;
     Ok(snapshot)
 }
 
@@ -191,12 +158,10 @@ impl Allowed {
 /// Fetch the registered indexers' URLs and keep those `addresses` allows, each other skipped with
 /// a warning. Startup and every refresh read the URLs through this, so none skips the check.
 pub async fn fetch_allowed(
-    client: &reqwest::Client,
-    endpoint: &Url,
-    api_key: Option<&str>,
+    subgraph: &subgraph::Client,
     addresses: AddressRule,
 ) -> anyhow::Result<Allowed> {
-    let registered = fetch_snapshot(client, endpoint, api_key).await?;
+    let registered = fetch_snapshot(subgraph).await?;
     let count = registered.len();
     let snapshot = keep_allowed(registered, addresses);
     Ok(Allowed {
@@ -233,10 +198,11 @@ pub fn new(ctx: Ctx, init: Snapshot) -> (Handle, impl Future<Output = anyhow::Re
     let (tx_snapshot, rx_snapshot) = watch::channel(init);
 
     let service = async move {
-        let client = reqwest::Client::builder()
+        let http = reqwest::Client::builder()
             .timeout(QUERY_TIMEOUT)
             .build()
             .unwrap_or_default();
+        let subgraph = subgraph::Client::new(http, ctx.endpoint, ctx.api_key);
 
         let mut timer = tokio::time::interval(ctx.update_interval);
         timer.set_missed_tick_behavior(MissedTickBehavior::Skip);
@@ -251,14 +217,7 @@ pub fn new(ctx: Ctx, init: Snapshot) -> (Handle, impl Future<Output = anyhow::Re
                 _ = timer.tick() => {},
             }
 
-            let snapshot = match fetch_allowed(
-                &client,
-                &ctx.endpoint,
-                ctx.api_key.as_deref(),
-                ctx.addresses,
-            )
-            .await
-            {
+            let snapshot = match fetch_allowed(&subgraph, ctx.addresses).await {
                 Ok(allowed) => allowed.snapshot,
                 Err(err) => {
                     tracing::warn!(error = %err, "failed to fetch indexer URLs update");
@@ -324,12 +283,6 @@ const PAGINATED_QUERY: &str = r#"
 "#;
 
 #[derive(Debug, serde::Deserialize)]
-struct PageResponse {
-    data: Option<PageData>,
-    errors: Option<Vec<serde_json::Value>>,
-}
-
-#[derive(Debug, serde::Deserialize)]
 struct PageData {
     indexers: Vec<IndexerEntity>,
 }
@@ -340,11 +293,22 @@ struct IndexerEntity {
     url: String,
 }
 
+impl subgraph::Entity for IndexerEntity {
+    fn id(&self) -> &str {
+        &self.id
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     const INDEXER: &str = "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+
+    /// The subgraph at `endpoint`, read with no API key.
+    fn subgraph_at(endpoint: &Url) -> subgraph::Client {
+        subgraph::Client::new(reqwest::Client::new(), endpoint.clone(), None)
+    }
 
     fn entry(id: &str, url: &str) -> IndexerEntity {
         IndexerEntity {
@@ -394,9 +358,7 @@ mod tests {
             .await;
         let endpoint: Url = server.uri().parse().unwrap();
         crate::test_support::logged(async {
-            let snapshot = fetch_snapshot(&reqwest::Client::new(), &endpoint, None)
-                .await
-                .unwrap();
+            let snapshot = fetch_snapshot(&subgraph_at(&endpoint)).await.unwrap();
             assert!(snapshot.is_empty(), "the URL is not one dipper can use");
         })
         .await
@@ -603,14 +565,14 @@ mod tests {
         //* Given
         let subgraph = subgraph_with_a_private_indexer().await;
         let endpoint: Url = subgraph.uri().parse().unwrap();
-        let client = reqwest::Client::new();
+        let reader = subgraph_at(&endpoint);
         let ids = |allowed: Allowed| -> Vec<String> {
             allowed.snapshot.keys().map(ToString::to_string).collect()
         };
 
         //* When
-        let public_only = fetch_allowed(&client, &endpoint, None, AddressRule::PublicOnly).await;
-        let any = fetch_allowed(&client, &endpoint, None, AddressRule::Any).await;
+        let public_only = fetch_allowed(&reader, AddressRule::PublicOnly).await;
+        let any = fetch_allowed(&reader, AddressRule::Any).await;
 
         //* Then
         assert_eq!(ids(public_only.unwrap()), [PUBLIC_INDEXER]);
@@ -635,14 +597,9 @@ mod tests {
         let endpoint: Url = subgraph.uri().parse().unwrap();
 
         //* When
-        let allowed = fetch_allowed(
-            &reqwest::Client::new(),
-            &endpoint,
-            None,
-            AddressRule::PublicOnly,
-        )
-        .await
-        .unwrap();
+        let allowed = fetch_allowed(&subgraph_at(&endpoint), AddressRule::PublicOnly)
+            .await
+            .unwrap();
 
         //* Then
         assert!(allowed.snapshot.is_empty());
@@ -651,6 +608,76 @@ mod tests {
             "all 2 registered indexers are at addresses that are not public; only a local \
              network should allow private addresses, with indexer_urls.allow_private_addresses"
         );
+    }
+
+    /// The error reading the registered indexers gives when the subgraph answers with `answer`.
+    async fn error_reading(answer: wiremock::ResponseTemplate) -> String {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .respond_with(answer)
+            .mount(&server)
+            .await;
+        let endpoint: Url = server.uri().parse().unwrap();
+        fetch_snapshot(&subgraph_at(&endpoint))
+            .await
+            .expect_err("the read fails")
+            .to_string()
+    }
+
+    #[tokio::test]
+    async fn each_failed_read_says_what_failed() {
+        //* Given
+        let refused = wiremock::ResponseTemplate::new(429);
+        let errors = wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "errors": [{ "message": "indexing error" }]
+        }));
+        let unreadable = wiremock::ResponseTemplate::new(200).set_body_string("not json");
+        let unreachable = crate::test_support::refused_url_with_key("secret-key");
+
+        //* When
+        let unreachable = fetch_snapshot(&subgraph_at(&unreachable))
+            .await
+            .expect_err("the read fails")
+            .to_string();
+
+        //* Then
+        assert_eq!(
+            error_reading(refused).await,
+            "indexers page request failed: HTTP 429 Too Many Requests"
+        );
+        assert_eq!(
+            error_reading(errors).await,
+            r#"subgraph errors in indexers page: Some([Object {"message": String("indexing error")}])"#
+        );
+        let unreadable = error_reading(unreadable).await;
+        assert!(
+            unreadable.starts_with("failed to decode indexers page: error decoding response body"),
+            "{unreadable}"
+        );
+        assert!(
+            unreachable.starts_with("failed to query indexers page: error sending request"),
+            "{unreachable}"
+        );
+    }
+
+    /// A page the subgraph answers with errors beside its indexers is read, not refused.
+    #[tokio::test]
+    async fn a_page_with_indexers_and_errors_is_read() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "data": {"indexers": [{"id": INDEXER, "url": "https://indexer.example.com/"}]},
+                    "errors": [{ "message": "indexing error" }]
+                })),
+            )
+            .mount(&server)
+            .await;
+        let endpoint: Url = server.uri().parse().unwrap();
+
+        let snapshot = fetch_snapshot(&subgraph_at(&endpoint)).await.unwrap();
+
+        assert_eq!(snapshot.len(), 1);
     }
 
     #[test]
