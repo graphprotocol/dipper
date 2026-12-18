@@ -445,9 +445,9 @@ impl ServiceOff {
 }
 
 impl Config {
-    /// Refuses a config with a section dipper can't run with, naming the first one found, before
-    /// anything is built from it. The warning about the Kafka consumer's requester goes to `warn`
-    /// once that section is checked, so startup logs it even when a later section is refused.
+    /// Refuses a config with a section dipper can't run with, naming the first one found. The
+    /// `chain_client` section is left to `required_chain_client`, which `main` calls after logging
+    /// the services that are off. The consumer warning reaches `warn` even if a later check fails.
     pub fn validate(&self, warn: impl FnOnce(&str)) -> Result<(), String> {
         self.dips
             .validate()
