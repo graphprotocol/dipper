@@ -68,6 +68,21 @@ fn warn_errors_beside_data(what: &str, errors: &[serde_json::Value]) {
     );
 }
 
+impl<T> Response<T> {
+    /// Log the errors the subgraph sent beside the data, when it sent both, for a read of `what`
+    /// that still uses the data. Says whether it logged them.
+    pub fn warn_errors_beside_data(&self, what: &str) -> bool {
+        let Some(errors) = self.errors.as_deref().filter(|errors| !errors.is_empty()) else {
+            return false;
+        };
+        if self.data.is_none() {
+            return false;
+        }
+        warn_errors_beside_data(what, errors);
+        true
+    }
+}
+
 /// A query that lists entities in order of their `id`, `page_size` at a time, each page starting
 /// after the `id` its variables name.
 pub struct Pages<'a> {
@@ -173,15 +188,8 @@ impl Client {
                 .query(pages.query, &(pages.variables)(&last_id))
                 .await
                 .map_err(|err| err.reading(pages.what))?;
-            if !warned
-                && response.data.is_some()
-                && let Some(errors) = response
-                    .errors
-                    .as_deref()
-                    .filter(|errors| !errors.is_empty())
-            {
-                warn_errors_beside_data(pages.what, errors);
-                warned = true;
+            if !warned {
+                warned = response.warn_errors_beside_data(pages.what);
             }
             let page = entities(response)?;
             let count = page.len();

@@ -153,7 +153,7 @@ async fn fetch_grant(
             crate::log_text::with_causes(&err.without_url())
         )
     };
-    let response: subgraph::Response<GrantData, serde_json::Value> =
+    let response: subgraph::Response<GrantData> =
         subgraph::Client::new(endpoint.clone(), api_key.cloned(), timeout)
             .map_err(|err| failed("failed to build the subgraph client", err))?
             .query(GRANT_QUERY, &serde_json::json!({ "id": id }))
@@ -169,6 +169,7 @@ async fn fetch_grant(
                     crate::log_text::with_causes(&err)
                 ),
             })?;
+    response.warn_errors_beside_data("role grant");
     let Some(data) = response.data else {
         anyhow::bail!(
             "subgraph errors reading the role grant: {:?}",
@@ -346,6 +347,35 @@ mod tests {
         assert_eq!(key_wait.remaining(startup()), Some(HOUR));
     }
 
+    /// The grant is still used, but the errors sent beside it are logged, as its time may be stale.
+    #[tokio::test]
+    async fn errors_beside_the_grant_are_logged_and_the_grant_still_used() {
+        //* Given
+        let mut body = granted(startup() - minutes(20));
+        body["errors"] = serde_json::json!([{ "message": "indexing error" }]);
+        let server = subgraph_answering(body).await;
+        let mut key_wait = KeyWait::NONE;
+
+        //* When
+        let logs = crate::test_support::logged(async {
+            key_wait = read_from(&server).await;
+        })
+        .await;
+
+        //* Then
+        assert_eq!(
+            key_wait.remaining(startup()),
+            Some(Duration::from_secs(40 * 60))
+        );
+        let line = logs
+            .lines()
+            .find(|line| line.contains(r#"event="subgraph_errors_beside_data""#))
+            .unwrap_or_else(|| panic!("no warning in {logs}"));
+        assert!(line.contains("WARN"), "{line}");
+        assert!(line.contains(r#"read="role grant""#), "{line}");
+        assert!(line.contains("indexing error"), "{line}");
+    }
+
     #[tokio::test]
     async fn a_grant_that_cannot_be_read_does_not_hold_offers() {
         //* Given
@@ -437,7 +467,7 @@ mod tests {
         );
         assert_eq!(
             error_reading(errors).await,
-            r#"subgraph errors reading the role grant: Some(Array [Object {"message": String("indexing error")}])"#
+            r#"subgraph errors reading the role grant: Some([Object {"message": String("indexing error")}])"#
         );
         let unreadable = error_reading(unreadable).await;
         assert!(
