@@ -1270,27 +1270,12 @@ impl PgRegistry {
         &self,
         agreement_id: &IndexingAgreementId,
     ) -> Result<(), Error> {
-        let record: Option<(IndexingAgreementId,)> = sqlx::query_as(
-            r#"
-            UPDATE dipper_reg_indexing_agreements
-            SET
-                status = $1,
-                updated_at = timezone('UTC', now())
-            WHERE id = $2 AND status = $3
-            RETURNING id
-            "#,
+        self.set_status_from(
+            agreement_id,
+            IndexingAgreementStatus::Unresponsive,
+            &[IndexingAgreementStatus::Created],
         )
-        .bind(IndexingAgreementStatus::Unresponsive)
-        .bind(agreement_id)
-        .bind(IndexingAgreementStatus::Created)
-        .fetch_optional(&self.pool)
-        .await?;
-
-        if record.is_none() {
-            return Err(Error::NoRecordsUpdated);
-        }
-
-        Ok(())
+        .await
     }
 
     /// Record the hash of the latest `offer()` transaction, unless the agreement has ended. A
@@ -2170,27 +2155,12 @@ impl PgRegistry {
         &self,
         agreement_id: &IndexingAgreementId,
     ) -> Result<(), Error> {
-        let record: Option<(IndexingAgreementId,)> = sqlx::query_as(
-            r#"
-            UPDATE dipper_reg_indexing_agreements
-            SET
-                status = $1,
-                updated_at = timezone('UTC', now())
-            WHERE id = $2 AND status = $3
-            RETURNING id
-            "#,
+        self.set_status_from(
+            agreement_id,
+            IndexingAgreementStatus::Expired,
+            &[IndexingAgreementStatus::Created],
         )
-        .bind(IndexingAgreementStatus::Expired)
-        .bind(agreement_id)
-        .bind(IndexingAgreementStatus::Created)
-        .fetch_optional(&self.pool)
-        .await?;
-
-        if record.is_none() {
-            return Err(Error::NoRecordsUpdated);
-        }
-
-        Ok(())
+        .await
     }
 
     /// Mark an agreement as `Rejected` (indexer rejected the proposal off-chain).
@@ -2205,28 +2175,29 @@ impl PgRegistry {
         agreement_id: &IndexingAgreementId,
         rejection_reason: Option<&str>,
     ) -> Result<(), Error> {
-        let record: Option<(IndexingAgreementId,)> = sqlx::query_as(
-            r#"
-            UPDATE dipper_reg_indexing_agreements
-            SET
-                status = $1,
-                updated_at = timezone('UTC', now()),
-                rejection_reason = $4
-            WHERE id = $2 AND status = $3
-            RETURNING id
-            "#,
+        let mut tx = self.pool.begin().await?;
+        let rejected = update_status_from(
+            &mut tx,
+            agreement_id,
+            IndexingAgreementStatus::Rejected,
+            &[IndexingAgreementStatus::Created],
         )
-        .bind(IndexingAgreementStatus::Rejected)
-        .bind(agreement_id)
-        .bind(IndexingAgreementStatus::Created)
-        .bind(rejection_reason)
-        .fetch_optional(&self.pool)
         .await?;
-
-        if record.is_none() {
+        if !rejected {
             return Err(Error::NoRecordsUpdated);
         }
-
+        sqlx::query(
+            r#"
+            UPDATE dipper_reg_indexing_agreements
+            SET rejection_reason = $2
+            WHERE id = $1
+            "#,
+        )
+        .bind(agreement_id)
+        .bind(rejection_reason)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
         Ok(())
     }
 
