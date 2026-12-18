@@ -368,6 +368,25 @@ mod tests {
         ));
     }
 
+    /// A manifest on mainnet whose 1 data source links `files` distinct ABI files.
+    fn manifest_linking(files: usize) -> String {
+        let abis: String = (0..files)
+            .map(|i| format!("        - file:\n            /: /ipfs/QmAbi{i}\n"))
+            .collect();
+        format!(
+            "dataSources:\n  - kind: ethereum\n    network: mainnet\n    mapping:\n      abis:\n{abis}"
+        )
+    }
+
+    /// Indexers refuse a manifest that links more files than they accept, so no indexer
+    /// could take on a request for it.
+    #[test]
+    fn test_network_from_manifest_refuses_a_manifest_linking_too_many_files() {
+        let result = network_from_manifest(&manifest_linking(1_001));
+
+        assert!(result.is_err(), "{result:?}");
+    }
+
     #[test]
     fn test_chain_id_for_network_accepts_ids_and_aliases() {
         let registry = registry();

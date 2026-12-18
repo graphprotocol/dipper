@@ -266,6 +266,35 @@ mod tests {
         );
     }
 
+    /// Indexers refuse a manifest that links more files than they accept, so a request for
+    /// it is refused here instead of being sent to every indexer picked for it.
+    #[tokio::test]
+    async fn refuses_a_request_whose_manifest_links_too_many_files() {
+        let server = MockServer::start().await;
+        let abis: String = (0..1_001)
+            .map(|i| format!("        - file:\n            /: /ipfs/QmAbi{i}\n"))
+            .collect();
+        let linking = format!(
+            "{}    mapping:\n      abis:\n{abis}",
+            manifest("arbitrum-sepolia")
+        );
+        serve_manifest(
+            &server,
+            ResponseTemplate::new(200).set_body_string(linking),
+            1,
+        )
+        .await;
+
+        let result = check_against(&server)
+            .check(&deployment_id!(DEPLOYMENT), 421614)
+            .await;
+
+        assert!(
+            result.as_ref().is_err_and(ChainCheckError::refuses),
+            "{result:?}"
+        );
+    }
+
     #[tokio::test]
     async fn refuses_a_request_on_another_chain() {
         let server = MockServer::start().await;
