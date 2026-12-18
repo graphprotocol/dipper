@@ -1150,6 +1150,16 @@ mod tests {
             anyhow::bail!("these tests never push")
         }
 
+        async fn push_once_with_max_retries(
+            &self,
+            _key: String,
+            _msg: Message,
+            _priority: JobPriority,
+            _max_retries: u32,
+        ) -> anyhow::Result<JobId> {
+            anyhow::bail!("these tests never push")
+        }
+
         async fn pop(&self) -> anyhow::Result<Option<JobGuard<'_, Message>>> {
             Ok(None)
         }

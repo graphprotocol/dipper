@@ -1,6 +1,6 @@
 use async_trait::async_trait;
 pub use dipper_pgmq::{
-    JobBuilder, JobGuard, JobId, JobPriority, PgQueue, PgQueueListener, RetryOutcome,
+    JobBuilder, JobGuard, JobId, JobPriority, PgQueue, PgQueueListener, PushOnce, RetryOutcome,
 };
 use sqlx::PgPool;
 
@@ -25,6 +25,16 @@ where
     /// many attempts are worth making.
     async fn push_with_max_retries(
         &self,
+        msg: M,
+        priority: JobPriority,
+        max_retries: u32,
+    ) -> anyhow::Result<JobId>;
+
+    /// Same as [`Queue::push_with_max_retries`], but at most once per `key`, ever: a push with a
+    /// key used before, even by a job that is done, pushes nothing and gives that job's id.
+    async fn push_once_with_max_retries(
+        &self,
+        key: String,
         msg: M,
         priority: JobPriority,
         max_retries: u32,
@@ -79,6 +89,29 @@ where
                     .max_retries(max_retries),
             )
             .await
+    }
+
+    async fn push_once_with_max_retries(
+        &self,
+        key: String,
+        msg: M,
+        priority: JobPriority,
+        max_retries: u32,
+    ) -> anyhow::Result<JobId> {
+        let job = JobBuilder::new(msg)
+            .priority(priority)
+            .max_retries(max_retries);
+        match self.inner.push_once(&key, job).await? {
+            PushOnce::Pushed(id) => Ok(id),
+            PushOnce::AlreadyPushed(id) => {
+                tracing::info!(
+                    key,
+                    job_id = %id,
+                    "A job was pushed with this key before; not pushing another"
+                );
+                Ok(id)
+            }
+        }
     }
 
     async fn pop(&self) -> anyhow::Result<Option<JobGuard<'_, M>>> {

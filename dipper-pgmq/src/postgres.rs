@@ -59,6 +59,34 @@ where
     Ok(JobId::from_uuid(id))
 }
 
+/// Stores `key` for the job `id`. False when the key was stored before, for an earlier job.
+pub async fn claim_key<'q, E>(executor: E, key: &str, id: &JobId) -> anyhow::Result<bool>
+where
+    E: sqlx::Executor<'q, Database = Postgres>,
+{
+    let claimed = sqlx::query(
+        "INSERT INTO pgmq_job_keys (key, job_id) VALUES ($1, $2) ON CONFLICT (key) DO NOTHING",
+    )
+    .bind(key)
+    .bind(id)
+    .execute(executor)
+    .await?
+    .rows_affected();
+    Ok(claimed == 1)
+}
+
+/// The job stored with `key`, if any.
+pub async fn job_with_key<'q, E>(executor: E, key: &str) -> anyhow::Result<Option<JobId>>
+where
+    E: sqlx::Executor<'q, Database = Postgres>,
+{
+    let row: Option<(JobId,)> = sqlx::query_as("SELECT job_id FROM pgmq_job_keys WHERE key = $1")
+        .bind(key)
+        .fetch_optional(executor)
+        .await?;
+    Ok(row.map(|(id,)| id))
+}
+
 /// Push a scheduled job into the queue
 pub async fn push_scheduled<'q, E, T>(
     executor: E,
@@ -212,10 +240,9 @@ where
     Ok(())
 }
 
-/// Shared re-queue UPDATE for both the failure-retry and deferral paths, so the
-/// touched columns can't drift. `count_attempt` set: bump `attempt_count`, go
-/// `Failed` at `max_attempts`. Clear: leave the count, always re-queue. Returns
-/// the status the job was left in.
+/// Shared re-queue UPDATE for the failure-retry and deferral paths, so the columns they touch
+/// can't drift. With `count_attempt` it bumps `attempt_count` and goes `Failed` at `max_attempts`;
+/// without, it re-queues and leaves the count. Returns the status the job was left in.
 async fn requeue<'q, E>(
     executor: E,
     id: &JobId,
@@ -323,10 +350,9 @@ pub struct PgJob<T> {
     pub(crate) descriptor: Json<T>,
 }
 
-/// The scheduling priority of a job; `pop()` serves higher priority first.
-/// Policy: Interactive = a human or Studio waits on first assessment; Sweep = periodic passes
-/// over every request, which yield even to the offers their own jobs create; everything else is
-/// remediation or hygiene and runs Background.
+/// The scheduling priority of a job; `pop()` serves higher priority first. Interactive: a human or
+/// Studio waits on a first assessment. Sweep: periodic passes over every request, which yield even
+/// to the offers their own jobs create. Everything else is remediation or hygiene: Background.
 #[derive(Debug, Clone, Copy, Eq, PartialEq, Ord, PartialOrd, Default)]
 #[repr(i16)]
 pub enum JobPriority {
