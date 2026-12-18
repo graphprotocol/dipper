@@ -6,7 +6,7 @@ use std::{future::Future, sync::Arc, time::Duration};
 
 use dipper_core::time::now_secs;
 use thegraph_core::alloy::primitives::B256;
-use tokio::{sync::mpsc, time::MissedTickBehavior};
+use tokio::time::MissedTickBehavior;
 
 use crate::{
     cancel_dispatch::{
@@ -16,8 +16,9 @@ use crate::{
     config::IndexingAgreementConfig,
     registry::{
         AgreementRegistry, CancelKind, CancellingAgreement, IndexingAgreement,
-        IndexingAgreementStatus, IndexingRequestRegistry,
+        IndexingAgreementStatus, IndexingRequestRegistry, Reconciliation,
     },
+    stop_handle::StopHandle,
     worker::service::{JobPriority, WorkerQueue},
 };
 
@@ -63,23 +64,6 @@ const SETTLE_MINUTES: i32 = 8;
 /// record when and in which transaction it ended, before the retry marks it without them.
 const LISTENER_GRACE: time::Duration = time::Duration::HOUR;
 
-/// Handle for stopping the cancel retry.
-#[derive(Clone)]
-pub struct Handle {
-    tx_stop: mpsc::Sender<()>,
-}
-
-impl Handle {
-    /// Stop the cancel retry, cutting short a sweep in progress.
-    pub async fn stop(&self) {
-        if self.tx_stop.is_closed() {
-            return;
-        }
-        let _ = self.tx_stop.send(()).await;
-        self.tx_stop.closed().await;
-    }
-}
-
 /// What the cancel retry needs.
 pub struct Ctx<R, T, W> {
     pub registry: R,
@@ -90,14 +74,14 @@ pub struct Ctx<R, T, W> {
 }
 
 /// Create the cancel retry. Returns a handle plus a future to spawn, which sweeps at once and
-/// then every [`SWEEP_INTERVAL`].
-pub fn new<R, T, W>(ctx: Ctx<R, T, W>) -> (Handle, impl Future<Output = anyhow::Result<()>>)
+/// then every [`SWEEP_INTERVAL`]. A stop cuts short a sweep in progress.
+pub fn new<R, T, W>(ctx: Ctx<R, T, W>) -> (StopHandle, impl Future<Output = anyhow::Result<()>>)
 where
     R: AgreementRegistry + IndexingRequestRegistry + Send + Sync,
     T: ChainClient + Send + Sync,
     W: WorkerQueue + Send + Sync,
 {
-    let (tx_stop, mut rx_stop) = mpsc::channel(1);
+    let (stop_handle, mut rx_stop) = StopHandle::new();
     let Ctx {
         registry,
         chain_client,
@@ -128,7 +112,7 @@ where
         tracing::debug!("cancel retry service stopped");
         Ok(())
     };
-    (Handle { tx_stop }, service)
+    (stop_handle, service)
 }
 
 /// Queue the replacement of each agreement whose indexer stopped serving it once it has ended,
@@ -366,7 +350,7 @@ async fn record_end_by_indexer<R: AgreementRegistry + Sync>(
     {
         Ok(()) => {
             registry
-                .apply_reconciliation(&agreement.id, false, Some(CancelKind::ByIndexer))
+                .apply_reconciliation(&agreement.id, Reconciliation::Cancel(CancelKind::ByIndexer))
                 .await
         }
         Err(err) => Err(err),
@@ -506,13 +490,15 @@ mod tests {
 
     use async_trait::async_trait;
     use dipper_core::ids::{IndexingAgreementId, IndexingRequestId};
-    use dipper_rpc::indexer::indexer_client::sol::RecurringCollectionAgreement;
     use thegraph_core::alloy::primitives::Address;
 
     use super::*;
     use crate::{
-        cancel_dispatch::tests::agreement, chain_client::AgreementOnChain,
-        registry::StubAgreementRegistry, test_support::logged, worker::service::JobPriority,
+        cancel_dispatch::tests::agreement,
+        chain_client::{AgreementOnChain, StubChainClient},
+        registry::{StubAgreementRegistry, StubIndexingRequestRegistry},
+        test_support::logged,
+        worker::service::{JobPriority, StubWorkerQueue},
     };
 
     const DEADLINE: u64 = 1_000;
@@ -614,10 +600,9 @@ mod tests {
         async fn apply_reconciliation(
             &self,
             id: &IndexingAgreementId,
-            _apply_accept: bool,
-            cancel: Option<CancelKind>,
+            change: Reconciliation,
         ) -> crate::registry::Result<crate::registry::ReconciliationOutcome> {
-            assert_eq!(cancel, Some(CancelKind::ByIndexer));
+            assert_eq!(change, Reconciliation::Cancel(CancelKind::ByIndexer));
             self.marked_by_indexer.lock().unwrap().push(*id);
             Ok(crate::registry::ReconciliationOutcome {
                 did_accept: false,
@@ -667,13 +652,7 @@ mod tests {
     }
 
     #[async_trait]
-    impl ChainClient for MockChain {
-        async fn offer_via_manager(
-            &self,
-            _rca: &RecurringCollectionAgreement,
-        ) -> Result<Option<B256>, ChainClientError> {
-            unimplemented!()
-        }
+    impl StubChainClient for MockChain {
         async fn cancel_via_manager(
             &self,
             _collector: Address,
@@ -706,20 +685,6 @@ mod tests {
                 self.live.store(false, Ordering::SeqCst);
             }
             Ok(Some(B256::repeat_byte(0xcd)))
-        }
-        async fn reconcile_provider(
-            &self,
-            _collector: Address,
-            _provider: Address,
-        ) -> Result<Option<B256>, ChainClientError> {
-            unimplemented!()
-        }
-        async fn reconcile_agreement(
-            &self,
-            _collector: Address,
-            _agreement_id: &[u8; 16],
-        ) -> Result<Option<B256>, ChainClientError> {
-            unimplemented!()
         }
         async fn agreement_on_chain(
             &self,
@@ -774,24 +739,7 @@ mod tests {
     }
 
     #[async_trait]
-    impl IndexingRequestRegistry for MockRegistry {
-        async fn set_indexing_target_candidates(
-            &self,
-            _requested_by: Address,
-            _deployment_id: thegraph_core::DeploymentId,
-            _deployment_chain_id: u64,
-            _num_candidates: usize,
-        ) -> crate::registry::Result<crate::registry::SetTargetOutcome> {
-            unimplemented!()
-        }
-        async fn get_indexing_requests_page(
-            &self,
-            _after: Option<IndexingRequestId>,
-            _status: Option<crate::registry::IndexingRequestStatus>,
-            _limit: u32,
-        ) -> crate::registry::Result<crate::registry::RequestsPage> {
-            unimplemented!()
-        }
+    impl StubIndexingRequestRegistry for MockRegistry {
         async fn get_indexing_request_by_id(
             &self,
             id: &IndexingRequestId,
@@ -808,19 +756,6 @@ mod tests {
                 num_candidates: 3,
             }))
         }
-        async fn get_indexing_requests_by_deployment_id(
-            &self,
-            _deployment_id: &thegraph_core::DeploymentId,
-        ) -> crate::registry::Result<Vec<crate::registry::IndexingRequest>> {
-            unimplemented!()
-        }
-        async fn get_open_indexing_requests_for_reassessment(
-            &self,
-            _min_age_seconds: i64,
-            _batch_size: i64,
-        ) -> crate::registry::Result<Vec<crate::registry::IndexingRequest>> {
-            unimplemented!()
-        }
         async fn get_short_requests_on_deployments_with_ended_agreements(
             &self,
             _since_seconds: i64,
@@ -835,18 +770,7 @@ mod tests {
     struct MockQueue(Arc<Mutex<Vec<IndexingRequestId>>>);
 
     #[async_trait]
-    impl WorkerQueue for MockQueue {
-        async fn send_indexing_agreement_proposal(
-            &self,
-            _candidate_url: url::Url,
-            _agreement_id: IndexingAgreementId,
-            _indexing_request_id: IndexingRequestId,
-            _deployment_id: thegraph_core::DeploymentId,
-            _deployment_chain_id: u64,
-            _priority: JobPriority,
-        ) -> anyhow::Result<dipper_pgmq::JobId> {
-            unimplemented!()
-        }
+    impl StubWorkerQueue for MockQueue {
         async fn reassess_indexing_request(
             &self,
             indexing_request_id: IndexingRequestId,
@@ -857,25 +781,6 @@ mod tests {
         ) -> anyhow::Result<dipper_pgmq::JobId> {
             self.0.lock().unwrap().push(indexing_request_id);
             Ok(dipper_pgmq::JobId::default())
-        }
-        async fn cancel_rejected_agreement_on_chain(
-            &self,
-            _agreement_id: IndexingAgreementId,
-            _accept: Option<crate::worker::service::ChainAccept>,
-            _priority: JobPriority,
-        ) -> anyhow::Result<dipper_pgmq::JobId> {
-            unimplemented!()
-        }
-        async fn submit_offer(
-            &self,
-            _agreement_id: IndexingAgreementId,
-            _indexing_request_id: IndexingRequestId,
-            _indexer_url: url::Url,
-            _deployment_id: thegraph_core::DeploymentId,
-            _deployment_chain_id: u64,
-            _priority: JobPriority,
-        ) -> anyhow::Result<dipper_pgmq::JobId> {
-            unimplemented!()
         }
     }
 

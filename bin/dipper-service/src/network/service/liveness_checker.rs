@@ -53,7 +53,7 @@ use std::{
 use dipper_core::ids::IndexingAgreementId;
 use thegraph_core::{DeploymentId, IndexerId};
 use time::OffsetDateTime;
-use tokio::{sync::mpsc, time::MissedTickBehavior};
+use tokio::time::MissedTickBehavior;
 use url::Url;
 
 use super::indexer_reply;
@@ -67,25 +67,9 @@ use crate::{
         AgreementRegistry, IndexingAgreement, IndexingRequestRegistry, IndexingRequestStatus,
         PendingCancellationRegistry,
     },
+    stop_handle::StopHandle,
     worker::service::{JobPriority, WorkerQueue},
 };
-
-/// Handle for controlling the liveness checker service lifecycle.
-#[derive(Clone)]
-pub struct Handle {
-    tx_stop: mpsc::Sender<()>,
-}
-
-impl Handle {
-    /// Stop the liveness checker service gracefully.
-    pub async fn stop(&self) {
-        if self.tx_stop.is_closed() {
-            return;
-        }
-        let _ = self.tx_stop.send(()).await;
-        self.tx_stop.closed().await;
-    }
-}
 
 /// Context required by the liveness checker service.
 pub struct Ctx<R, W, C> {
@@ -114,13 +98,13 @@ pub struct Ctx<R, W, C> {
     clippy::too_many_lines,
     reason = "predates this lint; fix when next touched"
 )]
-pub fn new<R, W, C>(ctx: Ctx<R, W, C>) -> (Handle, impl Future<Output = anyhow::Result<()>>)
+pub fn new<R, W, C>(ctx: Ctx<R, W, C>) -> (StopHandle, impl Future<Output = anyhow::Result<()>>)
 where
     R: AgreementRegistry + IndexingRequestRegistry + PendingCancellationRegistry + Send + Sync,
     W: WorkerQueue + Send + Sync,
     C: ChainClient + Send + Sync,
 {
-    let (tx_stop, mut rx_stop) = mpsc::channel(1);
+    let (stop_handle, mut rx_stop) = StopHandle::new();
 
     let Ctx {
         registry,
@@ -257,7 +241,7 @@ where
         Ok(())
     };
 
-    (Handle { tx_stop }, service)
+    (stop_handle, service)
 }
 
 /// The HTTP client the checker asks indexers with.
@@ -1267,16 +1251,16 @@ mod tests {
         status_reply_limit_bytes, tolerance_duration, unreachable_trips,
     };
     use crate::{
-        chain_client::{AgreementOnChain, ChainClient, ChainClientError},
+        chain_client::{AgreementOnChain, ChainClientError, StubChainClient},
         config::LivenessCheckerConfig,
         indexer_addresses::AddressRule,
         registry::{
             AgreementFeeRate, IndexingAgreement, IndexingAgreementStatus, IndexingAgreementTerms,
-            IndexingAgreementTermsMetadata, IndexingRequest, IndexingRequestRegistry,
-            PendingCancellationRegistry, Result as RegistryResult, StubAgreementRegistry,
+            IndexingAgreementTermsMetadata, IndexingRequest, PendingCancellationRegistry,
+            Result as RegistryResult, StubAgreementRegistry, StubIndexingRequestRegistry,
         },
         test_support::logged,
-        worker::service::{JobPriority, WorkerQueue},
+        worker::service::{JobPriority, StubWorkerQueue},
     };
 
     // ---- Test helpers ----
@@ -1479,24 +1463,7 @@ mod tests {
     }
 
     #[async_trait]
-    impl IndexingRequestRegistry for MockRegistry {
-        async fn set_indexing_target_candidates(
-            &self,
-            _by: Address,
-            _dep: DeploymentId,
-            _chain: ChainId,
-            _n: usize,
-        ) -> RegistryResult<crate::registry::SetTargetOutcome> {
-            unimplemented!()
-        }
-        async fn get_indexing_requests_page(
-            &self,
-            _after: Option<IndexingRequestId>,
-            _status: Option<crate::registry::IndexingRequestStatus>,
-            _limit: u32,
-        ) -> crate::registry::Result<crate::registry::RequestsPage> {
-            unimplemented!()
-        }
+    impl StubIndexingRequestRegistry for MockRegistry {
         async fn get_indexing_request_by_id(
             &self,
             _id: &IndexingRequestId,
@@ -1506,26 +1473,6 @@ mod tests {
                 .unwrap()
                 .take()
                 .expect("get_indexing_request_by_id called more than once")
-        }
-        async fn get_indexing_requests_by_deployment_id(
-            &self,
-            _dep: &DeploymentId,
-        ) -> RegistryResult<Vec<IndexingRequest>> {
-            unimplemented!()
-        }
-        async fn get_open_indexing_requests_for_reassessment(
-            &self,
-            _min_age: i64,
-            _batch: i64,
-        ) -> RegistryResult<Vec<IndexingRequest>> {
-            unimplemented!()
-        }
-        async fn get_short_requests_on_deployments_with_ended_agreements(
-            &self,
-            _since_seconds: i64,
-            _batch_size: i64,
-        ) -> crate::registry::Result<Vec<crate::registry::IndexingRequest>> {
-            unimplemented!()
         }
     }
 
@@ -1564,18 +1511,7 @@ mod tests {
     }
 
     #[async_trait]
-    impl WorkerQueue for MockWorkerQueue {
-        async fn send_indexing_agreement_proposal(
-            &self,
-            _url: Url,
-            _agr_id: IndexingAgreementId,
-            _req_id: IndexingRequestId,
-            _dep: DeploymentId,
-            _chain: ChainId,
-            _priority: JobPriority,
-        ) -> anyhow::Result<JobId> {
-            unimplemented!()
-        }
+    impl StubWorkerQueue for MockWorkerQueue {
         async fn reassess_indexing_request(
             &self,
             req_id: IndexingRequestId,
@@ -1586,25 +1522,6 @@ mod tests {
         ) -> anyhow::Result<JobId> {
             self.calls.reassessments.lock().unwrap().push(req_id);
             Ok(JobId::default())
-        }
-        async fn cancel_rejected_agreement_on_chain(
-            &self,
-            _agreement_id: IndexingAgreementId,
-            _accept: Option<crate::worker::service::ChainAccept>,
-            _priority: JobPriority,
-        ) -> anyhow::Result<JobId> {
-            unimplemented!()
-        }
-        async fn submit_offer(
-            &self,
-            _agreement_id: IndexingAgreementId,
-            _indexing_request_id: IndexingRequestId,
-            _indexer_url: Url,
-            _deployment_id: DeploymentId,
-            _deployment_chain_id: ChainId,
-            _priority: JobPriority,
-        ) -> anyhow::Result<JobId> {
-            unimplemented!()
         }
     }
 
@@ -1634,20 +1551,13 @@ mod tests {
     }
 
     #[async_trait]
-    impl ChainClient for MockChainClient {
+    impl StubChainClient for MockChainClient {
         async fn latest_block_timestamp(&self) -> Result<u64, ChainClientError> {
             // Err by default so a test must mock this explicitly to take the
             // live-chain-head path instead of silently reading timestamp 0.
             Err(ChainClientError::RpcError(anyhow::anyhow!(
                 "latest_block_timestamp not mocked"
             )))
-        }
-
-        async fn offer_via_manager(
-            &self,
-            _rca: &dipper_rpc::indexer::indexer_client::sol::RecurringCollectionAgreement,
-        ) -> Result<Option<B256>, ChainClientError> {
-            Ok(None)
         }
 
         async fn cancel_via_manager(
@@ -1667,22 +1577,6 @@ mod tests {
                 }
                 Err(e) => Err(ChainClientError::RpcError(anyhow::anyhow!("{e}"))),
             }
-        }
-
-        async fn reconcile_provider(
-            &self,
-            _collector: thegraph_core::alloy::primitives::Address,
-            _provider: thegraph_core::alloy::primitives::Address,
-        ) -> Result<Option<B256>, ChainClientError> {
-            // Not exercised by liveness_checker tests.
-            Ok(None)
-        }
-        async fn reconcile_agreement(
-            &self,
-            _collector: Address,
-            _agreement_id: &[u8; 16],
-        ) -> Result<Option<B256>, ChainClientError> {
-            unimplemented!()
         }
 
         async fn agreement_on_chain(
