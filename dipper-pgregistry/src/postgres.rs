@@ -401,6 +401,15 @@ const ACCEPT_FROM: &[IndexingAgreementStatus] = &[
     IndexingAgreementStatus::Expired,
 ];
 
+/// Statuses dipper marks `Cancelling` before sending an on-chain cancel: an agreement in any of
+/// them may be live on-chain.
+const CANCELLING_FROM: &[IndexingAgreementStatus] = &[
+    IndexingAgreementStatus::Created,
+    IndexingAgreementStatus::AcceptedOnChain,
+    IndexingAgreementStatus::Rejected,
+    IndexingAgreementStatus::Expired,
+];
+
 /// Statuses an on-chain cancel by dipper ends.
 const CANCEL_BY_REQUESTER_FROM: &[IndexingAgreementStatus] = &[
     IndexingAgreementStatus::Created,
@@ -1352,12 +1361,7 @@ impl PgRegistry {
         self.set_status_from(
             agreement_id,
             IndexingAgreementStatus::Cancelling,
-            &[
-                IndexingAgreementStatus::Created,
-                IndexingAgreementStatus::AcceptedOnChain,
-                IndexingAgreementStatus::Rejected,
-                IndexingAgreementStatus::Expired,
-            ],
+            CANCELLING_FROM,
         )
         .await
     }
