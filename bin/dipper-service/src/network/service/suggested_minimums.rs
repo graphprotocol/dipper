@@ -9,7 +9,10 @@ use time::format_description::well_known::Rfc3339;
 use tokio::{sync::mpsc, time::Instant};
 use url::Url;
 
-use crate::price_ceilings::{BasePriceCeilings, CeilingChange, parse_minimums};
+use crate::{
+    price_ceilings::{BasePriceCeilings, CeilingChange, parse_minimums},
+    stop_handle::StopHandle,
+};
 
 /// How long 1 fetch of the table may take.
 const FETCH_TIMEOUT: Duration = Duration::from_secs(10);
@@ -33,23 +36,6 @@ const REFUSED_EVENT: &str = "suggested_minimums_refused";
 /// The `event` tag of the alert for a table that could not be fetched.
 const FETCH_FAILED_EVENT: &str = "suggested_minimums_fetch_failed";
 
-/// Handle for controlling the service.
-#[derive(Clone)]
-pub struct Handle {
-    tx_stop: mpsc::Sender<()>,
-}
-
-impl Handle {
-    /// Stops the service. A fetch in flight is dropped, so this does not wait for the network.
-    pub async fn stop(&self) {
-        if self.tx_stop.is_closed() {
-            return;
-        }
-        let _ = self.tx_stop.send(()).await;
-        self.tx_stop.closed().await;
-    }
-}
-
 /// What the service works with.
 pub struct Ctx {
     /// The ceilings whose defaults follow the fetched table.
@@ -66,15 +52,16 @@ pub struct Ctx {
 }
 
 /// Creates the service: a handle to stop it, and a future to spawn that fetches the table at
-/// once and then every `interval`. The future only ends when the service is stopped.
-pub fn new(ctx: Ctx) -> (Handle, impl Future<Output = anyhow::Result<()>>) {
-    let (tx_stop, rx_stop) = mpsc::channel(1);
+/// once and then every `interval`. The future only ends when the service is stopped. A stop drops
+/// a fetch in flight, so it does not wait for the network.
+pub fn new(ctx: Ctx) -> (StopHandle, impl Future<Output = anyhow::Result<()>>) {
+    let (stop_handle, rx_stop) = StopHandle::new();
     let url = ctx.url.clone();
     let fetch = move || {
         let url = url.clone();
         async move { fetch_table(&url).await }
     };
-    (Handle { tx_stop }, run(ctx, rx_stop, fetch))
+    (stop_handle, run(ctx, rx_stop, fetch))
 }
 
 /// Why the published table could not be fetched.
@@ -829,8 +816,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn a_stop_does_not_wait_for_a_fetch_that_never_answers() {
         let ceilings = default_ceilings();
-        let (tx_stop, rx_stop) = mpsc::channel(1);
-        let handle = Handle { tx_stop };
+        let (handle, rx_stop) = StopHandle::new();
         let service = tokio::spawn(run(ctx(&ceilings, 6 * HOUR), rx_stop, || {
             std::future::pending::<Fetched>()
         }));

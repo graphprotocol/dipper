@@ -11,9 +11,10 @@ use std::{future::Future, time::Duration};
 
 use metrics_exporter_prometheus::{BuildError, Matcher, PrometheusBuilder, PrometheusHandle};
 use sqlx::{Connection as _, PgConnection, Pool, Postgres, postgres::PgConnectOptions};
-use tokio::sync::mpsc;
 use tracing::{Event, Subscriber};
 use tracing_subscriber::{Layer, layer::Context};
+
+use crate::stop_handle::StopHandle;
 
 /// Jobs the worker finished, by `kind` and `outcome` (success, retry, gave_up, deferred, fatal,
 /// or settle_failed when the queue could not record the outcome, so the job will run again).
@@ -206,18 +207,12 @@ impl<S: Subscriber> Layer<S> for EventCounter {
 
 /// Stops the database sampler.
 #[derive(Clone)]
-pub struct Handle {
-    tx_stop: mpsc::Sender<()>,
-}
+pub struct Handle(StopHandle);
 
 impl Handle {
     /// Stops the sampler, waiting at most [`STOP_TIMEOUT`].
     pub async fn stop(&self) {
-        if self.tx_stop.is_closed() {
-            return;
-        }
-        let _ = self.tx_stop.send(()).await;
-        let _ = tokio::time::timeout(STOP_TIMEOUT, self.tx_stop.closed()).await;
+        self.0.stop_within(STOP_TIMEOUT).await;
     }
 }
 
@@ -230,7 +225,7 @@ pub fn sampler(
     handle: PrometheusHandle,
     interval: Duration,
 ) -> (Handle, impl Future<Output = anyhow::Result<()>>) {
-    let (tx_stop, mut rx_stop) = mpsc::channel(1);
+    let (stop_handle, mut rx_stop) = StopHandle::new();
     let run = async move {
         let options = pool.connect_options().as_ref().clone();
         let mut conn: Option<PgConnection> = None;
@@ -253,7 +248,7 @@ pub fn sampler(
         }
         Ok(())
     };
-    (Handle { tx_stop }, run)
+    (Handle(stop_handle), run)
 }
 
 /// Takes 1 sample of the pool, the database and the queue, (re)connecting `conn` as needed.

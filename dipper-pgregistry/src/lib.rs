@@ -23,7 +23,7 @@ pub use indexing_request::{
 pub use postgres::{
     AdvisoryLockConnection, CancelKind, CancellingAgreement, ChainListenerStateRow, DipsInfoChecks,
     EndCorrection, NewAgreementParams, PendingAcceptedEvent, PendingExpiredEvent,
-    PendingTerminatedEvent, PgRegistry, ReconciliationAudit, ReconciliationItem,
+    PendingTerminatedEvent, PgRegistry, Reconciliation, ReconciliationAudit, ReconciliationItem,
     ReconciliationOutcome, RecordedEnd, SetAsideChange, SetAsideRequest, WithheldIndexers,
 };
 pub use result::{Error, Result};

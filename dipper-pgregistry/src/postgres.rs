@@ -19,6 +19,7 @@ pub struct NewAgreementParams {
     pub indexer_id: IndexerId,
     pub indexer_url: Url,
     pub terms: crate::IndexingAgreementTerms,
+    /// EIP-712 terms hash for the protocol-managed cancel path. `None` only for pre-migration rows.
     pub terms_version_hash: Option<Vec<u8>>,
 }
 
@@ -41,6 +42,46 @@ mod set_aside_request;
 
 pub use self::{advisory_lock::AdvisoryLockConnection, set_aside_request::SetAsideRequest};
 
+/// The columns an [`IndexingAgreement`] is read from. Give a table alias such as `"a."` to prefix
+/// each column for a join.
+macro_rules! agreement_columns {
+    ($($alias:literal)?) => {
+        concat!(
+            $($alias,)? "id, ",
+            $($alias,)? "nonce_uuid, ",
+            $($alias,)? "created_at, ",
+            $($alias,)? "updated_at, ",
+            $($alias,)? "status, ",
+            $($alias,)? "indexing_request_id, ",
+            $($alias,)? "deployment_id, ",
+            $($alias,)? "indexer_id, ",
+            $($alias,)? "indexer_url, ",
+            $($alias,)? "terms, ",
+            $($alias,)? "last_block_height, ",
+            $($alias,)? "last_progress_at, ",
+            $($alias,)? "rejection_reason, ",
+            $($alias,)? "terms_version_hash"
+        )
+    };
+}
+
+/// The columns an [`IndexingRequest`] is read from. Give a table alias such as `"r."` to prefix
+/// each column for a join.
+macro_rules! request_columns {
+    ($($alias:literal)?) => {
+        concat!(
+            $($alias,)? "id, ",
+            $($alias,)? "created_at, ",
+            $($alias,)? "updated_at, ",
+            $($alias,)? "status, ",
+            $($alias,)? "requested_by, ",
+            $($alias,)? "deployment_id, ",
+            $($alias,)? "deployment_chain_id, ",
+            $($alias,)? "num_candidates"
+        )
+    };
+}
+
 /// Chain listener state row from the database.
 #[derive(Debug, Clone)]
 pub struct ChainListenerStateRow {
@@ -57,11 +98,12 @@ pub struct ChainListenerStateRow {
     pub last_seen_block_timestamp: Option<u64>,
 }
 
-/// An on-chain change to an agreement the chain listener set aside after it kept failing to apply:
-/// the agreement, and the block the change was seen at.
+/// An on-chain change to an agreement the chain listener set aside after it kept failing to apply.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SetAsideChange {
     pub agreement_id: IndexingAgreementId,
+    /// The block the change was made in. The subgraph shows the change only once it has indexed
+    /// this block.
     pub block: u64,
 }
 
@@ -73,6 +115,43 @@ pub enum CancelKind {
     ByRequester,
     /// The indexer cancelled.
     ByIndexer,
+}
+
+/// The change the chain shows for 1 agreement, which `apply_reconciliation` applies.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Reconciliation {
+    /// `Created | Expired → AcceptedOnChain`.
+    Accept,
+    /// A cancel by the party `CancelKind` names.
+    Cancel(CancelKind),
+    /// An accept and its cancel seen in 1 snapshot. An accept that lands without its cancel is
+    /// rolled back.
+    AcceptThenCancel(CancelKind),
+}
+
+impl Reconciliation {
+    /// The change for an accept, a cancel or both, or `None` when there is neither.
+    pub fn new(accept: bool, cancel: Option<CancelKind>) -> Option<Self> {
+        match (accept, cancel) {
+            (true, None) => Some(Self::Accept),
+            (false, Some(kind)) => Some(Self::Cancel(kind)),
+            (true, Some(kind)) => Some(Self::AcceptThenCancel(kind)),
+            (false, None) => None,
+        }
+    }
+
+    /// Whether it moves the agreement to `AcceptedOnChain`.
+    pub fn accepts(self) -> bool {
+        matches!(self, Self::Accept | Self::AcceptThenCancel(_))
+    }
+
+    /// The cancel it records, if any.
+    pub fn cancel(self) -> Option<CancelKind> {
+        match self {
+            Self::Accept => None,
+            Self::Cancel(kind) | Self::AcceptThenCancel(kind) => Some(kind),
+        }
+    }
 }
 
 /// Outcome of an atomic `apply_reconciliation` call. The two booleans
@@ -89,8 +168,7 @@ pub struct ReconciliationOutcome {
 #[derive(Debug, Clone)]
 pub struct ReconciliationItem {
     pub agreement_id: dipper_core::ids::IndexingAgreementId,
-    pub apply_accept: bool,
-    pub cancel: Option<CancelKind>,
+    pub change: Reconciliation,
     /// On-chain payload observed for this transition, persisted alongside the
     /// status change so a later emission sweep can rebuild the lifecycle event
     /// from the row alone. Only the fields relevant to the applied transition
@@ -352,6 +430,22 @@ const BUSY_BENCH: RefusalBench = RefusalBench {
     ladder_minutes: &BUSY_BENCH_MINUTES,
 };
 
+/// Statuses an accept seen on-chain moves to `AcceptedOnChain`. An offer marked `Expired` may
+/// have been accepted before a lagging listener saw it.
+const ACCEPT_FROM: &[IndexingAgreementStatus] = &[
+    IndexingAgreementStatus::Created,
+    IndexingAgreementStatus::Expired,
+];
+
+/// Statuses dipper marks `Cancelling` before sending an on-chain cancel: an agreement in any of
+/// them may be live on-chain.
+const CANCELLING_FROM: &[IndexingAgreementStatus] = &[
+    IndexingAgreementStatus::Created,
+    IndexingAgreementStatus::AcceptedOnChain,
+    IndexingAgreementStatus::Rejected,
+    IndexingAgreementStatus::Expired,
+];
+
 /// Statuses an on-chain cancel by dipper ends.
 const CANCEL_BY_REQUESTER_FROM: &[IndexingAgreementStatus] = &[
     IndexingAgreementStatus::Created,
@@ -566,24 +660,17 @@ impl PgRegistry {
         limit: i64,
     ) -> Result<Vec<IndexingRequest>, Error> {
         let after = after.unwrap_or_else(|| uuid::Uuid::nil().into());
-        sqlx::query_as(
+        sqlx::query_as(concat!(
+            "SELECT ",
+            request_columns!(),
             r#"
-            SELECT
-                id,
-                created_at,
-                updated_at,
-                status,
-                requested_by,
-                deployment_id,
-                deployment_chain_id,
-                num_candidates
             FROM dipper_reg_indexing_requests
             WHERE id > $1
               AND ($2::int IS NULL OR status = $2)
             ORDER BY id
             LIMIT $3
-            "#,
-        )
+            "#
+        ))
         .bind(after)
         .bind(status)
         .bind(limit)
@@ -596,21 +683,14 @@ impl PgRegistry {
         &self,
         request_id: &IndexingRequestId,
     ) -> Result<Option<IndexingRequest>, Error> {
-        sqlx::query_as(
+        sqlx::query_as(concat!(
+            "SELECT ",
+            request_columns!(),
             r#"
-            SELECT
-                id,
-                created_at,
-                updated_at,
-                status,
-                requested_by,
-                deployment_id,
-                deployment_chain_id,
-                num_candidates
             FROM dipper_reg_indexing_requests
             WHERE id = $1
-            "#,
-        )
+            "#
+        ))
         .bind(request_id)
         .fetch_optional(&self.pool)
         .await
@@ -621,21 +701,14 @@ impl PgRegistry {
         &self,
         deployment_id: &DeploymentId,
     ) -> Result<Vec<IndexingRequest>, Error> {
-        sqlx::query_as(
+        sqlx::query_as(concat!(
+            "SELECT ",
+            request_columns!(),
             r#"
-            SELECT
-                id,
-                created_at,
-                updated_at,
-                status,
-                requested_by,
-                deployment_id,
-                deployment_chain_id,
-                num_candidates
             FROM dipper_reg_indexing_requests
             WHERE deployment_id = $1
-            "#,
-        )
+            "#
+        ))
         .bind(PgDeploymentId(*deployment_id))
         .fetch_all(&self.pool)
         .await
@@ -648,27 +721,14 @@ impl PgRegistry {
         &self,
         request_id: &IndexingRequestId,
     ) -> Result<Vec<IndexingAgreement>, Error> {
-        sqlx::query_as(
+        sqlx::query_as(concat!(
+            "SELECT ",
+            agreement_columns!(),
             r#"
-            SELECT
-                id,
-                nonce_uuid,
-                created_at,
-                updated_at,
-                status,
-                indexing_request_id,
-                deployment_id,
-                indexer_id,
-                indexer_url,
-                terms,
-                last_block_height,
-                last_progress_at,
-                rejection_reason,
-                terms_version_hash
             FROM dipper_reg_indexing_agreements
             WHERE indexing_request_id = $1 AND status IN ($2, $3)
-            "#,
-        )
+            "#
+        ))
         .bind(request_id)
         .bind(IndexingAgreementStatus::Created)
         .bind(IndexingAgreementStatus::AcceptedOnChain)
@@ -700,8 +760,10 @@ impl PgRegistry {
         Ok(count)
     }
 
-    pub async fn register_new_indexing_agreement(
-        &self,
+    /// Inserts a new `Created` agreement through `executor`, which may be the pool or an open
+    /// transaction.
+    async fn insert_agreement<'e>(
+        executor: impl sqlx::PgExecutor<'e>,
         params: NewAgreementParams,
     ) -> Result<IndexingAgreementId, Error> {
         let NewAgreementParams {
@@ -714,7 +776,7 @@ impl PgRegistry {
             terms,
             terms_version_hash,
         } = params;
-        sqlx::query_as(
+        let (id,): (IndexingAgreementId,) = sqlx::query_as(
             r#"
             INSERT INTO dipper_reg_indexing_agreements (
                 id,
@@ -745,37 +807,30 @@ impl PgRegistry {
         .bind(PgUrl(indexer_url))
         .bind(Json(terms))
         .bind(terms_version_hash)
-        .fetch_one(&self.pool)
-        .await
-        .map(|(id,)| id)
-        .map_err(Into::into)
+        .fetch_one(executor)
+        .await?;
+        Ok(id)
+    }
+
+    pub async fn register_new_indexing_agreement(
+        &self,
+        params: NewAgreementParams,
+    ) -> Result<IndexingAgreementId, Error> {
+        Self::insert_agreement(&self.pool, params).await
     }
 
     pub async fn get_indexing_agreement_by_id(
         &self,
         agreement_id: &IndexingAgreementId,
     ) -> Result<Option<IndexingAgreement>, Error> {
-        sqlx::query_as(
+        sqlx::query_as(concat!(
+            "SELECT ",
+            agreement_columns!(),
             r#"
-            SELECT
-                id,
-                nonce_uuid,
-                created_at,
-                updated_at,
-                status,
-                indexing_request_id,
-                deployment_id,
-                indexer_id,
-                indexer_url,
-                terms,
-                last_block_height,
-                last_progress_at,
-                rejection_reason,
-                terms_version_hash
             FROM dipper_reg_indexing_agreements
             WHERE id = $1
-            "#,
-        )
+            "#
+        ))
         .bind(agreement_id)
         .fetch_optional(&self.pool)
         .await
@@ -793,27 +848,14 @@ impl PgRegistry {
         if agreement_ids.is_empty() {
             return Ok(HashMap::new());
         }
-        let rows: Vec<IndexingAgreement> = sqlx::query_as(
+        let rows: Vec<IndexingAgreement> = sqlx::query_as(concat!(
+            "SELECT ",
+            agreement_columns!(),
             r#"
-            SELECT
-                id,
-                nonce_uuid,
-                created_at,
-                updated_at,
-                status,
-                indexing_request_id,
-                deployment_id,
-                indexer_id,
-                indexer_url,
-                terms,
-                last_block_height,
-                last_progress_at,
-                rejection_reason,
-                terms_version_hash
             FROM dipper_reg_indexing_agreements
             WHERE id = ANY($1)
-            "#,
-        )
+            "#
+        ))
         .bind(agreement_ids)
         .fetch_all(&self.pool)
         .await?;
@@ -825,27 +867,14 @@ impl PgRegistry {
         &self,
         deployment_id: &DeploymentId,
     ) -> Result<Vec<IndexingAgreement>, Error> {
-        sqlx::query_as(
+        sqlx::query_as(concat!(
+            "SELECT ",
+            agreement_columns!(),
             r#"
-            SELECT
-                id,
-                nonce_uuid,
-                created_at,
-                updated_at,
-                status,
-                indexing_request_id,
-                deployment_id,
-                indexer_id,
-                indexer_url,
-                terms,
-                last_block_height,
-                last_progress_at,
-                rejection_reason,
-                terms_version_hash
             FROM dipper_reg_indexing_agreements
             WHERE deployment_id = $1
-            "#,
-        )
+            "#
+        ))
         .bind(PgDeploymentId(*deployment_id))
         .fetch_all(&self.pool)
         .await
@@ -856,27 +885,14 @@ impl PgRegistry {
         &self,
         indexer_id: &IndexerId,
     ) -> Result<Vec<IndexingAgreement>, Error> {
-        sqlx::query_as(
+        sqlx::query_as(concat!(
+            "SELECT ",
+            agreement_columns!(),
             r#"
-            SELECT
-                id,
-                nonce_uuid,
-                created_at,
-                updated_at,
-                status,
-                indexing_request_id,
-                deployment_id,
-                indexer_id,
-                indexer_url,
-                terms,
-                last_block_height,
-                last_progress_at,
-                rejection_reason,
-                terms_version_hash
             FROM dipper_reg_indexing_agreements
             WHERE indexer_id = $1
-            "#,
-        )
+            "#
+        ))
         .bind(PgIndexerId(*indexer_id))
         .fetch_all(&self.pool)
         .await
@@ -1288,27 +1304,14 @@ impl PgRegistry {
         &self,
         request_id: &IndexingRequestId,
     ) -> Result<Vec<IndexingAgreement>, Error> {
-        sqlx::query_as(
+        sqlx::query_as(concat!(
+            "SELECT ",
+            agreement_columns!(),
             r#"
-            SELECT
-                id,
-                nonce_uuid,
-                created_at,
-                updated_at,
-                status,
-                indexing_request_id,
-                deployment_id,
-                indexer_id,
-                indexer_url,
-                terms,
-                last_block_height,
-                last_progress_at,
-                rejection_reason,
-                terms_version_hash
             FROM dipper_reg_indexing_agreements
             WHERE indexing_request_id = $1
-            "#,
-        )
+            "#
+        ))
         .bind(request_id)
         .fetch_all(&self.pool)
         .await
@@ -1319,27 +1322,12 @@ impl PgRegistry {
         &self,
         agreement_id: &IndexingAgreementId,
     ) -> Result<(), Error> {
-        let record: Option<(IndexingAgreementId,)> = sqlx::query_as(
-            r#"
-            UPDATE dipper_reg_indexing_agreements
-            SET
-                status = $1,
-                updated_at = timezone('UTC', now())
-            WHERE id = $2 AND status = $3
-            RETURNING id
-            "#,
+        self.set_status_from_without_transaction(
+            agreement_id,
+            IndexingAgreementStatus::Unresponsive,
+            &[IndexingAgreementStatus::Created],
         )
-        .bind(IndexingAgreementStatus::Unresponsive)
-        .bind(agreement_id)
-        .bind(IndexingAgreementStatus::Created)
-        .fetch_optional(&self.pool)
-        .await?;
-
-        if record.is_none() {
-            return Err(Error::NoRecordsUpdated);
-        }
-
-        Ok(())
+        .await
     }
 
     /// Record the hash of the latest `offer()` transaction, unless the agreement has ended. A
@@ -1409,12 +1397,7 @@ impl PgRegistry {
         self.set_status_from(
             agreement_id,
             IndexingAgreementStatus::Cancelling,
-            &[
-                IndexingAgreementStatus::Created,
-                IndexingAgreementStatus::AcceptedOnChain,
-                IndexingAgreementStatus::Rejected,
-                IndexingAgreementStatus::Expired,
-            ],
+            CANCELLING_FROM,
         )
         .await
     }
@@ -1505,26 +1488,11 @@ impl PgRegistry {
         max_attempts: u32,
         min_age_minutes: i32,
     ) -> Result<Vec<CancellingAgreement>, Error> {
-        sqlx::query_as(
+        sqlx::query_as(concat!(
+            "SELECT ",
+            agreement_columns!(),
+            ", accepted_at, ended_seen_at, abandoned",
             r#"
-            SELECT
-                id,
-                nonce_uuid,
-                created_at,
-                updated_at,
-                status,
-                indexing_request_id,
-                deployment_id,
-                indexer_id,
-                indexer_url,
-                terms,
-                last_block_height,
-                last_progress_at,
-                rejection_reason,
-                terms_version_hash,
-                accepted_at,
-                ended_seen_at,
-                abandoned
             FROM dipper_reg_indexing_agreements
             WHERE status = $1
               AND (
@@ -1544,8 +1512,8 @@ impl PgRegistry {
                 END ASC,
                 updated_at ASC
             LIMIT $3
-            "#,
-        )
+            "#
+        ))
         .bind(IndexingAgreementStatus::Cancelling)
         .bind(i32::try_from(max_attempts).unwrap_or(i32::MAX))
         .bind(batch_size)
@@ -1607,6 +1575,30 @@ impl PgRegistry {
         }
     }
 
+    /// Like `set_status_from`, but as 1 statement outside a transaction, for marking an agreement
+    /// unresponsive or expired: these have always run that way, so a call dropped mid-statement may
+    /// still take effect.
+    async fn set_status_from_without_transaction(
+        &self,
+        agreement_id: &IndexingAgreementId,
+        new_status: IndexingAgreementStatus,
+        allowed_from: &[IndexingAgreementStatus],
+    ) -> Result<(), Error> {
+        let moved = batch_set_status(
+            &self.pool,
+            std::slice::from_ref(agreement_id),
+            "$1",
+            &[new_status],
+            allowed_from,
+        )
+        .await?;
+        if moved.is_empty() {
+            Err(Error::NoRecordsUpdated)
+        } else {
+            Ok(())
+        }
+    }
+
     /// Atomically apply a reconciliation-driven state transition (accept
     /// and/or cancel) in a single database transaction so the
     /// chain_listener's Accept-then-Cancel-in-one-snapshot path does not
@@ -1622,8 +1614,8 @@ impl PgRegistry {
     /// this tx but the paired cancel matched no row — committing then
     /// would leave the AcceptedOnChain write visible without its
     /// follow-up cancel, which the Accept-then-Cancel-in-one-snapshot
-    /// invariant forbids. When both writes find no matching row (caller
-    /// passed `apply_accept = false` and the cancel filter rejected, e.g.
+    /// invariant forbids. When no write finds a matching row (caller
+    /// passed a cancel alone and the cancel filter rejected it, e.g.
     /// the row is in a terminal-but-not-cancel state like `Unresponsive`
     /// that the chain_listener's Rust-side guard does not catch), commit
     /// the empty tx and return `Ok` with both flags false. The
@@ -1632,20 +1624,16 @@ impl PgRegistry {
     pub async fn apply_reconciliation(
         &self,
         agreement_id: &IndexingAgreementId,
-        apply_accept: bool,
-        cancel: Option<CancelKind>,
+        change: Reconciliation,
     ) -> Result<ReconciliationOutcome, Error> {
         let mut tx = self.pool.begin().await?;
 
-        let did_accept = if apply_accept {
+        let did_accept = if change.accepts() {
             update_status_from(
                 &mut tx,
                 agreement_id,
                 IndexingAgreementStatus::AcceptedOnChain,
-                &[
-                    IndexingAgreementStatus::Created,
-                    IndexingAgreementStatus::Expired,
-                ],
+                ACCEPT_FROM,
             )
             .await?
         } else {
@@ -1653,7 +1641,7 @@ impl PgRegistry {
         };
 
         let mut did_cancel = false;
-        if let Some(kind) = cancel {
+        if let Some(kind) = change.cancel() {
             did_cancel = apply_cancel(&mut tx, agreement_id, kind).await?;
             if did_accept && !did_cancel {
                 return Err(Error::NoRecordsUpdated);
@@ -1677,10 +1665,6 @@ impl PgRegistry {
     ///
     /// Caller contract: input ids must be unique. Duplicates would leave
     /// stale outcome flags from the first iteration; debug_asserted.
-    #[expect(
-        clippy::expect_used,
-        reason = "predates this lint; fix when next touched"
-    )]
     pub async fn apply_reconciliation_batch(
         &self,
         items: &[ReconciliationItem],
@@ -1706,34 +1690,31 @@ impl PgRegistry {
         }
 
         // Single-pass partition into the four item shapes.
-        let mut paired: Vec<&ReconciliationItem> = Vec::new();
+        let mut paired: Vec<(&ReconciliationItem, CancelKind)> = Vec::new();
         let mut accept_only: Vec<IndexingAgreementId> = Vec::new();
         let mut cancel_by_requester: Vec<IndexingAgreementId> = Vec::new();
         let mut cancel_by_indexer: Vec<IndexingAgreementId> = Vec::new();
         for item in items {
-            match (item.apply_accept, item.cancel) {
-                (true, Some(_)) => paired.push(item),
-                (true, None) => accept_only.push(item.agreement_id),
-                (false, Some(CancelKind::ByRequester)) => {
+            match item.change {
+                Reconciliation::AcceptThenCancel(kind) => paired.push((item, kind)),
+                Reconciliation::Accept => accept_only.push(item.agreement_id),
+                Reconciliation::Cancel(CancelKind::ByRequester) => {
                     cancel_by_requester.push(item.agreement_id)
                 }
-                (false, Some(CancelKind::ByIndexer)) => cancel_by_indexer.push(item.agreement_id),
-                (false, None) => {}
+                Reconciliation::Cancel(CancelKind::ByIndexer) => {
+                    cancel_by_indexer.push(item.agreement_id)
+                }
             }
         }
 
         let mut tx = self.pool.begin().await?;
 
-        for item in paired {
-            let cancel_kind = item.cancel.expect("paired implies Some");
+        for (item, cancel_kind) in paired {
             let did_accept = update_status_from(
                 &mut tx,
                 &item.agreement_id,
                 IndexingAgreementStatus::AcceptedOnChain,
-                &[
-                    IndexingAgreementStatus::Created,
-                    IndexingAgreementStatus::Expired,
-                ],
+                ACCEPT_FROM,
             )
             .await?;
             let did_cancel = apply_cancel(&mut tx, &item.agreement_id, cancel_kind).await?;
@@ -1753,10 +1734,7 @@ impl PgRegistry {
             &mut tx,
             &accept_only,
             IndexingAgreementStatus::AcceptedOnChain,
-            &[
-                IndexingAgreementStatus::Created,
-                IndexingAgreementStatus::Expired,
-            ],
+            ACCEPT_FROM,
         )
         .await?
         {
@@ -2084,24 +2062,17 @@ impl PgRegistry {
         min_age_seconds: i64,
         batch_size: i64,
     ) -> Result<Vec<IndexingRequest>, Error> {
-        sqlx::query_as(
+        sqlx::query_as(concat!(
+            "SELECT ",
+            request_columns!(),
             r#"
-            SELECT
-                id,
-                created_at,
-                updated_at,
-                status,
-                requested_by,
-                deployment_id,
-                deployment_chain_id,
-                num_candidates
             FROM dipper_reg_indexing_requests
             WHERE status = $1
               AND created_at < timezone('UTC', now()) - ($2 * interval '1 second')
             ORDER BY updated_at ASC
             LIMIT CASE WHEN $3 > 0 THEN $3 ELSE NULL END
-            "#,
-        )
+            "#
+        ))
         .bind(IndexingRequestStatus::Open)
         .bind(min_age_seconds)
         .bind(batch_size)
@@ -2118,17 +2089,10 @@ impl PgRegistry {
         since_seconds: i64,
         batch_size: i64,
     ) -> Result<Vec<IndexingRequest>, Error> {
-        sqlx::query_as(
+        sqlx::query_as(concat!(
+            "SELECT ",
+            request_columns!("r."),
             r#"
-            SELECT
-                r.id,
-                r.created_at,
-                r.updated_at,
-                r.status,
-                r.requested_by,
-                r.deployment_id,
-                r.deployment_chain_id,
-                r.num_candidates
             FROM dipper_reg_indexing_requests r
             WHERE r.status = $1
               AND r.shortfall_active
@@ -2141,8 +2105,8 @@ impl PgRegistry {
               )
             ORDER BY r.updated_at ASC
             LIMIT $4
-            "#,
-        )
+            "#
+        ))
         .bind(IndexingRequestStatus::Open)
         .bind(IndexingAgreementStatus::CanceledByRequester)
         .bind(since_seconds)
@@ -2159,24 +2123,17 @@ impl PgRegistry {
         &self,
         batch_size: i64,
     ) -> Result<Vec<IndexingRequest>, Error> {
-        sqlx::query_as(
+        sqlx::query_as(concat!(
+            "SELECT ",
+            request_columns!(),
             r#"
-            SELECT
-                id,
-                created_at,
-                updated_at,
-                status,
-                requested_by,
-                deployment_id,
-                deployment_chain_id,
-                num_candidates
             FROM dipper_reg_indexing_requests
             WHERE status = $1
               AND shortfall_active
             ORDER BY updated_at ASC
             LIMIT CASE WHEN $2 > 0 THEN $2 ELSE NULL END
-            "#,
-        )
+            "#
+        ))
         .bind(IndexingRequestStatus::Open)
         .bind(batch_size)
         .fetch_all(&self.pool)
@@ -2223,23 +2180,10 @@ impl PgRegistry {
         batch_size: i64,
         chain_timestamp: u64,
     ) -> Result<Vec<IndexingAgreement>, Error> {
-        sqlx::query_as(
+        sqlx::query_as(concat!(
+            "SELECT ",
+            agreement_columns!(),
             r#"
-            SELECT
-                id,
-                nonce_uuid,
-                created_at,
-                updated_at,
-                status,
-                indexing_request_id,
-                deployment_id,
-                indexer_id,
-                indexer_url,
-                terms,
-                last_block_height,
-                last_progress_at,
-                rejection_reason,
-                terms_version_hash
             FROM dipper_reg_indexing_agreements
             WHERE status = $1
               AND CAST(terms->>'deadline' AS bigint) < $3
@@ -2250,8 +2194,8 @@ impl PgRegistry {
               )
             ORDER BY CAST(terms->>'deadline' AS bigint) ASC
             LIMIT CASE WHEN $2 > 0 THEN $2 ELSE NULL END
-            "#,
-        )
+            "#
+        ))
         .bind(IndexingAgreementStatus::Created)
         .bind(batch_size)
         .bind(chain_timestamp as i64)
@@ -2268,27 +2212,12 @@ impl PgRegistry {
         &self,
         agreement_id: &IndexingAgreementId,
     ) -> Result<(), Error> {
-        let record: Option<(IndexingAgreementId,)> = sqlx::query_as(
-            r#"
-            UPDATE dipper_reg_indexing_agreements
-            SET
-                status = $1,
-                updated_at = timezone('UTC', now())
-            WHERE id = $2 AND status = $3
-            RETURNING id
-            "#,
+        self.set_status_from_without_transaction(
+            agreement_id,
+            IndexingAgreementStatus::Expired,
+            &[IndexingAgreementStatus::Created],
         )
-        .bind(IndexingAgreementStatus::Expired)
-        .bind(agreement_id)
-        .bind(IndexingAgreementStatus::Created)
-        .fetch_optional(&self.pool)
-        .await?;
-
-        if record.is_none() {
-            return Err(Error::NoRecordsUpdated);
-        }
-
-        Ok(())
+        .await
     }
 
     /// Mark an agreement as `Rejected` (indexer rejected the proposal off-chain).
@@ -2342,7 +2271,7 @@ impl PgRegistry {
         &self,
         batch_size: i64,
     ) -> Result<Vec<IndexingAgreement>, Error> {
-        sqlx::query_as(
+        sqlx::query_as(concat!(
             r#"
             WITH accepted AS (
                 SELECT id, indexer_id, last_progress_at
@@ -2360,26 +2289,14 @@ impl PgRegistry {
                 FROM accepted
                 ORDER BY indexer_id, last_progress_at ASC NULLS FIRST
             )
-            SELECT
-                id,
-                nonce_uuid,
-                created_at,
-                updated_at,
-                status,
-                indexing_request_id,
-                deployment_id,
-                indexer_id,
-                indexer_url,
-                terms,
-                last_block_height,
-                last_progress_at,
-                rejection_reason,
-                terms_version_hash
+            SELECT "#,
+            agreement_columns!(),
+            r#"
             FROM dipper_reg_indexing_agreements
             WHERE id IN (SELECT id FROM stalest UNION SELECT id FROM stalest_per_indexer)
             ORDER BY last_progress_at ASC NULLS FIRST
-            "#,
-        )
+            "#
+        ))
         .bind(IndexingAgreementStatus::AcceptedOnChain)
         .bind(batch_size)
         .fetch_all(&self.pool)
@@ -2396,23 +2313,10 @@ impl PgRegistry {
         &self,
         batch_size: i64,
     ) -> Result<Vec<IndexingAgreement>, Error> {
-        sqlx::query_as(
+        sqlx::query_as(concat!(
+            "SELECT ",
+            agreement_columns!("a."),
             r#"
-            SELECT
-                a.id,
-                a.nonce_uuid,
-                a.created_at,
-                a.updated_at,
-                a.status,
-                a.indexing_request_id,
-                a.deployment_id,
-                a.indexer_id,
-                a.indexer_url,
-                a.terms,
-                a.last_block_height,
-                a.last_progress_at,
-                a.rejection_reason,
-                a.terms_version_hash
             FROM dipper_reg_indexing_agreements a
             JOIN dipper_reg_indexing_requests r
               ON a.indexing_request_id = r.id
@@ -2420,8 +2324,8 @@ impl PgRegistry {
               AND r.status = $2
             ORDER BY a.updated_at ASC
             LIMIT CASE WHEN $3 > 0 THEN $3 ELSE NULL END
-            "#,
-        )
+            "#
+        ))
         .bind(IndexingAgreementStatus::AcceptedOnChain)
         .bind(IndexingRequestStatus::Canceled)
         .bind(batch_size)
@@ -2436,29 +2340,16 @@ impl PgRegistry {
         &self,
         batch_size: i64,
     ) -> Result<Vec<IndexingAgreement>, Error> {
-        sqlx::query_as(
+        sqlx::query_as(concat!(
+            "SELECT ",
+            agreement_columns!(),
             r#"
-            SELECT
-                id,
-                nonce_uuid,
-                created_at,
-                updated_at,
-                status,
-                indexing_request_id,
-                deployment_id,
-                indexer_id,
-                indexer_url,
-                terms,
-                last_block_height,
-                last_progress_at,
-                rejection_reason,
-                terms_version_hash
             FROM dipper_reg_indexing_agreements
             WHERE replacement_pending AND status <> $1
             ORDER BY updated_at ASC
             LIMIT $2
-            "#,
-        )
+            "#
+        ))
         .bind(IndexingAgreementStatus::Cancelling)
         .bind(batch_size)
         .fetch_all(&self.pool)
@@ -3036,51 +2927,9 @@ impl PgRegistry {
         params: NewAgreementParams,
         old_agreement_id: IndexingAgreementId,
     ) -> Result<IndexingAgreementId, Error> {
-        let NewAgreementParams {
-            agreement_id,
-            nonce_uuid,
-            request_id,
-            deployment_id,
-            indexer_id,
-            indexer_url,
-            terms,
-            terms_version_hash,
-        } = params;
         let mut tx = self.pool.begin().await?;
 
-        let (new_id,): (IndexingAgreementId,) = sqlx::query_as(
-            r#"
-            INSERT INTO dipper_reg_indexing_agreements (
-                id,
-                nonce_uuid,
-                created_at,
-                updated_at,
-                status,
-                indexing_request_id,
-                deployment_id,
-                indexer_id,
-                indexer_url,
-                terms,
-                terms_version_hash
-            )
-            VALUES (
-                $1, $2, timezone('UTC', now()), timezone('UTC', now()), $3, $4, $5, $6,
-                $7, $8, $9
-            )
-            RETURNING id
-            "#,
-        )
-        .bind(agreement_id)
-        .bind(nonce_uuid)
-        .bind(IndexingAgreementStatus::default())
-        .bind(request_id)
-        .bind(PgDeploymentId(deployment_id))
-        .bind(PgIndexerId(indexer_id))
-        .bind(PgUrl(indexer_url))
-        .bind(Json(terms))
-        .bind(terms_version_hash)
-        .fetch_one(&mut *tx)
-        .await?;
+        let new_id = Self::insert_agreement(&mut *tx, params).await?;
 
         sqlx::query(
             r#"
@@ -3206,7 +3055,7 @@ async fn batch_update_status_from(
     new_status: IndexingAgreementStatus,
     allowed_from: &[IndexingAgreementStatus],
 ) -> Result<Vec<IndexingAgreementId>, Error> {
-    batch_set_status(tx, agreement_ids, "$1", &[new_status], allowed_from).await
+    batch_set_status(&mut **tx, agreement_ids, "$1", &[new_status], allowed_from).await
 }
 
 /// Record a cancel by `kind`, seen on the chain, in 1 row; true if it ended the row.
@@ -3234,7 +3083,14 @@ async fn batch_apply_cancel(
                 IndexingAgreementStatus::CanceledByRequester,
             ];
             let status = "CASE WHEN abandoned THEN $1 ELSE $2 END";
-            batch_set_status(tx, agreement_ids, status, &ended, CANCEL_BY_REQUESTER_FROM).await
+            batch_set_status(
+                &mut **tx,
+                agreement_ids,
+                status,
+                &ended,
+                CANCEL_BY_REQUESTER_FROM,
+            )
+            .await
         }
         CancelKind::ByIndexer => {
             let ended = IndexingAgreementStatus::CanceledByIndexer;
@@ -3244,9 +3100,10 @@ async fn batch_apply_cancel(
 }
 
 /// Set the status of the rows in `agreement_ids` whose status is in `allowed_from` to
-/// `status_sql`, which reads `new_statuses` as `$1`, `$2` and so on, returning their ids.
-async fn batch_set_status(
-    tx: &mut sqlx::Transaction<'_, Postgres>,
+/// `status_sql`, which reads `new_statuses` as `$1`, `$2` and so on, returning their ids. Runs
+/// through `executor`, which may be the pool or an open transaction.
+async fn batch_set_status<'e>(
+    executor: impl sqlx::PgExecutor<'e>,
     agreement_ids: &[IndexingAgreementId],
     status_sql: &str,
     new_statuses: &[IndexingAgreementStatus],
@@ -3279,7 +3136,7 @@ async fn batch_set_status(
     for status in allowed_from {
         query = query.bind(*status);
     }
-    let rows: Vec<(IndexingAgreementId,)> = query.fetch_all(&mut **tx).await?;
+    let rows: Vec<(IndexingAgreementId,)> = query.fetch_all(executor).await?;
     Ok(rows.into_iter().map(|(id,)| id).collect())
 }
 
@@ -3408,6 +3265,36 @@ mod tests {
     }
 
     #[test]
+    fn agreement_columns_list_every_column_once_with_an_optional_alias() {
+        assert_eq!(
+            agreement_columns!(),
+            "id, nonce_uuid, created_at, updated_at, status, indexing_request_id, deployment_id, \
+             indexer_id, indexer_url, terms, last_block_height, last_progress_at, rejection_reason, \
+             terms_version_hash"
+        );
+        assert_eq!(
+            agreement_columns!("a."),
+            "a.id, a.nonce_uuid, a.created_at, a.updated_at, a.status, a.indexing_request_id, \
+             a.deployment_id, a.indexer_id, a.indexer_url, a.terms, a.last_block_height, \
+             a.last_progress_at, a.rejection_reason, a.terms_version_hash"
+        );
+    }
+
+    #[test]
+    fn request_columns_list_every_column_once_with_an_optional_alias() {
+        assert_eq!(
+            request_columns!(),
+            "id, created_at, updated_at, status, requested_by, deployment_id, \
+             deployment_chain_id, num_candidates"
+        );
+        assert_eq!(
+            request_columns!("r."),
+            "r.id, r.created_at, r.updated_at, r.status, r.requested_by, r.deployment_id, \
+             r.deployment_chain_id, r.num_candidates"
+        );
+    }
+
+    #[test]
     fn fee_rates_too_big_for_u128_are_read_without_panicking() {
         let (_, base_rate, entity_rate, cap) =
             fee_rates_of(&terms(U256::MAX, U256::MAX, U256::MAX));
@@ -3457,6 +3344,30 @@ mod tests {
                     canceled_tx: Some("0xend".to_owned()),
                 },
             })
+        );
+    }
+
+    /// Whether the chain listener saw an accept, and which cancel, go into 1 change and come back
+    /// out as they went in. With neither there is no change to apply.
+    #[test]
+    fn a_reconciliation_keeps_the_accept_and_cancel_it_was_built_from() {
+        for accept in [false, true] {
+            for cancel in [
+                None,
+                Some(CancelKind::ByRequester),
+                Some(CancelKind::ByIndexer),
+            ] {
+                match Reconciliation::new(accept, cancel) {
+                    Some(change) => {
+                        assert_eq!((change.accepts(), change.cancel()), (accept, cancel));
+                    }
+                    None => assert_eq!((accept, cancel), (false, None)),
+                }
+            }
+        }
+        assert_eq!(
+            Reconciliation::new(true, Some(CancelKind::ByIndexer)),
+            Some(Reconciliation::AcceptThenCancel(CancelKind::ByIndexer))
         );
     }
 }
