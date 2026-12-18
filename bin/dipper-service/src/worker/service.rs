@@ -8,6 +8,8 @@ use dipper_iisa::CandidateSelection;
 use time::OffsetDateTime;
 use tokio::{sync::watch, task::JoinSet};
 
+#[cfg(test)]
+pub use super::service_queue_stub::StubWorkerQueue;
 use super::{
     context::{Ctx, InnerCtx},
     handlers::{
@@ -461,7 +463,7 @@ where
     // it, so the budget comes from that window. Sized on the shorter of the two
     // backoffs, it cannot run out early whichever failure the job keeps hitting.
     let submit_offer_max_retries = retries_within_window(
-        Duration::from_secs(agreement_conf.deadline_seconds()),
+        Duration::from_secs(agreement_conf.deadline_seconds),
         SUBMIT_OFFER_DROPPED_TX_RETRY_BASE.min(SUBMIT_OFFER_TRANSIENT_RETRY_BASE),
     );
 

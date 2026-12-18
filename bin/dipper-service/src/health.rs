@@ -14,6 +14,8 @@ use std::{
 use axum::{Router, extract::State, http::StatusCode, response::IntoResponse, routing::get};
 use tokio::{net::TcpListener, sync::mpsc};
 
+use crate::stop_handle::StopHandle;
+
 /// Default staleness threshold, twice the [`crate::worker::service::PROCESS_JOB_TIMEOUT`]
 /// that bounds a single job, so a legitimately slow job never trips the probe.
 pub const DEFAULT_HEALTH_THRESHOLD: Duration =
@@ -108,22 +110,6 @@ impl Default for Liveness {
     }
 }
 
-/// Handle to stop the health server.
-pub struct Handle {
-    tx_stop: mpsc::Sender<()>,
-}
-
-impl Handle {
-    /// Stops the health server.
-    pub async fn stop(self) {
-        if self.tx_stop.is_closed() {
-            return;
-        }
-        let _ = self.tx_stop.send(()).await;
-        self.tx_stop.closed().await;
-    }
-}
-
 /// Binds the health server and returns a stop handle plus its run future. The listener is bound
 /// eagerly so a bind failure surfaces at startup, and so callers and tests can read the address.
 pub async fn new(
@@ -132,15 +118,15 @@ pub async fn new(
     threshold: Duration,
     metrics: Option<metrics_exporter_prometheus::PrometheusHandle>,
 ) -> anyhow::Result<(
-    Handle,
+    StopHandle,
     SocketAddr,
     impl std::future::Future<Output = anyhow::Result<()>>,
 )> {
     let listener = TcpListener::bind(addr).await?;
     let local_addr = listener.local_addr()?;
-    let (tx_stop, rx_stop) = mpsc::channel(1);
+    let (stop_handle, rx_stop) = StopHandle::new();
     let fut = serve(listener, liveness, threshold, metrics, rx_stop);
-    Ok((Handle { tx_stop }, local_addr, fut))
+    Ok((stop_handle, local_addr, fut))
 }
 
 /// State shared with the [`health`] handler.

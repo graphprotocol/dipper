@@ -74,13 +74,10 @@ pub trait IndexingRequestRegistry {
 
     /// Open requests whose last reassessment left them short of indexers, whatever their age,
     /// least recently changed first, at most `batch_size` (all when it is 0 or less).
-    /// Default: none, so mocks need not override.
     async fn get_short_open_indexing_requests(
         &self,
-        _batch_size: i64,
-    ) -> RegistryResult<Vec<IndexingRequest>> {
-        Ok(Vec::new())
-    }
+        batch_size: i64,
+    ) -> RegistryResult<Vec<IndexingRequest>>;
 
     /// Atomically set the request's coverage-shortfall latch, returning whether
     /// the value actually changed (a single guarded UPDATE, so the transition is
@@ -90,14 +87,11 @@ pub trait IndexingRequestRegistry {
     /// the transition INTO shortfall (`Ok(true)` with `active == true`) and clears
     /// the latch on recovery (`Ok(true)` with `active == false`), rather than
     /// re-emitting on every recurring reassessment of a persistently short request.
-    /// Default `Ok(false)` (never transitions) so mocks need not override.
     async fn set_indexing_request_shortfall_active(
         &self,
-        _id: &IndexingRequestId,
-        _active: bool,
-    ) -> RegistryResult<bool> {
-        Ok(false)
-    }
+        id: &IndexingRequestId,
+        active: bool,
+    ) -> RegistryResult<bool>;
 }
 
 /// Keeps signed admin requests in the order they were signed, so one that someone recorded
@@ -257,9 +251,10 @@ pub enum Status {
 
 impl std::fmt::Display for Status {
     fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        use dipper_core::status::request as name;
         let status = match self {
-            Status::Open => "OPEN",
-            Status::Canceled => "CANCELED",
+            Status::Open => name::OPEN,
+            Status::Canceled => name::CANCELED,
         };
         f.write_str(status)
     }
@@ -333,6 +328,12 @@ impl From<dipper_pgregistry::IndexingRequestSetTargetOutcome> for SetTargetOutco
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn each_status_is_shown_by_its_name() {
+        assert_eq!(Status::Open.to_string(), "OPEN");
+        assert_eq!(Status::Canceled.to_string(), "CANCELED");
+    }
 
     /// `count` ids, in the order they were made.
     fn ids(count: usize) -> Vec<IndexingRequestId> {
