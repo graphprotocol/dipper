@@ -1322,7 +1322,7 @@ impl PgRegistry {
         &self,
         agreement_id: &IndexingAgreementId,
     ) -> Result<(), Error> {
-        self.set_status_from(
+        self.set_status_from_without_transaction(
             agreement_id,
             IndexingAgreementStatus::Unresponsive,
             &[IndexingAgreementStatus::Created],
@@ -1560,6 +1560,25 @@ impl PgRegistry {
 
     /// Move an agreement to `new_status` if it is in one of `allowed_from`.
     async fn set_status_from(
+        &self,
+        agreement_id: &IndexingAgreementId,
+        new_status: IndexingAgreementStatus,
+        allowed_from: &[IndexingAgreementStatus],
+    ) -> Result<(), Error> {
+        let mut tx = self.pool.begin().await?;
+        let updated = update_status_from(&mut tx, agreement_id, new_status, allowed_from).await?;
+        tx.commit().await?;
+        if updated {
+            Ok(())
+        } else {
+            Err(Error::NoRecordsUpdated)
+        }
+    }
+
+    /// Like `set_status_from`, but as 1 statement outside a transaction, for marking an agreement
+    /// unresponsive or expired: these have always run that way, so a call dropped mid-statement may
+    /// still take effect.
+    async fn set_status_from_without_transaction(
         &self,
         agreement_id: &IndexingAgreementId,
         new_status: IndexingAgreementStatus,
@@ -2193,7 +2212,7 @@ impl PgRegistry {
         &self,
         agreement_id: &IndexingAgreementId,
     ) -> Result<(), Error> {
-        self.set_status_from(
+        self.set_status_from_without_transaction(
             agreement_id,
             IndexingAgreementStatus::Expired,
             &[IndexingAgreementStatus::Created],
