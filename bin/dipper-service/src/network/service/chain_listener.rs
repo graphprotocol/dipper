@@ -920,12 +920,20 @@ where
         // another payer's) drop out as `None` below.
         let snapshot_ids: Vec<IndexingAgreementId> =
             snapshots.iter().map(|s| s.agreement_id).collect();
+        // An agreement this release can't read isn't another payer's: its change is held back
+        // like one that failed to apply, until a release that can read it runs.
+        let mut unreadable = std::collections::HashSet::new();
         let mut agreements_by_id = match self
             .registry
             .get_indexing_agreements_by_ids(&snapshot_ids)
             .await
         {
-            Ok(m) => m,
+            Ok(batch) => {
+                applied.errors += batch.unreadable.len() as u64;
+                applied.unapplied.extend(&batch.unreadable);
+                unreadable = batch.unreadable;
+                batch.found
+            }
             Err(err) => {
                 tracing::warn!(
                     error = %err,
@@ -945,6 +953,9 @@ where
                 return None;
             }
 
+            if unreadable.contains(&snapshot.agreement_id) {
+                continue;
+            }
             let agreement = agreements_by_id.remove(&snapshot.agreement_id);
             match prepare_reconciliation(snapshot, agreement, self.registry, live_checks).await {
                 Ok(Some(prep)) => prepared.push(prep),
@@ -1267,7 +1278,14 @@ where
                     stopped = true;
                     break;
                 }
-                let agreement = agreements.remove(&change.agreement_id);
+                if agreements.unreadable.contains(&change.agreement_id) {
+                    failing.push((
+                        change.agreement_id,
+                        "this release can't read the agreement's stored row".to_owned(),
+                    ));
+                    continue;
+                }
+                let agreement = agreements.found.remove(&change.agreement_id);
                 match apply_set_aside_change(
                     change,
                     read.state_of(change),
@@ -1334,10 +1352,7 @@ async fn read_set_aside<R, E>(
     registry: &R,
     event_source: &E,
     set_aside: &[SetAsideChange],
-) -> anyhow::Result<(
-    SetAsideRead,
-    std::collections::HashMap<IndexingAgreementId, IndexingAgreement>,
-)>
+) -> anyhow::Result<(SetAsideRead, crate::registry::AgreementsById)>
 where
     R: AgreementRegistry + Sync,
     E: ChainEventSource,
@@ -2922,11 +2937,18 @@ mod tests {
         fail_set_aside_read: bool,
         /// When true, reading agreements fails.
         fail_agreement_reads: bool,
+        /// Agreements whose stored row this release can't read.
+        unreadable: std::collections::HashSet<IndexingAgreementId>,
     }
 
     impl MockRegistry {
         fn new() -> Self {
             Self::default()
+        }
+
+        /// Make the agreement's stored row one this release can't read.
+        fn make_unreadable(&self, id: IndexingAgreementId) {
+            self.state.lock().unwrap().unreadable.insert(id);
         }
 
         fn add_agreement(&self, id: IndexingAgreementId, status: IndexingAgreementStatus) {
@@ -3109,6 +3131,11 @@ mod tests {
                         "forced agreement read failure (test)".into(),
                     )),
                 ));
+            }
+            if state.unreadable.contains(id) {
+                return Err(crate::registry::Error::Unreadable(anyhow::anyhow!(
+                    "an agreement status this release doesn't know"
+                )));
             }
             Ok(state.agreements.get(id).cloned())
         }
@@ -6093,6 +6120,69 @@ mod tests {
             assert!(!registry.was_reopened(&id), "{status}");
             assert!(registry.audit_writes().is_empty(), "{status}");
         }
+    }
+
+    /// A change to an agreement whose stored row this release can't read is held back, not taken
+    /// for another payer's, and the other changes on the page still apply.
+    #[tokio::test]
+    async fn a_change_to_an_unreadable_agreement_is_held_back_alone() {
+        let registry = MockRegistry::new();
+        let unreadable = IndexingAgreementId::from_bytes(rand::random());
+        let readable = IndexingAgreementId::from_bytes(rand::random());
+        registry.add_agreement(unreadable, IndexingAgreementStatus::Created);
+        registry.add_agreement(readable, IndexingAgreementStatus::Created);
+        registry.make_unreadable(unreadable);
+
+        let outcome = drain_page_holding(
+            vec![
+                make_snapshot(unreadable, AgreementState::Accepted, Address::ZERO),
+                make_snapshot(readable, AgreementState::Accepted, Address::ZERO),
+            ],
+            &registry,
+            MockWorkerQueue::default(),
+        )
+        .await;
+
+        assert_eq!(outcome.errors, 1);
+        assert!(registry.was_marked_accepted_on_chain(&readable));
+        assert!(!registry.was_marked_accepted_on_chain(&unreadable));
+        assert!(
+            registry
+                .chain_listener_state_updates()
+                .iter()
+                .all(|(cursor, _)| *cursor == Cursor::genesis()),
+            "the cursor stays before the held change"
+        );
+    }
+
+    /// A set-aside change to an agreement this release can't read stays set aside, and doesn't
+    /// stop the other set-aside changes applying.
+    #[tokio::test]
+    async fn a_set_aside_change_to_an_unreadable_agreement_stays_set_aside_alone() {
+        let registry = MockRegistry::new();
+        let event_source = super::super::chain_events::mock::MockEventSource::new();
+        event_source.set_latest_block(200);
+        let unreadable = IndexingAgreementId::from_bytes(rand::random());
+        let readable = IndexingAgreementId::from_bytes(rand::random());
+        registry.add_agreement(unreadable, IndexingAgreementStatus::Created);
+        registry.add_agreement(readable, IndexingAgreementStatus::Created);
+        registry.make_unreadable(unreadable);
+        event_source.add_snapshots(vec![
+            make_snapshot(unreadable, AgreementState::Accepted, Address::ZERO),
+            make_snapshot(readable, AgreementState::Accepted, Address::ZERO),
+        ]);
+        set_aside_at(&registry, unreadable, 100).await;
+        set_aside_at(&registry, readable, 100).await;
+
+        retry_set_aside(&registry, &event_source, &mut SetAsideWarning::default()).await;
+
+        assert!(registry.was_marked_accepted_on_chain(&readable));
+        let still: Vec<IndexingAgreementId> = registry
+            .set_aside()
+            .iter()
+            .map(|change| change.agreement_id)
+            .collect();
+        assert_eq!(still, vec![unreadable]);
     }
 
     /// Try the set-aside changes again once, as a poll does before it drains.
