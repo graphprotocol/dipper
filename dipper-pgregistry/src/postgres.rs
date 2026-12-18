@@ -2173,29 +2173,28 @@ impl PgRegistry {
         agreement_id: &IndexingAgreementId,
         rejection_reason: Option<&str>,
     ) -> Result<(), Error> {
-        let mut tx = self.pool.begin().await?;
-        let rejected = update_status_from(
-            &mut tx,
-            agreement_id,
-            IndexingAgreementStatus::Rejected,
-            &[IndexingAgreementStatus::Created],
-        )
-        .await?;
-        if !rejected {
-            return Err(Error::NoRecordsUpdated);
-        }
-        sqlx::query(
+        let record: Option<(IndexingAgreementId,)> = sqlx::query_as(
             r#"
             UPDATE dipper_reg_indexing_agreements
-            SET rejection_reason = $2
-            WHERE id = $1
+            SET
+                status = $1,
+                updated_at = timezone('UTC', now()),
+                rejection_reason = $4
+            WHERE id = $2 AND status = $3
+            RETURNING id
             "#,
         )
+        .bind(IndexingAgreementStatus::Rejected)
         .bind(agreement_id)
+        .bind(IndexingAgreementStatus::Created)
         .bind(rejection_reason)
-        .execute(&mut *tx)
+        .fetch_optional(&self.pool)
         .await?;
-        tx.commit().await?;
+
+        if record.is_none() {
+            return Err(Error::NoRecordsUpdated);
+        }
+
         Ok(())
     }
 
