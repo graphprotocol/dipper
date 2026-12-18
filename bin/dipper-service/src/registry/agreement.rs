@@ -12,109 +12,17 @@
 
 use async_trait::async_trait;
 use dipper_core::ids::{IndexingAgreementId, IndexingRequestId};
-use thegraph_core::{
-    DeploymentId, IndexerId,
-    alloy::primitives::{Address, ChainId, U256},
+// These have the database layer's shape exactly, so the service uses that layer's types.
+pub use dipper_pgregistry::{
+    CancelKind, IndexingAgreementIndexer as Indexer, IndexingAgreementTerms as Terms,
+    IndexingAgreementTermsMetadata as TermsMetadata, NewAgreementParams, PendingAcceptedEvent,
+    PendingExpiredEvent, PendingTerminatedEvent, Reconciliation, ReconciliationAudit,
+    ReconciliationItem, ReconciliationOutcome,
 };
+use thegraph_core::{DeploymentId, IndexerId, alloy::primitives::ChainId};
 use time::OffsetDateTime;
-use url::Url;
 
 use super::result::Result as RegistryResult;
-
-/// Parameters for registering a new indexing agreement.
-pub struct NewAgreementParams {
-    pub agreement_id: IndexingAgreementId,
-    pub nonce_uuid: uuid::Uuid,
-    pub request_id: IndexingRequestId,
-    pub deployment_id: DeploymentId,
-    pub indexer_id: IndexerId,
-    pub indexer_url: Url,
-    pub terms: Terms,
-    /// EIP-712 terms hash for the protocol-managed cancel path. `None` only for
-    /// pre-migration rows.
-    pub terms_version_hash: Option<Vec<u8>>,
-}
-
-/// Which party cancelled an agreement. Passed to `apply_reconciliation`
-/// so the atomic state transition chooses the right terminal status.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum CancelKind {
-    ByRequester,
-    ByIndexer,
-}
-
-/// Outcome of an atomic `apply_reconciliation` call.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub struct ReconciliationOutcome {
-    pub did_accept: bool,
-    pub did_cancel: bool,
-}
-
-/// One row's reconciliation request inside a batched apply.
-#[derive(Debug, Clone)]
-pub struct ReconciliationItem {
-    pub agreement_id: IndexingAgreementId,
-    pub apply_accept: bool,
-    pub cancel: Option<CancelKind>,
-    /// On-chain payload observed for this transition, persisted alongside the
-    /// status change so a later emission sweep can rebuild the lifecycle event
-    /// from the row alone. Only the fields relevant to the applied transition
-    /// are populated.
-    pub audit: ReconciliationAudit,
-}
-
-/// Audit payload captured at reconcile time for later event emission.
-///
-/// Timestamps are chain seconds; tx hashes and `canceled_by` are the 0x hex
-/// string form matching the event wire representation.
-#[derive(Debug, Clone, Default)]
-pub struct ReconciliationAudit {
-    pub accepted_at: Option<u64>,
-    pub accepted_tx: Option<String>,
-    pub canceled_at: Option<u64>,
-    pub canceled_by: Option<String>,
-    pub canceled_tx: Option<String>,
-}
-
-/// A row that needs a `terminated` lifecycle event emitted, rebuilt from the
-/// agreement row alone by the emission sweep.
-#[derive(Debug, Clone)]
-pub struct PendingTerminatedEvent {
-    pub agreement_id: IndexingAgreementId,
-    pub indexer_id: IndexerId,
-    pub deployment_id: DeploymentId,
-    pub protocol_network: ChainId,
-    pub canceled_at: Option<u64>,
-    pub canceled_by: Option<String>,
-    pub canceled_tx: Option<String>,
-    pub updated_at: OffsetDateTime,
-}
-
-/// A row that needs an `accepted` lifecycle event emitted, rebuilt from the
-/// agreement row alone by the emission sweep.
-#[derive(Debug, Clone)]
-pub struct PendingAcceptedEvent {
-    pub agreement_id: IndexingAgreementId,
-    pub indexer_id: IndexerId,
-    pub deployment_id: DeploymentId,
-    pub protocol_network: ChainId,
-    pub accepted_at: u64,
-    pub accepted_tx: String,
-    pub ends_at: u64,
-    pub payer: Address,
-}
-
-/// A row that needs a `request.expired` lifecycle event emitted, rebuilt from
-/// the agreement row alone by the emission sweep.
-#[derive(Debug, Clone)]
-pub struct PendingExpiredEvent {
-    pub agreement_id: IndexingAgreementId,
-    pub indexer_id: IndexerId,
-    pub deployment_id: DeploymentId,
-    pub protocol_network: ChainId,
-    pub request_proposed_at: u64,
-    pub request_expired_at: u64,
-}
 
 /// The indexers that stopped accepting offers, and how many indexers had an offer on-chain in
 /// the same 24 hours, to tell that apart from a fault on dipper's side.
@@ -353,9 +261,9 @@ pub trait AgreementRegistry {
     /// concurrent readers from seeing the intermediate `AcceptedOnChain`
     /// row.
     ///
-    /// - `apply_accept`: attempt `Created | Expired → AcceptedOnChain`.
+    /// - An accept in `change`: attempt `Created | Expired → AcceptedOnChain`.
     ///   May be a no-op if the row is already in another status.
-    /// - `cancel`: optionally apply `CanceledByRequester` or
+    /// - A cancel in `change`: apply `CanceledByRequester` or
     ///   `CanceledByIndexer` from an accepting/pre-accept state. Dipper's cancel of one it was
     ///   ending because its indexer stopped serving it applies `AbandonedByIndexer` instead.
     ///
@@ -365,8 +273,7 @@ pub trait AgreementRegistry {
     async fn apply_reconciliation(
         &self,
         id: &IndexingAgreementId,
-        apply_accept: bool,
-        cancel: Option<CancelKind>,
+        change: Reconciliation,
     ) -> RegistryResult<ReconciliationOutcome>;
 
     /// Batched `apply_reconciliation`. Returns one outcome per input id;
@@ -384,7 +291,7 @@ pub trait AgreementRegistry {
         let mut outcomes = std::collections::HashMap::with_capacity(items.len());
         for item in items {
             let outcome = self
-                .apply_reconciliation(&item.agreement_id, item.apply_accept, item.cancel)
+                .apply_reconciliation(&item.agreement_id, item.change)
                 .await?;
             outcomes.insert(item.agreement_id, outcome);
         }
@@ -676,72 +583,6 @@ pub struct IndexingAgreement {
     pub terms_version_hash: Option<Vec<u8>>,
 }
 
-/// The _indexing agreement_ indexer information.
-#[derive(Debug, Clone)]
-pub struct Indexer {
-    /// The indexer's ID (ETH address).
-    pub id: IndexerId,
-    /// The indexer's URL.
-    pub url: Url,
-}
-
-/// The agreement terms. Field names align with the on-chain `RecurringCollectionAgreement`.
-#[derive(Debug, Clone)]
-pub struct Terms {
-    /// The agreement payer (signer address).
-    pub payer: Address,
-    /// The indexer (service provider).
-    pub service_provider: Address,
-    /// The data service address (SubgraphService contract).
-    pub data_service: Address,
-
-    /// Deadline for on-chain acceptance (unix timestamp).
-    pub deadline: u64,
-    /// When the agreement expires (unix timestamp).
-    pub ends_at: u64,
-
-    /// Maximum tokens for the initial subgraph sync.
-    pub max_initial_tokens: U256,
-    /// Maximum tokens per second for ongoing indexing.
-    pub max_ongoing_tokens_per_second: U256,
-
-    /// Minimum seconds per collection.
-    pub min_seconds_per_collection: u32,
-    /// Maximum seconds per collection.
-    pub max_seconds_per_collection: u32,
-
-    /// Bitmask of payer-declared conditions (e.g. eligibility check).
-    ///
-    /// Must be 0 unless the payer is a contract that implements the
-    /// corresponding callback interfaces. Against an EOA payer, any
-    /// non-zero value will cause the on-chain `offer()` and `accept()`
-    /// calls to revert.
-    pub conditions: u16,
-
-    /// The agreement metadata.
-    pub metadata: TermsMetadata,
-}
-
-/// Pricing and deployment metadata for the agreement.
-#[derive(Debug, Clone)]
-pub struct TermsMetadata {
-    /// Tokens per second (base rate) in wei GRT.
-    pub tokens_per_second: U256,
-    /// Tokens per entity per second in wei GRT.
-    pub tokens_per_entity_per_second: U256,
-
-    /// The Subgraph deployment ID to index.
-    pub subgraph_deployment_id: DeploymentId,
-
-    /// The protocol network, e.g. `eip155:42161` (Arbitrum).
-    pub protocol_network: ChainId,
-    /// Indexed chain, e.g., `eip155:1` (Ethereum Mainnet).
-    pub chain_id: ChainId,
-
-    /// Unix-seconds proposal time, in the same clock as the acceptance deadline.
-    pub proposed_at: u64,
-}
-
 /// The status of the [`IndexingAgreement`].
 #[derive(Debug, Clone, Copy, Eq, PartialEq, Ord, PartialOrd, Hash, Default)]
 pub enum Status {
@@ -802,16 +643,17 @@ pub enum Status {
 
 impl std::fmt::Display for Status {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        use dipper_core::status::agreement as name;
         let status = match self {
-            Status::Created => "CREATED",
-            Status::Unresponsive => "UNRESPONSIVE",
-            Status::CanceledByRequester => "CANCELED_BY_REQUESTER",
-            Status::CanceledByIndexer => "CANCELED_BY_INDEXER",
-            Status::Expired => "EXPIRED",
-            Status::AcceptedOnChain => "ACCEPTED_ON_CHAIN",
-            Status::Rejected => "REJECTED",
-            Status::AbandonedByIndexer => "ABANDONED_BY_INDEXER",
-            Status::Cancelling => "CANCELLING",
+            Status::Created => name::CREATED,
+            Status::Unresponsive => name::UNRESPONSIVE,
+            Status::CanceledByRequester => name::CANCELED_BY_REQUESTER,
+            Status::CanceledByIndexer => name::CANCELED_BY_INDEXER,
+            Status::Expired => name::EXPIRED,
+            Status::AcceptedOnChain => name::ACCEPTED_ON_CHAIN,
+            Status::Rejected => name::REJECTED,
+            Status::AbandonedByIndexer => name::ABANDONED_BY_INDEXER,
+            Status::Cancelling => name::CANCELLING,
         };
         f.write_str(status)
     }
@@ -849,8 +691,8 @@ impl TryFrom<dipper_pgregistry::IndexingAgreement> for IndexingAgreement {
                 }
             },
             indexing_request_id: value.indexing_request_id,
-            indexer: value.indexer.into(),
-            terms: value.terms.into(),
+            indexer: value.indexer,
+            terms: value.terms,
             last_block_height: value.last_block_height,
             last_progress_at: value.last_progress_at,
             rejection_reason: value.rejection_reason,
@@ -859,125 +701,26 @@ impl TryFrom<dipper_pgregistry::IndexingAgreement> for IndexingAgreement {
     }
 }
 
-impl From<dipper_pgregistry::IndexingAgreementIndexer> for Indexer {
-    fn from(value: dipper_pgregistry::IndexingAgreementIndexer) -> Self {
-        Self {
-            id: value.id,
-            url: value.url,
-        }
-    }
-}
-
-impl From<dipper_pgregistry::IndexingAgreementTerms> for Terms {
-    fn from(value: dipper_pgregistry::IndexingAgreementTerms) -> Self {
-        Self {
-            payer: value.payer,
-            service_provider: value.service_provider,
-            data_service: value.data_service,
-            deadline: value.deadline,
-            ends_at: value.ends_at,
-            max_initial_tokens: value.max_initial_tokens,
-            max_ongoing_tokens_per_second: value.max_ongoing_tokens_per_second,
-            min_seconds_per_collection: value.min_seconds_per_collection,
-            max_seconds_per_collection: value.max_seconds_per_collection,
-            conditions: value.conditions,
-            metadata: value.metadata.into(),
-        }
-    }
-}
-
-impl From<dipper_pgregistry::IndexingAgreementTermsMetadata> for TermsMetadata {
-    fn from(value: dipper_pgregistry::IndexingAgreementTermsMetadata) -> Self {
-        Self {
-            tokens_per_second: value.tokens_per_second,
-            tokens_per_entity_per_second: value.tokens_per_entity_per_second,
-            subgraph_deployment_id: value.subgraph_deployment_id,
-            protocol_network: value.protocol_network,
-            chain_id: value.chain_id,
-            proposed_at: value.proposed_at,
-        }
-    }
-}
-
-impl From<Terms> for dipper_pgregistry::IndexingAgreementTerms {
-    fn from(value: Terms) -> Self {
-        Self {
-            payer: value.payer,
-            service_provider: value.service_provider,
-            data_service: value.data_service,
-            deadline: value.deadline,
-            ends_at: value.ends_at,
-            max_initial_tokens: value.max_initial_tokens,
-            max_ongoing_tokens_per_second: value.max_ongoing_tokens_per_second,
-            min_seconds_per_collection: value.min_seconds_per_collection,
-            max_seconds_per_collection: value.max_seconds_per_collection,
-            conditions: value.conditions,
-            metadata: value.metadata.into(),
-        }
-    }
-}
-
-impl From<TermsMetadata> for dipper_pgregistry::IndexingAgreementTermsMetadata {
-    fn from(value: TermsMetadata) -> Self {
-        Self {
-            tokens_per_second: value.tokens_per_second,
-            tokens_per_entity_per_second: value.tokens_per_entity_per_second,
-            subgraph_deployment_id: value.subgraph_deployment_id,
-            protocol_network: value.protocol_network,
-            chain_id: value.chain_id,
-            proposed_at: value.proposed_at,
-        }
-    }
-}
-
-/// The _indexing agreement_ [`fake`] implementation for test data generation.
 #[cfg(test)]
-pub mod fake_impl {
-    use fake::{Dummy, Faker, Rng};
+mod tests {
+    use super::Status;
 
-    use super::*;
+    #[test]
+    fn each_status_is_shown_by_its_name() {
+        let statuses = [
+            (Status::Created, "CREATED"),
+            (Status::Unresponsive, "UNRESPONSIVE"),
+            (Status::CanceledByRequester, "CANCELED_BY_REQUESTER"),
+            (Status::CanceledByIndexer, "CANCELED_BY_INDEXER"),
+            (Status::Expired, "EXPIRED"),
+            (Status::AcceptedOnChain, "ACCEPTED_ON_CHAIN"),
+            (Status::Rejected, "REJECTED"),
+            (Status::AbandonedByIndexer, "ABANDONED_BY_INDEXER"),
+            (Status::Cancelling, "CANCELLING"),
+        ];
 
-    impl Dummy<Faker> for Indexer {
-        fn dummy_with_rng<R: Rng + ?Sized>(config: &Faker, rng: &mut R) -> Self {
-            Self {
-                id: IndexerId::dummy_with_rng(config, rng),
-                url: Url::dummy_with_rng(config, rng),
-            }
-        }
-    }
-
-    impl Dummy<Faker> for Terms {
-        fn dummy_with_rng<R: Rng + ?Sized>(config: &Faker, rng: &mut R) -> Self {
-            Self {
-                payer: Address::new(<[u8; 20]>::dummy_with_rng(config, rng)),
-                service_provider: Address::new(<[u8; 20]>::dummy_with_rng(config, rng)),
-                data_service: Address::new(<[u8; 20]>::dummy_with_rng(config, rng)),
-                deadline: u64::dummy_with_rng(config, rng),
-                ends_at: u64::dummy_with_rng(config, rng),
-                max_initial_tokens: U256::from_be_bytes(<[u8; 32]>::dummy_with_rng(config, rng)),
-                max_ongoing_tokens_per_second: U256::from_be_bytes(<[u8; 32]>::dummy_with_rng(
-                    config, rng,
-                )),
-                min_seconds_per_collection: u32::dummy_with_rng(config, rng),
-                max_seconds_per_collection: u32::dummy_with_rng(config, rng),
-                conditions: 0,
-                metadata: TermsMetadata::dummy_with_rng(config, rng),
-            }
-        }
-    }
-
-    impl Dummy<Faker> for TermsMetadata {
-        fn dummy_with_rng<R: Rng + ?Sized>(config: &Faker, rng: &mut R) -> Self {
-            Self {
-                tokens_per_second: U256::from_be_bytes(<[u8; 32]>::dummy_with_rng(config, rng)),
-                tokens_per_entity_per_second: U256::from_be_bytes(<[u8; 32]>::dummy_with_rng(
-                    config, rng,
-                )),
-                subgraph_deployment_id: DeploymentId::dummy_with_rng(config, rng),
-                protocol_network: ChainId::dummy_with_rng(config, rng),
-                chain_id: ChainId::dummy_with_rng(config, rng),
-                proposed_at: u64::dummy_with_rng(config, rng),
-            }
+        for (status, name) in statuses {
+            assert_eq!(status.to_string(), name, "{status:?}");
         }
     }
 }

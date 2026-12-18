@@ -12,6 +12,7 @@ use crate::{
         ChainClient, ChainClientError, EscrowAccount, ManagerEscrowReader, TrackedProviders,
     },
     config::{EscrowReconcilerConfig, IndexingAgreementConfig},
+    stop_handle::StopHandle,
 };
 
 /// Whether the reconciler should run: only when its config section is present and enabled.
@@ -20,24 +21,6 @@ pub fn should_run(
     _agreement_conf: &IndexingAgreementConfig,
 ) -> bool {
     config.is_some_and(|c| c.enabled)
-}
-
-/// Handle for controlling the escrow reconciler service lifecycle
-#[derive(Clone)]
-pub struct Handle {
-    tx_stop: mpsc::Sender<()>,
-}
-
-impl Handle {
-    /// Stop the escrow reconciler service gracefully
-    pub async fn stop(&self) {
-        if self.tx_stop.is_closed() {
-            return;
-        }
-
-        let _ = self.tx_stop.send(()).await;
-        self.tx_stop.closed().await;
-    }
 }
 
 /// Context required by the escrow reconciler service
@@ -51,11 +34,11 @@ pub struct Ctx<T> {
 }
 
 /// Create a new escrow reconciler service. Returns a handle plus a future to spawn.
-pub fn new<T>(ctx: Ctx<T>) -> (Handle, impl Future<Output = anyhow::Result<()>>)
+pub fn new<T>(ctx: Ctx<T>) -> (StopHandle, impl Future<Output = anyhow::Result<()>>)
 where
     T: ChainClient + ManagerEscrowReader + Send + Sync,
 {
-    let (tx_stop, mut rx_stop) = mpsc::channel(1);
+    let (stop_handle, mut rx_stop) = StopHandle::new();
 
     let Ctx {
         chain_client,
@@ -170,7 +153,7 @@ where
         Ok(())
     };
 
-    (Handle { tx_stop }, service)
+    (stop_handle, service)
 }
 
 /// Why a provider gets a reconcile this sweep.
@@ -536,7 +519,7 @@ mod tests {
     use thegraph_core::alloy::primitives::B256;
 
     use super::*;
-    use crate::chain_client::AgreementOnChain;
+    use crate::chain_client::StubChainClient;
 
     const NOW: u64 = 1_800_000_000;
 
@@ -658,26 +641,11 @@ mod tests {
     }
 
     #[async_trait]
-    impl ChainClient for FakeManager {
+    impl StubChainClient for FakeManager {
         async fn latest_block_timestamp(&self) -> Result<u64, ChainClientError> {
             Ok(NOW)
         }
 
-        async fn offer_via_manager(
-            &self,
-            _rca: &dipper_rpc::indexer::indexer_client::sol::RecurringCollectionAgreement,
-        ) -> Result<Option<B256>, ChainClientError> {
-            unimplemented!()
-        }
-        async fn cancel_via_manager(
-            &self,
-            _collector: Address,
-            _agreement_id: &[u8; 16],
-            _version_hash: B256,
-            _options: u16,
-        ) -> Result<Option<B256>, ChainClientError> {
-            unimplemented!()
-        }
         async fn reconcile_provider(
             &self,
             _collector: Address,
@@ -688,12 +656,6 @@ mod tests {
                 std::future::pending::<()>().await;
             }
             Ok(Some(B256::ZERO))
-        }
-        async fn agreement_on_chain(
-            &self,
-            _agreement_id: &[u8; 16],
-        ) -> Result<AgreementOnChain, ChainClientError> {
-            unimplemented!()
         }
         async fn reconcile_agreement(
             &self,

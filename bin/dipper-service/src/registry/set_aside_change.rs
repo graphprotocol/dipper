@@ -5,16 +5,9 @@
 
 use async_trait::async_trait;
 use dipper_core::ids::IndexingAgreementId;
+pub use dipper_pgregistry::SetAsideChange;
 
 use super::result::Result as RegistryResult;
-
-/// An on-chain change to an agreement set aside after it kept failing to apply: the agreement,
-/// and the block the change was seen at, as a state read from before it predates the change.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct SetAsideChange {
-    pub agreement_id: IndexingAgreementId,
-    pub block: u64,
-}
 
 #[async_trait]
 pub trait SetAsideChangeRegistry {

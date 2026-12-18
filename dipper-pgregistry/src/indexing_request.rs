@@ -4,9 +4,7 @@
 //! from indexers. The DIPs Gateway service (Dipper) is responsible for finding appropriate
 //! indexers to fulfill the request.
 
-use std::convert::Infallible;
-
-use dipper_core::ids::IndexingRequestId;
+use dipper_core::{ids::IndexingRequestId, status::request as name};
 use thegraph_core::{
     DeploymentId,
     alloy::primitives::{Address, ChainId},
@@ -118,24 +116,11 @@ pub enum Status {
 impl std::fmt::Display for Status {
     fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
         let status = match self {
-            Status::Open => "OPEN",
-            Status::Canceled => "CANCELED",
-            Status::Unknown => "UNKNOWN",
+            Status::Open => name::OPEN,
+            Status::Canceled => name::CANCELED,
+            Status::Unknown => name::UNKNOWN,
         };
         f.write_str(status)
-    }
-}
-
-impl std::str::FromStr for Status {
-    type Err = Infallible;
-
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
-        let status = match s {
-            "OPEN" => Status::Open,
-            "CANCELED" => Status::Canceled,
-            _ => Status::Unknown,
-        };
-        Ok(status)
     }
 }
 
@@ -161,4 +146,24 @@ pub enum SetTargetOutcome {
 
     /// `num_candidates = 0` was requested for a key with no Open row.
     NoOpAlreadyEmpty,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Status;
+
+    /// The database stores each status as its number, and logs and the admin API show its name.
+    #[test]
+    fn each_status_keeps_its_stored_number_and_name() {
+        let statuses = [
+            (Status::Open, 0, "OPEN"),
+            (Status::Canceled, 1, "CANCELED"),
+            (Status::Unknown, i32::MAX, "UNKNOWN"),
+        ];
+
+        for (status, stored, name) in statuses {
+            assert_eq!(status as i32, stored, "{status:?}");
+            assert_eq!(status.to_string(), name, "{status:?}");
+        }
+    }
 }

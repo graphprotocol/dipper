@@ -4,12 +4,18 @@
 
 use std::{collections::HashMap, future::Future, sync::Arc, time::Duration};
 
+use dipper_core::config::Hidden;
 use thegraph_core::{DeploymentId, IndexerId};
 use tokio::sync::{RwLock, mpsc};
 use url::Url;
 
+use crate::{stop_handle::StopHandle, subgraph};
+
 /// Timeout for subgraph queries.
 const QUERY_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// How many entities a page holds, as the query asks for.
+const PAGE_SIZE: usize = 1000;
 
 /// Composite key for the entity count cache.
 pub type EntityCountKey = (IndexerId, DeploymentId);
@@ -81,23 +87,6 @@ impl Claims {
     }
 }
 
-/// Handle for controlling the entity count cache service.
-#[derive(Clone)]
-pub struct Handle {
-    tx_stop: mpsc::Sender<()>,
-}
-
-impl Handle {
-    /// Stop the service gracefully.
-    pub async fn stop(&self) {
-        if self.tx_stop.is_closed() {
-            return;
-        }
-        let _ = self.tx_stop.send(()).await;
-        self.tx_stop.closed().await;
-    }
-}
-
 /// Context for the entity count cache service.
 pub struct Ctx {
     /// The shared cache to populate.
@@ -105,25 +94,24 @@ pub struct Ctx {
     /// Subgraph endpoint URL.
     pub endpoint: Url,
     /// Bearer token for the endpoint (needed for gateway-served subgraphs).
-    pub api_key: Option<String>,
+    pub api_key: Option<Hidden<String>>,
     /// Refresh interval.
     pub interval: Duration,
 }
 
 /// Create the service: a handle to stop it, and a future to spawn that reads every
 /// `IndexerDeploymentLatest` entity from the subgraph on a fixed interval into the cache.
-pub fn new(ctx: Ctx) -> (Handle, impl Future<Output = anyhow::Result<()>>) {
-    let (tx_stop, rx_stop) = mpsc::channel(1);
-    let handle = Handle { tx_stop };
+pub fn new(ctx: Ctx) -> (StopHandle, impl Future<Output = anyhow::Result<()>>) {
+    let (stop_handle, rx_stop) = StopHandle::new();
 
     let fut = run(ctx.cache, ctx.endpoint, ctx.api_key, ctx.interval, rx_stop);
-    (handle, fut)
+    (stop_handle, fut)
 }
 
 async fn run(
     cache: EntityCountCache,
     endpoint: Url,
-    api_key: Option<String>,
+    api_key: Option<Hidden<String>>,
     interval: Duration,
     mut rx_stop: mpsc::Receiver<()>,
 ) -> anyhow::Result<()> {
@@ -134,7 +122,7 @@ async fn run(
     );
 
     // Fetch immediately on startup
-    refresh_cache(&cache, &endpoint, api_key.as_deref()).await;
+    refresh_cache(&cache, &endpoint, api_key.as_ref()).await;
 
     let mut timer = tokio::time::interval(interval);
     timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -148,13 +136,13 @@ async fn run(
                 return Ok(());
             }
             _ = timer.tick() => {
-                refresh_cache(&cache, &endpoint, api_key.as_deref()).await;
+                refresh_cache(&cache, &endpoint, api_key.as_ref()).await;
             }
         }
     }
 }
 
-async fn refresh_cache(cache: &EntityCountCache, endpoint: &Url, api_key: Option<&str>) {
+async fn refresh_cache(cache: &EntityCountCache, endpoint: &Url, api_key: Option<&Hidden<String>>) {
     tracing::debug!("refreshing entity count cache");
 
     let counts = match fetch_all_entity_counts(endpoint, api_key).await {
@@ -199,78 +187,39 @@ fn warn_refresh_empty(kept_entries: usize) {
 /// failing if any page fails, so a refresh never replaces the cache with part of the claims.
 async fn fetch_all_entity_counts(
     endpoint: &Url,
-    api_key: Option<&str>,
+    api_key: Option<&Hidden<String>>,
 ) -> anyhow::Result<HashMap<EntityCountKey, Claim>> {
-    let mut result = HashMap::new();
-    let mut last_id = String::new();
-    let client = reqwest::Client::builder()
+    let http = reqwest::Client::builder()
         .timeout(QUERY_TIMEOUT)
         .build()
         .unwrap_or_default();
-
-    loop {
-        let page = fetch_page(&client, endpoint, api_key, &last_id).await?;
-        let Some(data) = page.data else {
-            anyhow::bail!(
-                "entity counts page came back with no data, errors: {:?}",
-                page.errors.unwrap_or_default()
-            );
-        };
-
-        let page_size = data.indexer_deployment_latests.len();
-
-        for entry in data.indexer_deployment_latests {
-            // Advance cursor unconditionally so pagination continues even
-            // if this entry fails to parse.
-            last_id = entry.id.clone();
-            if let Some((key, claim)) = parse_entity_entry(&entry) {
-                result.insert(key, claim);
-            }
-        }
-
-        if page_size < 1000 {
-            break;
-        }
-    }
-
+    let subgraph = subgraph::Client::new(http, endpoint.clone(), api_key.cloned());
+    let pages = subgraph::Pages {
+        what: "entity counts page",
+        query: PAGINATED_QUERY,
+        variables: |last_id| serde_json::json!({ "lastId": last_id }),
+        first_id: "",
+        page_size: PAGE_SIZE,
+    };
+    let mut result = HashMap::new();
+    subgraph
+        .query_pages(
+            &pages,
+            |page: subgraph::Response<PageData>| match page.data {
+                Some(data) => Ok(data.indexer_deployment_latests),
+                None => anyhow::bail!(
+                    "entity counts page came back with no data, errors: {:?}",
+                    page.errors.unwrap_or_default()
+                ),
+            },
+            |entry| {
+                if let Some((key, claim)) = parse_entity_entry(&entry) {
+                    result.insert(key, claim);
+                }
+            },
+        )
+        .await?;
     Ok(result)
-}
-
-/// Fetch the page of entity counts after `last_id`, failing on a refused request (such as a
-/// rate limit) before trying to read its body.
-async fn fetch_page(
-    client: &reqwest::Client,
-    endpoint: &Url,
-    api_key: Option<&str>,
-    last_id: &str,
-) -> anyhow::Result<PageResponse> {
-    let body = serde_json::json!({
-        "query": PAGINATED_QUERY,
-        "variables": {
-            "lastId": last_id,
-        },
-    });
-
-    let mut builder = client.post(endpoint.as_str()).json(&body);
-    if let Some(key) = api_key {
-        builder = builder.bearer_auth(key);
-    }
-    let response = builder.send().await.map_err(|err| {
-        anyhow::anyhow!(
-            "failed to query entity counts page: {}",
-            crate::log_text::with_causes(&err.without_url())
-        )
-    })?;
-    let status = response.status();
-    if !status.is_success() {
-        anyhow::bail!("entity counts page request failed: HTTP {status}");
-    }
-    response.json().await.map_err(|err| {
-        anyhow::anyhow!(
-            "failed to decode entity counts page: {}",
-            crate::log_text::with_causes(&err.without_url())
-        )
-    })
 }
 
 /// Parse a single entity entry into a cache key-value pair.
@@ -305,12 +254,6 @@ const PAGINATED_QUERY: &str = r#"
 "#;
 
 #[derive(Debug, serde::Deserialize)]
-struct PageResponse {
-    data: Option<PageData>,
-    errors: Option<Vec<serde_json::Value>>,
-}
-
-#[derive(Debug, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct PageData {
     indexer_deployment_latests: Vec<LatestEntity>,
@@ -325,6 +268,12 @@ struct LatestEntity {
     entities: String,
     block_number: String,
     block_timestamp: String,
+}
+
+impl subgraph::Entity for LatestEntity {
+    fn id(&self) -> &str {
+        &self.id
+    }
 }
 
 #[cfg(test)]
@@ -439,7 +388,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_fetch_page_names_the_http_status_of_a_refused_request() {
+    async fn test_fetch_names_the_http_status_of_a_refused_request() {
         let server = wiremock::MockServer::start().await;
         wiremock::Mock::given(wiremock::matchers::method("POST"))
             .respond_with(wiremock::ResponseTemplate::new(429).set_body_string("Too many requests"))
@@ -447,7 +396,7 @@ mod tests {
             .await;
         let endpoint: Url = server.uri().parse().unwrap();
 
-        let err = fetch_page(&reqwest::Client::new(), &endpoint, None, "")
+        let err = fetch_all_entity_counts(&endpoint, None)
             .await
             .expect_err("a 429 must fail the fetch")
             .to_string();
@@ -456,10 +405,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_fetch_page_leaves_the_url_out_of_a_connection_error() {
+    async fn test_fetch_leaves_the_url_out_of_a_connection_error() {
         let endpoint = crate::test_support::refused_url_with_key("secret-key");
 
-        let err = fetch_page(&reqwest::Client::new(), &endpoint, None, "")
+        let err = fetch_all_entity_counts(&endpoint, None)
             .await
             .expect_err("a refused connection must fail the fetch")
             .to_string();
@@ -467,8 +416,16 @@ mod tests {
         assert!(!err.contains("secret-key"), "unexpected error: {err}");
     }
 
+    #[test]
+    fn test_the_query_asks_for_a_full_page() {
+        assert!(
+            PAGINATED_QUERY.contains(&format!("first: {PAGE_SIZE}\n")),
+            "{PAGINATED_QUERY}"
+        );
+    }
+
     #[tokio::test]
-    async fn test_fetch_page_sends_the_api_key_as_a_bearer_token() {
+    async fn test_fetch_sends_the_api_key_as_a_bearer_token() {
         let server = wiremock::MockServer::start().await;
         wiremock::Mock::given(wiremock::matchers::method("POST"))
             .and(wiremock::matchers::header(
@@ -485,11 +442,11 @@ mod tests {
             .await;
         let endpoint: Url = server.uri().parse().unwrap();
 
-        let page = fetch_page(&reqwest::Client::new(), &endpoint, Some("test-key"), "")
+        let counts = fetch_all_entity_counts(&endpoint, Some(&Hidden("test-key".to_owned())))
             .await
             .expect("a request carrying the key is answered");
 
-        assert!(page.data.is_some());
+        assert!(counts.is_empty());
     }
 
     /// A subgraph whose first page is full, so the refresh asks for a second, answered by `second`.
@@ -580,6 +537,57 @@ mod tests {
         refresh_cache(&cache, &server.uri().parse().unwrap(), None).await;
 
         assert_eq!(cache.read().await.len(), 1001);
+    }
+
+    /// The error fetching the entity counts gives when the subgraph answers with `answer`.
+    async fn error_fetching(answer: wiremock::ResponseTemplate) -> String {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .respond_with(answer)
+            .mount(&server)
+            .await;
+        let endpoint: Url = server.uri().parse().unwrap();
+        fetch_all_entity_counts(&endpoint, None)
+            .await
+            .expect_err("the fetch fails")
+            .to_string()
+    }
+
+    #[tokio::test]
+    async fn test_each_failed_fetch_says_what_failed() {
+        //* Given
+        let refused = wiremock::ResponseTemplate::new(429);
+        let errors = wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "errors": [{ "message": "indexing error" }]
+        }));
+        let unreadable = wiremock::ResponseTemplate::new(200).set_body_string("not json");
+        let unreachable = crate::test_support::refused_url_with_key("secret-key");
+
+        //* When
+        let unreachable = fetch_all_entity_counts(&unreachable, None)
+            .await
+            .expect_err("the fetch fails")
+            .to_string();
+
+        //* Then
+        assert_eq!(
+            error_fetching(refused).await,
+            "entity counts page request failed: HTTP 429 Too Many Requests"
+        );
+        assert_eq!(
+            error_fetching(errors).await,
+            r#"entity counts page came back with no data, errors: [Object {"message": String("indexing error")}]"#
+        );
+        let unreadable = error_fetching(unreadable).await;
+        assert!(
+            unreadable
+                .starts_with("failed to decode entity counts page: error decoding response body"),
+            "{unreadable}"
+        );
+        assert!(
+            unreachable.starts_with("failed to query entity counts page: error sending request"),
+            "{unreachable}"
+        );
     }
 
     #[tokio::test]
