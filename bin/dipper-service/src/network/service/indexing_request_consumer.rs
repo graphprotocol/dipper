@@ -35,6 +35,7 @@ use crate::{
     registry::IndexingRequestRegistry,
     request_chain_check::{ChainCheckError, RequestChainCheck},
     set_indexing_target::{ApplyError, SetIndexingTarget, apply_set_indexing_target, check_chain},
+    stop_handle::StopHandle,
     worker::service::{JobPriority, WorkerQueue},
 };
 
@@ -108,24 +109,6 @@ const DROPPED_EVENT: &str = "studio_request_dropped";
 
 /// The `event` tag of the alert for a consumer that could not connect when dipper started.
 const NOT_CONNECTED_EVENT: &str = "studio_request_consumer_not_connected";
-
-/// Handle for controlling the indexing request consumer lifecycle
-#[derive(Clone)]
-pub struct Handle {
-    tx_stop: mpsc::Sender<()>,
-}
-
-impl Handle {
-    /// Stop the consumer gracefully
-    pub async fn stop(&self) {
-        if self.tx_stop.is_closed() {
-            return;
-        }
-
-        let _ = self.tx_stop.send(()).await;
-        self.tx_stop.closed().await;
-    }
-}
 
 /// Registry for persisting per-partition consumer progress.
 #[async_trait]
@@ -293,13 +276,13 @@ pub struct Ctx<R, W> {
 /// Create a new indexing request consumer service: a control handle plus a
 /// future to spawn that reads Studio's propose events from Kafka, applies each
 /// as a set-indexing-target change, and records its progress per partition.
-pub fn new<R, W>(ctx: Ctx<R, W>) -> (Handle, impl Future<Output = anyhow::Result<()>>)
+pub fn new<R, W>(ctx: Ctx<R, W>) -> (StopHandle, impl Future<Output = anyhow::Result<()>>)
 where
     R: IndexingRequestRegistry + KafkaConsumerOffsetRegistry + ConsumerLock,
     R: SetAsideRequestRegistry + Clone + Send + Sync + 'static,
     W: WorkerQueue + Clone + Send + Sync + 'static,
 {
-    let (tx_stop, rx_stop) = mpsc::channel(1);
+    let (stop_handle, rx_stop) = StopHandle::new();
     let kafka = ctx.config.kafka.clone();
     // `connect` enforces its own deadline, so each attempt allows a little longer and that
     // deadline's error is the one logged.
@@ -310,7 +293,7 @@ where
     };
     let service = serve(ctx, rx_stop, connect_timeout, connect);
 
-    (Handle { tx_stop }, service)
+    (stop_handle, service)
 }
 
 /// The consumer service over any way of connecting, each attempt bounded by `connect_timeout`:
@@ -1610,21 +1593,18 @@ fn parse_eip155_caip2(value: &str) -> Option<ChainId> {
 
 #[cfg(test)]
 mod tests {
-    use dipper_core::ids::{IndexingAgreementId, IndexingRequestId};
+    use dipper_core::ids::IndexingRequestId;
     use thegraph_core::{DeploymentId, deployment_id};
-    use url::Url;
 
     use super::{
         set_aside::{SET_ASIDE_EVENT, STILL_WAITING_EVENT, retry_wait},
         *,
     };
     use crate::{
-        registry::{
-            IndexingRequest as IndexingRequestRecord, Result as RegistryResult, SetTargetOutcome,
-        },
+        registry::{Result as RegistryResult, SetTargetOutcome, StubIndexingRequestRegistry},
         request_chain_check::SkipChainCheck,
         test_support::{CapturedEvent, CapturingEventsProducer, RefusingChainCheck, logged},
-        worker::queue::JobId,
+        worker::{queue::JobId, service::StubWorkerQueue},
     };
 
     /// The protocol (signer) chain id, distinct from the indexed chain below
@@ -1984,7 +1964,7 @@ mod tests {
     }
 
     #[async_trait]
-    impl IndexingRequestRegistry for MockRegistry {
+    impl StubIndexingRequestRegistry for MockRegistry {
         async fn set_indexing_target_candidates(
             &self,
             requested_by: Address,
@@ -2009,45 +1989,6 @@ mod tests {
                 Some(outcome) => Ok(outcome),
                 None => Err(crate::registry::Error::NoRecordsUpdated),
             }
-        }
-
-        async fn get_indexing_requests_page(
-            &self,
-            _after: Option<IndexingRequestId>,
-            _status: Option<crate::registry::IndexingRequestStatus>,
-            _limit: u32,
-        ) -> RegistryResult<crate::registry::RequestsPage> {
-            unimplemented!()
-        }
-
-        async fn get_indexing_request_by_id(
-            &self,
-            _id: &IndexingRequestId,
-        ) -> RegistryResult<Option<IndexingRequestRecord>> {
-            unimplemented!()
-        }
-
-        async fn get_indexing_requests_by_deployment_id(
-            &self,
-            _deployment_id: &DeploymentId,
-        ) -> RegistryResult<Vec<IndexingRequestRecord>> {
-            unimplemented!()
-        }
-
-        async fn get_open_indexing_requests_for_reassessment(
-            &self,
-            _min_age_seconds: i64,
-            _batch_size: i64,
-        ) -> RegistryResult<Vec<IndexingRequestRecord>> {
-            unimplemented!()
-        }
-
-        async fn get_short_requests_on_deployments_with_ended_agreements(
-            &self,
-            _since_seconds: i64,
-            _batch_size: i64,
-        ) -> RegistryResult<Vec<IndexingRequestRecord>> {
-            unimplemented!()
         }
     }
 
@@ -2370,19 +2311,7 @@ mod tests {
     }
 
     #[async_trait]
-    impl WorkerQueue for MockWorker {
-        async fn send_indexing_agreement_proposal(
-            &self,
-            _candidate_url: Url,
-            _agreement_id: IndexingAgreementId,
-            _indexing_request_id: IndexingRequestId,
-            _deployment_id: DeploymentId,
-            _deployment_chain_id: ChainId,
-            _priority: crate::worker::queue::JobPriority,
-        ) -> anyhow::Result<JobId> {
-            unimplemented!()
-        }
-
+    impl StubWorkerQueue for MockWorker {
         async fn reassess_indexing_request(
             &self,
             indexing_request_id: IndexingRequestId,
@@ -2405,27 +2334,6 @@ mod tests {
                 num_candidates,
             ));
             Ok(JobId::default())
-        }
-
-        async fn cancel_rejected_agreement_on_chain(
-            &self,
-            _agreement_id: IndexingAgreementId,
-            _accept: Option<crate::worker::service::ChainAccept>,
-            _priority: crate::worker::queue::JobPriority,
-        ) -> anyhow::Result<JobId> {
-            unimplemented!()
-        }
-
-        async fn submit_offer(
-            &self,
-            _agreement_id: IndexingAgreementId,
-            _indexing_request_id: IndexingRequestId,
-            _indexer_url: Url,
-            _deployment_id: DeploymentId,
-            _deployment_chain_id: ChainId,
-            _priority: crate::worker::queue::JobPriority,
-        ) -> anyhow::Result<JobId> {
-            unimplemented!()
         }
     }
 

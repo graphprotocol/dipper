@@ -2,12 +2,12 @@ use std::{future::Future, net::SocketAddr};
 
 use dipper_core::state::FromState;
 use jsonrpsee::server::{Server, ServerConfig};
-use tokio::sync::mpsc;
 
 use super::handlers::{IndexingAgreementsCtx, IndexingRequestsCtx, rpc_handlers};
 use crate::{
     network::service::indexing_request_consumer::SetAsideRequestRemoval,
     registry::{AgreementRegistry, IndexingRequestRegistry, RequestOrderRegistry},
+    stop_handle::StopHandle,
     worker::service::WorkerQueue,
 };
 
@@ -17,31 +17,8 @@ pub struct Config {
     pub listen_addr: SocketAddr,
 }
 
-/// The RPC server service handle.
-///
-/// If all handles are dropped, the RPC server will be stopped.
-#[derive(Clone)]
-pub struct Handle {
-    /// A channel to stop the RPC server
-    tx_stop: mpsc::Sender<()>,
-}
-
-impl Handle {
-    /// Stop the RPC server
-    pub async fn stop(self) {
-        if self.tx_stop.is_closed() {
-            return;
-        }
-
-        let _ = self.tx_stop.send(()).await;
-
-        // Wait for the channel to close
-        self.tx_stop.closed().await;
-    }
-}
-
-/// Create a new gateway operator API server.
-pub fn new<S, R, W>(conf: Config, ctx: S) -> (Handle, impl Future<Output = anyhow::Result<()>>)
+/// Create a new gateway operator API server. Dropping every copy of its handle stops it too.
+pub fn new<S, R, W>(conf: Config, ctx: S) -> (StopHandle, impl Future<Output = anyhow::Result<()>>)
 where
     R: IndexingRequestRegistry
         + RequestOrderRegistry
@@ -55,7 +32,7 @@ where
     IndexingRequestsCtx<R, W>: FromState<S>,
     IndexingAgreementsCtx<R>: FromState<S>,
 {
-    let (tx_stop, mut rx_stop) = mpsc::channel(1);
+    let (stop_handle, mut rx_stop) = StopHandle::new();
 
     let fut = async move {
         tracing::info!(listen_addr=%conf.listen_addr, "Starting gateway operator API server");
@@ -91,5 +68,5 @@ where
         Ok(())
     };
 
-    (Handle { tx_stop }, fut)
+    (stop_handle, fut)
 }

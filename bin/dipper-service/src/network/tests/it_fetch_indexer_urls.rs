@@ -11,7 +11,11 @@ use wiremock::{
     matchers::{body_string_contains, header, method},
 };
 
-use crate::network::service::indexer_urls::{Ctx, Handle, Snapshot, fetch_snapshot, new};
+use crate::{
+    network::service::indexer_urls::{Ctx, Handle, Snapshot, fetch_snapshot, new},
+    stop_handle::Stop,
+    subgraph,
+};
 
 const ZERO_CURSOR: &str = "0x0000000000000000000000000000000000000000";
 
@@ -61,11 +65,12 @@ async fn fetch_paginates_past_a_full_page_and_skips_invalid_entries() {
         .await;
 
     //* When
-    let client = reqwest::Client::new();
-    let endpoint = server.uri().parse().unwrap();
-    let snapshot = fetch_snapshot(&client, &endpoint, Some("it-test-key"))
-        .await
-        .expect("fetch should succeed");
+    let client = subgraph::Client::new(
+        reqwest::Client::new(),
+        server.uri().parse().unwrap(),
+        Some(dipper_core::config::Hidden("it-test-key".to_owned())),
+    );
+    let snapshot = fetch_snapshot(&client).await.expect("fetch should succeed");
 
     //* Then
     // 1,000 from page 1 plus the single valid entry from page 2.
@@ -93,11 +98,8 @@ async fn fetch_without_api_key_sends_no_authorization_header() {
         .await;
 
     //* When
-    let client = reqwest::Client::new();
-    let endpoint = server.uri().parse().unwrap();
-    let snapshot = fetch_snapshot(&client, &endpoint, None)
-        .await
-        .expect("fetch should succeed");
+    let client = subgraph::Client::new(reqwest::Client::new(), server.uri().parse().unwrap(), None);
+    let snapshot = fetch_snapshot(&client).await.expect("fetch should succeed");
 
     //* Then
     assert_eq!(snapshot.len(), 1);
@@ -122,9 +124,8 @@ async fn fetch_surfaces_graphql_errors() {
         .await;
 
     //* When
-    let client = reqwest::Client::new();
-    let endpoint = server.uri().parse().unwrap();
-    let result = fetch_snapshot(&client, &endpoint, None).await;
+    let client = subgraph::Client::new(reqwest::Client::new(), server.uri().parse().unwrap(), None);
+    let result = fetch_snapshot(&client).await;
 
     //* Then
     let err = result.expect_err("fetch should fail").to_string();
@@ -142,9 +143,8 @@ async fn fetch_names_the_http_status_of_a_refused_request() {
         .await;
 
     //* When
-    let client = reqwest::Client::new();
-    let endpoint = server.uri().parse().unwrap();
-    let result = fetch_snapshot(&client, &endpoint, None).await;
+    let client = subgraph::Client::new(reqwest::Client::new(), server.uri().parse().unwrap(), None);
+    let result = fetch_snapshot(&client).await;
 
     //* Then
     let err = result.expect_err("fetch should fail").to_string();
@@ -157,7 +157,8 @@ async fn fetch_leaves_the_url_out_of_a_connection_error() {
     let endpoint = crate::test_support::refused_url_with_key("secret-key");
 
     //* When
-    let result = fetch_snapshot(&reqwest::Client::new(), &endpoint, None).await;
+    let client = subgraph::Client::new(reqwest::Client::new(), endpoint, None);
+    let result = fetch_snapshot(&client).await;
 
     //* Then
     let err = result.expect_err("fetch should fail").to_string();
