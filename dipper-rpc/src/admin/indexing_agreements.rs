@@ -1,4 +1,7 @@
-use dipper_core::ids::{IndexingAgreementId, IndexingRequestId};
+use dipper_core::{
+    ids::{IndexingAgreementId, IndexingRequestId},
+    status::agreement as name,
+};
 use jsonrpsee::{client_transport::ws::Url, core::RpcResult, proc_macros::rpc};
 use serde::Serializer;
 use serde_with::serde_as;
@@ -134,16 +137,16 @@ impl serde::Serialize for Status {
         S: Serializer,
     {
         let status = match self {
-            Status::Created => "CREATED",
-            Status::Unresponsive => "UNRESPONSIVE",
-            Status::CanceledByRequester => "CANCELED_BY_REQUESTER",
-            Status::CanceledByIndexer => "CANCELED_BY_INDEXER",
-            Status::Expired => "EXPIRED",
-            Status::AcceptedOnChain => "ACCEPTED_ON_CHAIN",
-            Status::Rejected => "REJECTED",
-            Status::AbandonedByIndexer => "ABANDONED_BY_INDEXER",
-            Status::Cancelling => "CANCELLING",
-            Status::Unknown => "UNKNOWN",
+            Status::Created => name::CREATED,
+            Status::Unresponsive => name::UNRESPONSIVE,
+            Status::CanceledByRequester => name::CANCELED_BY_REQUESTER,
+            Status::CanceledByIndexer => name::CANCELED_BY_INDEXER,
+            Status::Expired => name::EXPIRED,
+            Status::AcceptedOnChain => name::ACCEPTED_ON_CHAIN,
+            Status::Rejected => name::REJECTED,
+            Status::AbandonedByIndexer => name::ABANDONED_BY_INDEXER,
+            Status::Cancelling => name::CANCELLING,
+            Status::Unknown => name::UNKNOWN,
         };
         serializer.serialize_str(status)
     }
@@ -156,17 +159,49 @@ impl<'de> serde::Deserialize<'de> for Status {
     {
         let status = String::deserialize(deserializer)?;
         let status = match status.to_uppercase().as_str() {
-            "CREATED" => Status::Created,
-            "UNRESPONSIVE" => Status::Unresponsive,
-            "CANCELED_BY_REQUESTER" => Status::CanceledByRequester,
-            "CANCELED_BY_INDEXER" => Status::CanceledByIndexer,
-            "EXPIRED" => Status::Expired,
-            "ACCEPTED_ON_CHAIN" => Status::AcceptedOnChain,
-            "REJECTED" => Status::Rejected,
-            "ABANDONED_BY_INDEXER" => Status::AbandonedByIndexer,
-            "CANCELLING" => Status::Cancelling,
+            name::CREATED => Status::Created,
+            name::UNRESPONSIVE => Status::Unresponsive,
+            name::CANCELED_BY_REQUESTER => Status::CanceledByRequester,
+            name::CANCELED_BY_INDEXER => Status::CanceledByIndexer,
+            name::EXPIRED => Status::Expired,
+            name::ACCEPTED_ON_CHAIN => Status::AcceptedOnChain,
+            name::REJECTED => Status::Rejected,
+            name::ABANDONED_BY_INDEXER => Status::AbandonedByIndexer,
+            name::CANCELLING => Status::Cancelling,
             _ => Status::Unknown,
         };
         Ok(status)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Status;
+
+    /// The JSON the admin API sends for each status, and reads back in any case.
+    #[test]
+    fn each_status_is_sent_and_read_by_its_name() {
+        let statuses = [
+            (Status::Created, "CREATED"),
+            (Status::Unresponsive, "UNRESPONSIVE"),
+            (Status::CanceledByRequester, "CANCELED_BY_REQUESTER"),
+            (Status::CanceledByIndexer, "CANCELED_BY_INDEXER"),
+            (Status::Expired, "EXPIRED"),
+            (Status::AcceptedOnChain, "ACCEPTED_ON_CHAIN"),
+            (Status::Rejected, "REJECTED"),
+            (Status::AbandonedByIndexer, "ABANDONED_BY_INDEXER"),
+            (Status::Cancelling, "CANCELLING"),
+            (Status::Unknown, "UNKNOWN"),
+        ];
+
+        for (status, name) in statuses {
+            let json = format!("\"{name}\"");
+            assert_eq!(serde_json::to_string(&status).unwrap(), json);
+            assert_eq!(serde_json::from_str::<Status>(&json).unwrap(), status);
+            let lower = json.to_lowercase();
+            assert_eq!(serde_json::from_str::<Status>(&lower).unwrap(), status);
+        }
+        let other = serde_json::from_str::<Status>(r#""PENDING""#).unwrap();
+        assert_eq!(other, Status::Unknown);
     }
 }

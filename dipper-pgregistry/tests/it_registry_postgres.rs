@@ -8,8 +8,9 @@ use std::{
 use dipper_core::ids::{IndexingAgreementId, IndexingRequestId};
 use dipper_pgregistry::{
     CancelKind, EndCorrection, Error, IndexingAgreementStatus, IndexingAgreementTerms,
-    IndexingRequestStatus, NewAgreementParams, PgRegistry, ReconciliationAudit, ReconciliationItem,
-    RecordedEnd, SetAsideChange, SetAsideRequest, WithheldIndexers, writer_fence,
+    IndexingRequestStatus, NewAgreementParams, PgRegistry, Reconciliation, ReconciliationAudit,
+    ReconciliationItem, RecordedEnd, SetAsideChange, SetAsideRequest, WithheldIndexers,
+    writer_fence,
 };
 use fake::{Fake, Faker};
 use pgtemp::{PgTempDB, PgTempDBBuilder};
@@ -1217,12 +1218,22 @@ async fn mark_indexing_agreement_as_rejected_fails_if_not_created() {
 
     //* When
     let result = registry
-        .mark_indexing_agreement_as_rejected(&agreement_id, None)
+        .mark_indexing_agreement_as_rejected(&agreement_id, Some("OTHER"))
         .await;
 
     //* Then
     let err = result.expect_err("Should fail for non-Created agreement");
     assert!(matches!(err, Error::NoRecordsUpdated));
+    let agreement = registry
+        .get_indexing_agreement_by_id(&agreement_id)
+        .await
+        .expect("Failed to get agreement")
+        .expect("Agreement not found");
+    assert_eq!(agreement.status, IndexingAgreementStatus::AcceptedOnChain);
+    assert_eq!(
+        agreement.rejection_reason, None,
+        "A refused row must not take the reason"
+    );
 }
 
 #[tokio::test]
@@ -1971,6 +1982,78 @@ async fn mark_indexing_agreement_as_expired_fails_if_not_found() {
     //* Then
     let err = result.expect_err("Should fail for non-existent agreement");
     assert!(matches!(err, Error::NoRecordsUpdated));
+}
+
+#[tokio::test]
+async fn mark_indexing_agreement_as_unresponsive_transitions_created_to_unresponsive() {
+    //* Given
+    let (db, _temp_db) = temp_registry_db().await;
+    run_fixture(
+        &db,
+        include_str!("fixtures/0003_multi_indexer_agreements.sql"),
+    )
+    .await
+    .expect("Failed to run fixture");
+    let registry = PgRegistry::new(db);
+
+    // Agreement in Created status
+    let agreement_id =
+        IndexingAgreementId::from_bytes([0xaa, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]);
+
+    //* When
+    let result = registry
+        .mark_indexing_agreement_as_unresponsive(&agreement_id)
+        .await;
+
+    //* Then
+    result.expect("Should successfully mark as unresponsive");
+
+    let agreement = registry
+        .get_indexing_agreement_by_id(&agreement_id)
+        .await
+        .expect("Failed to get agreement")
+        .expect("Agreement not found");
+    assert_eq!(
+        agreement.status,
+        IndexingAgreementStatus::Unresponsive,
+        "Status should be Unresponsive"
+    );
+}
+
+#[tokio::test]
+async fn mark_indexing_agreement_as_unresponsive_fails_if_not_created() {
+    //* Given
+    let (db, _temp_db) = temp_registry_db().await;
+    run_fixture(
+        &db,
+        include_str!("fixtures/0003_multi_indexer_agreements.sql"),
+    )
+    .await
+    .expect("Failed to run fixture");
+    let registry = PgRegistry::new(db);
+
+    // Agreement in AcceptedOnChain status (not Created)
+    let agreement_id =
+        IndexingAgreementId::from_bytes([0xaa, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2]);
+
+    //* When
+    let result = registry
+        .mark_indexing_agreement_as_unresponsive(&agreement_id)
+        .await;
+
+    //* Then
+    let err = result.expect_err("Should fail for non-Created agreement");
+    assert!(matches!(err, Error::NoRecordsUpdated));
+    let agreement = registry
+        .get_indexing_agreement_by_id(&agreement_id)
+        .await
+        .expect("Failed to get agreement")
+        .expect("Agreement not found");
+    assert_eq!(
+        agreement.status,
+        IndexingAgreementStatus::AcceptedOnChain,
+        "A refused row keeps its status"
+    );
 }
 
 // =============================================================================
@@ -3157,8 +3240,7 @@ async fn an_abandoned_agreement_the_listener_sees_cancelled_in_a_batch_ends_aban
     let (_, status) = abandon_then_end(async |registry, id| {
         let items = [ReconciliationItem {
             agreement_id: *id,
-            apply_accept: false,
-            cancel: Some(CancelKind::ByRequester),
+            change: Reconciliation::Cancel(CancelKind::ByRequester),
             audit: ReconciliationAudit::default(),
         }];
         let outcomes = registry
@@ -3176,7 +3258,7 @@ async fn an_abandoned_agreement_the_listener_sees_cancelled_in_a_batch_ends_aban
 async fn an_abandoned_agreement_the_listener_sees_cancelled_ends_abandoned() {
     let (_, status) = abandon_then_end(async |registry, id| {
         let outcome = registry
-            .apply_reconciliation(id, false, Some(CancelKind::ByRequester))
+            .apply_reconciliation(id, Reconciliation::Cancel(CancelKind::ByRequester))
             .await
             .expect("reconciliation");
         assert!(outcome.did_cancel);
@@ -5121,29 +5203,25 @@ async fn apply_reconciliation_batch_handles_all_four_item_shapes() {
         // accept-only: Created -> AcceptedOnChain
         ReconciliationItem {
             agreement_id: accept_only_id,
-            apply_accept: true,
-            cancel: None,
+            change: Reconciliation::Accept,
             audit: ReconciliationAudit::default(),
         },
         // cancel-only by indexer: AcceptedOnChain -> CanceledByIndexer
         ReconciliationItem {
             agreement_id: cancel_by_indexer_id,
-            apply_accept: false,
-            cancel: Some(CancelKind::ByIndexer),
+            change: Reconciliation::Cancel(CancelKind::ByIndexer),
             audit: ReconciliationAudit::default(),
         },
         // paired accept+cancel-by-requester: Created -> AcceptedOnChain -> CanceledByRequester
         ReconciliationItem {
             agreement_id: paired_id,
-            apply_accept: true,
-            cancel: Some(CancelKind::ByRequester),
+            change: Reconciliation::AcceptThenCancel(CancelKind::ByRequester),
             audit: ReconciliationAudit::default(),
         },
         // accept-only recovery from Expired
         ReconciliationItem {
             agreement_id: recover_expired_id,
-            apply_accept: true,
-            cancel: None,
+            change: Reconciliation::Accept,
             audit: ReconciliationAudit::default(),
         },
     ];
@@ -5316,8 +5394,7 @@ async fn pending_emission_queries_cover_the_paired_accept_then_cancel() {
     // does from the observed snapshot.
     let items = vec![ReconciliationItem {
         agreement_id: paired_id,
-        apply_accept: true,
-        cancel: Some(CancelKind::ByRequester),
+        change: Reconciliation::AcceptThenCancel(CancelKind::ByRequester),
         audit: ReconciliationAudit {
             accepted_at: Some(1_700_000_001),
             accepted_tx: Some("0xacc".to_string()),
@@ -5407,8 +5484,7 @@ async fn apply_reconciliation_batch_no_op_cas_miss_present_with_default_outcome(
         IndexingAgreementId::from_bytes([0xaa, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 3]);
     let items = vec![ReconciliationItem {
         agreement_id: already_canceled_id,
-        apply_accept: false,
-        cancel: Some(CancelKind::ByIndexer),
+        change: Reconciliation::Cancel(CancelKind::ByIndexer),
         audit: ReconciliationAudit::default(),
     }];
 
@@ -5461,8 +5537,7 @@ async fn apply_reconciliation_batch_paired_rolls_back_on_unmatched_cancel() {
     // cancel and the rollback can't be reached from valid input: this asserts the success.
     let items = vec![ReconciliationItem {
         agreement_id: created_id,
-        apply_accept: true,
-        cancel: Some(CancelKind::ByIndexer),
+        change: Reconciliation::AcceptThenCancel(CancelKind::ByIndexer),
         audit: ReconciliationAudit::default(),
     }];
 
@@ -5588,7 +5663,7 @@ async fn count_created_agreements_by_indexer_counts_only_created() {
     .await;
 
     registry
-        .apply_reconciliation(&b1, true, None)
+        .apply_reconciliation(&b1, Reconciliation::Accept)
         .await
         .expect("flip b1 to AcceptedOnChain");
     registry
@@ -6377,7 +6452,7 @@ async fn an_abandoned_agreement_holds_its_slot_while_it_may_still_be_paid() {
             .await
             .expect("register agreement");
         registry
-            .apply_reconciliation(&id, true, None)
+            .apply_reconciliation(&id, Reconciliation::Accept)
             .await
             .expect("accept");
         ids.push(id);
@@ -6929,7 +7004,7 @@ async fn a_cancelling_agreement_stays_live_and_unannounced_until_it_ends() {
     );
 
     let outcome = registry
-        .apply_reconciliation(&by_indexer, false, Some(CancelKind::ByIndexer))
+        .apply_reconciliation(&by_indexer, Reconciliation::Cancel(CancelKind::ByIndexer))
         .await
         .expect("indexer's cancel read from the chain");
     assert!(outcome.did_cancel);
@@ -7163,7 +7238,7 @@ async fn an_estimated_end_gives_way_whole_to_the_chains() {
         .await
         .expect("estimated end");
     let marked = registry
-        .apply_reconciliation(&id, false, Some(CancelKind::ByIndexer))
+        .apply_reconciliation(&id, Reconciliation::Cancel(CancelKind::ByIndexer))
         .await
         .expect("mark ended by the indexer");
     assert!(marked.did_cancel);

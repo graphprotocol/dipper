@@ -4,10 +4,13 @@
 
 use std::time::Duration;
 
+use dipper_core::config::Hidden;
 use serde::Deserialize;
 use thegraph_core::alloy::primitives::{Address, B256, hex};
 use time::OffsetDateTime;
 use url::Url;
+
+use crate::subgraph;
 
 /// How long 1 read of the grant may take.
 const QUERY_TIMEOUT: Duration = Duration::from_secs(10);
@@ -53,7 +56,7 @@ impl KeyWait {
 /// the grant within `read_wait`.
 pub async fn read(
     endpoint: Option<&Url>,
-    api_key: Option<&str>,
+    api_key: Option<&Hidden<String>>,
     role: B256,
     signer: Address,
     wait: Duration,
@@ -77,7 +80,7 @@ pub async fn read(
 /// [`read`] from the subgraph at `endpoint`.
 async fn read_from(
     endpoint: &Url,
-    api_key: Option<&str>,
+    api_key: Option<&Hidden<String>>,
     role: B256,
     signer: Address,
     wait: Duration,
@@ -121,12 +124,6 @@ async fn read_from(
 }
 
 #[derive(Deserialize)]
-struct GrantResponse {
-    data: Option<GrantData>,
-    errors: Option<serde_json::Value>,
-}
-
-#[derive(Deserialize)]
 struct GrantData {
     #[serde(rename = "roleAssignment")]
     role_assignment: Option<RoleAssignment>,
@@ -144,13 +141,12 @@ struct RoleAssignment {
 /// the subgraph has yet to read is asked for again.
 async fn fetch_grant(
     endpoint: &Url,
-    api_key: Option<&str>,
+    api_key: Option<&Hidden<String>>,
     role: B256,
     signer: Address,
     timeout: Duration,
 ) -> anyhow::Result<OffsetDateTime> {
     let id = format!("0x{}{}", hex::encode(role), hex::encode(signer));
-    let body = serde_json::json!({ "query": GRANT_QUERY, "variables": { "id": id } });
     // The address is left out of each error, since it may hold a secret.
     let failed = |what: &str, err: reqwest::Error| {
         anyhow::anyhow!(
@@ -158,26 +154,21 @@ async fn fetch_grant(
             crate::log_text::with_causes(&err.without_url())
         )
     };
-    let client = reqwest::Client::builder()
+    let http = reqwest::Client::builder()
         .timeout(timeout)
         .build()
         .map_err(|err| failed("failed to build the subgraph client", err))?;
-    let mut request = client.post(endpoint.as_str()).json(&body);
-    if let Some(key) = api_key {
-        request = request.bearer_auth(key);
-    }
-    let response = request
-        .send()
-        .await
-        .map_err(|err| failed("failed to query the role grant", err))?;
-    let status = response.status();
-    if !status.is_success() {
-        anyhow::bail!("role grant request failed: HTTP {status}");
-    }
-    let response: GrantResponse = response
-        .json()
-        .await
-        .map_err(|err| failed("failed to decode the role grant", err))?;
+    let response: subgraph::Response<GrantData, serde_json::Value> =
+        subgraph::Client::new(http, endpoint.clone(), api_key.cloned())
+            .query(GRANT_QUERY, &serde_json::json!({ "id": id }))
+            .await
+            .map_err(|err| match err {
+                subgraph::Error::Send(err) => failed("failed to query the role grant", err),
+                subgraph::Error::Status(status) => {
+                    anyhow::anyhow!("role grant request failed: HTTP {status}")
+                }
+                subgraph::Error::Decode(err) => failed("failed to decode the role grant", err),
+            })?;
     let Some(data) = response.data else {
         anyhow::bail!(
             "subgraph errors reading the role grant: {:?}",
@@ -270,7 +261,7 @@ mod tests {
         //* When
         let key_wait = read(
             Some(&endpoint),
-            Some("test-key"),
+            Some(&Hidden("test-key".to_owned())),
             ROLE,
             SIGNER,
             HOUR,
@@ -407,6 +398,57 @@ mod tests {
 
         //* Then
         assert_eq!(key_wait.remaining(startup()), Some(HOUR));
+    }
+
+    /// The error 1 read of the grant gives when the subgraph answers with `answer`.
+    async fn error_reading(answer: ResponseTemplate) -> String {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(answer)
+            .mount(&server)
+            .await;
+        let endpoint: Url = server.uri().parse().unwrap();
+        fetch_grant(&endpoint, None, ROLE, SIGNER, TEST_WAIT)
+            .await
+            .expect_err("the read fails")
+            .to_string()
+    }
+
+    #[tokio::test]
+    async fn each_failed_read_says_what_failed() {
+        //* Given
+        let failing = ResponseTemplate::new(500);
+        let errors = ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "errors": [{ "message": "indexing error" }]
+        }));
+        let unreadable = ResponseTemplate::new(200).set_body_string("not json");
+        let unreachable = crate::test_support::refused_url_with_key("secret-key");
+
+        //* When
+        let unreachable = fetch_grant(&unreachable, None, ROLE, SIGNER, TEST_WAIT)
+            .await
+            .expect_err("the read fails")
+            .to_string();
+
+        //* Then
+        assert_eq!(
+            error_reading(failing).await,
+            "role grant request failed: HTTP 500 Internal Server Error"
+        );
+        assert_eq!(
+            error_reading(errors).await,
+            r#"subgraph errors reading the role grant: Some(Array [Object {"message": String("indexing error")}])"#
+        );
+        let unreadable = error_reading(unreadable).await;
+        assert!(
+            unreadable.starts_with("failed to decode the role grant: error decoding response body"),
+            "{unreadable}"
+        );
+        assert!(
+            unreachable.starts_with("failed to query the role grant: error sending request"),
+            "{unreachable}"
+        );
+        assert!(!unreachable.contains("secret-key"), "{unreachable}");
     }
 
     #[tokio::test]

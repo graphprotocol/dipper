@@ -367,7 +367,7 @@ fn into_indexing_request_status(status: IndexingRequestRecordStatus) -> Indexing
 #[cfg(test)]
 mod tests {
     use async_trait::async_trait;
-    use dipper_core::ids::{IndexingAgreementId, IndexingRequestId};
+    use dipper_core::ids::IndexingRequestId;
     use dipper_rpc::admin::indexing_requests::SetIndexingTargetCandidates;
     use thegraph_core::{
         DeploymentId,
@@ -378,14 +378,15 @@ mod tests {
         deployment_id,
         signed_message::sign,
     };
-    use url::Url;
 
     use super::*;
     use crate::{
-        registry::{RequestsPage, Result as RegistryResult, SetTargetOutcome},
+        registry::{
+            RequestsPage, Result as RegistryResult, SetTargetOutcome, StubIndexingRequestRegistry,
+        },
         request_chain_check::{ChainCheckError, SkipChainCheck},
         test_support::{CapturedEvent, CapturingEventsProducer, RefusingChainCheck},
-        worker::queue::JobId,
+        worker::{queue::JobId, service::StubWorkerQueue},
     };
 
     #[test]
@@ -506,7 +507,7 @@ mod tests {
     }
 
     #[async_trait]
-    impl IndexingRequestRegistry for MockRegistry {
+    impl StubIndexingRequestRegistry for MockRegistry {
         async fn set_indexing_target_candidates(
             &self,
             _requested_by: Address,
@@ -532,35 +533,6 @@ mod tests {
                 .push((after, status, limit));
             Ok(self.page.clone())
         }
-
-        async fn get_indexing_request_by_id(
-            &self,
-            _id: &IndexingRequestId,
-        ) -> RegistryResult<Option<IndexingRequestRecord>> {
-            unimplemented!()
-        }
-
-        async fn get_indexing_requests_by_deployment_id(
-            &self,
-            _deployment_id: &DeploymentId,
-        ) -> RegistryResult<Vec<IndexingRequestRecord>> {
-            unimplemented!()
-        }
-
-        async fn get_open_indexing_requests_for_reassessment(
-            &self,
-            _min_age_seconds: i64,
-            _batch_size: i64,
-        ) -> RegistryResult<Vec<IndexingRequestRecord>> {
-            unimplemented!()
-        }
-        async fn get_short_requests_on_deployments_with_ended_agreements(
-            &self,
-            _since_seconds: i64,
-            _batch_size: i64,
-        ) -> crate::registry::Result<Vec<crate::registry::IndexingRequest>> {
-            unimplemented!()
-        }
     }
 
     /// A worker that accepts `reassess_indexing_request`, counts it and returns a default
@@ -571,19 +543,7 @@ mod tests {
     }
 
     #[async_trait]
-    impl WorkerQueue for MockWorker {
-        async fn send_indexing_agreement_proposal(
-            &self,
-            _candidate_url: Url,
-            _agreement_id: IndexingAgreementId,
-            _indexing_request_id: IndexingRequestId,
-            _deployment_id: DeploymentId,
-            _deployment_chain_id: ChainId,
-            _priority: crate::worker::queue::JobPriority,
-        ) -> anyhow::Result<JobId> {
-            unimplemented!()
-        }
-
+    impl StubWorkerQueue for MockWorker {
         async fn reassess_indexing_request(
             &self,
             _indexing_request_id: IndexingRequestId,
@@ -595,27 +555,6 @@ mod tests {
             self.reassessments
                 .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             Ok(JobId::default())
-        }
-
-        async fn cancel_rejected_agreement_on_chain(
-            &self,
-            _agreement_id: IndexingAgreementId,
-            _accept: Option<crate::worker::service::ChainAccept>,
-            _priority: crate::worker::queue::JobPriority,
-        ) -> anyhow::Result<JobId> {
-            unimplemented!()
-        }
-
-        async fn submit_offer(
-            &self,
-            _agreement_id: IndexingAgreementId,
-            _indexing_request_id: IndexingRequestId,
-            _indexer_url: Url,
-            _deployment_id: DeploymentId,
-            _deployment_chain_id: ChainId,
-            _priority: crate::worker::queue::JobPriority,
-        ) -> anyhow::Result<JobId> {
-            unimplemented!()
         }
     }
 

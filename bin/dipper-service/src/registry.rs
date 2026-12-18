@@ -4,6 +4,8 @@ mod agreement_stub;
 mod dips_info;
 mod indexer_denylist;
 mod indexing_request;
+#[cfg(test)]
+mod indexing_request_stub;
 mod pending_cancellation;
 mod result;
 mod set_aside_change;
@@ -22,13 +24,16 @@ use thegraph_core::{
 pub use self::agreement::{Indexer, PendingAcceptedEvent};
 #[cfg(test)]
 pub use self::agreement_stub::StubAgreementRegistry;
+#[cfg(test)]
+pub use self::indexing_request_stub::StubIndexingRequestRegistry;
 use self::result::Result as RegistryResult;
 pub use self::{
     agreement::{
         AgreementFeeRate, AgreementRegistry, AgreementsById, CancelKind, CancellingAgreement,
-        IndexingAgreement, NewAgreementParams, ReconciliationAudit, ReconciliationItem,
-        ReconciliationOutcome, Status as IndexingAgreementStatus, Terms as IndexingAgreementTerms,
-        TermsMetadata as IndexingAgreementTermsMetadata, WithheldIndexers,
+        IndexingAgreement, NewAgreementParams, Reconciliation, ReconciliationAudit,
+        ReconciliationItem, ReconciliationOutcome, Status as IndexingAgreementStatus,
+        Terms as IndexingAgreementTerms, TermsMetadata as IndexingAgreementTermsMetadata,
+        WithheldIndexers,
     },
     dips_info::{DipsInfoChecks, DipsInfoRegistry},
     indexer_denylist::IndexerDenylistRegistry,
@@ -40,21 +45,6 @@ pub use self::{
     result::{Error, Result},
     set_aside_change::{SetAsideChange, SetAsideChangeRegistry},
 };
-
-impl From<NewAgreementParams> for dipper_pgregistry::NewAgreementParams {
-    fn from(params: NewAgreementParams) -> Self {
-        Self {
-            agreement_id: params.agreement_id,
-            nonce_uuid: params.nonce_uuid,
-            request_id: params.request_id,
-            deployment_id: params.deployment_id,
-            indexer_id: params.indexer_id,
-            indexer_url: params.indexer_url,
-            terms: params.terms.into(),
-            terms_version_hash: params.terms_version_hash,
-        }
-    }
-}
 
 /// The number of agreements still accepted on the deployment, for a `terminated` event. Call it
 /// once the cancelled agreement's end is saved, so that agreement isn't counted. A registry error
@@ -489,7 +479,7 @@ impl AgreementRegistry for RegistryProvider {
         params: NewAgreementParams,
     ) -> RegistryResult<IndexingAgreementId> {
         self.inner
-            .register_new_indexing_agreement(params.into())
+            .register_new_indexing_agreement(params)
             .await
             .map_err(Into::into)
     }
@@ -500,7 +490,7 @@ impl AgreementRegistry for RegistryProvider {
         old_agreement_id: IndexingAgreementId,
     ) -> RegistryResult<IndexingAgreementId> {
         self.inner
-            .register_agreement_with_pending_cancellation(params.into(), old_agreement_id)
+            .register_agreement_with_pending_cancellation(params, old_agreement_id)
             .await
             .map_err(Into::into)
     }
@@ -610,21 +600,9 @@ impl AgreementRegistry for RegistryProvider {
     async fn apply_reconciliation(
         &self,
         id: &IndexingAgreementId,
-        apply_accept: bool,
-        cancel: Option<agreement::CancelKind>,
+        change: agreement::Reconciliation,
     ) -> RegistryResult<agreement::ReconciliationOutcome> {
-        let pg_cancel = cancel.map(|k| match k {
-            agreement::CancelKind::ByRequester => dipper_pgregistry::CancelKind::ByRequester,
-            agreement::CancelKind::ByIndexer => dipper_pgregistry::CancelKind::ByIndexer,
-        });
-        let outcome = self
-            .inner
-            .apply_reconciliation(id, apply_accept, pg_cancel)
-            .await?;
-        Ok(agreement::ReconciliationOutcome {
-            did_accept: outcome.did_accept,
-            did_cancel: outcome.did_cancel,
-        })
+        Ok(self.inner.apply_reconciliation(id, change).await?)
     }
 
     async fn apply_reconciliation_batch(
@@ -633,39 +611,7 @@ impl AgreementRegistry for RegistryProvider {
     ) -> RegistryResult<
         std::collections::HashMap<IndexingAgreementId, agreement::ReconciliationOutcome>,
     > {
-        let pg_items: Vec<dipper_pgregistry::ReconciliationItem> = items
-            .iter()
-            .map(|item| dipper_pgregistry::ReconciliationItem {
-                agreement_id: item.agreement_id,
-                apply_accept: item.apply_accept,
-                cancel: item.cancel.map(|k| match k {
-                    agreement::CancelKind::ByRequester => {
-                        dipper_pgregistry::CancelKind::ByRequester
-                    }
-                    agreement::CancelKind::ByIndexer => dipper_pgregistry::CancelKind::ByIndexer,
-                }),
-                audit: dipper_pgregistry::ReconciliationAudit {
-                    accepted_at: item.audit.accepted_at,
-                    accepted_tx: item.audit.accepted_tx.clone(),
-                    canceled_at: item.audit.canceled_at,
-                    canceled_by: item.audit.canceled_by.clone(),
-                    canceled_tx: item.audit.canceled_tx.clone(),
-                },
-            })
-            .collect();
-        let outcomes = self.inner.apply_reconciliation_batch(&pg_items).await?;
-        Ok(outcomes
-            .into_iter()
-            .map(|(id, o)| {
-                (
-                    id,
-                    agreement::ReconciliationOutcome {
-                        did_accept: o.did_accept,
-                        did_cancel: o.did_cancel,
-                    },
-                )
-            })
-            .collect())
+        Ok(self.inner.apply_reconciliation_batch(items).await?)
     }
 
     async fn get_agreements_pending_terminated_emission(
@@ -675,19 +621,7 @@ impl AgreementRegistry for RegistryProvider {
         Ok(self
             .inner
             .get_agreements_pending_terminated_emission(limit)
-            .await?
-            .into_iter()
-            .map(|p| agreement::PendingTerminatedEvent {
-                agreement_id: p.agreement_id,
-                indexer_id: p.indexer_id,
-                deployment_id: p.deployment_id,
-                protocol_network: p.protocol_network,
-                canceled_at: p.canceled_at,
-                canceled_by: p.canceled_by,
-                canceled_tx: p.canceled_tx,
-                updated_at: p.updated_at,
-            })
-            .collect())
+            .await?)
     }
 
     async fn mark_terminated_event_emitted(
@@ -707,19 +641,7 @@ impl AgreementRegistry for RegistryProvider {
         Ok(self
             .inner
             .get_agreements_pending_accepted_emission(limit)
-            .await?
-            .into_iter()
-            .map(|p| agreement::PendingAcceptedEvent {
-                agreement_id: p.agreement_id,
-                indexer_id: p.indexer_id,
-                deployment_id: p.deployment_id,
-                protocol_network: p.protocol_network,
-                accepted_at: p.accepted_at,
-                accepted_tx: p.accepted_tx,
-                ends_at: p.ends_at,
-                payer: p.payer,
-            })
-            .collect())
+            .await?)
     }
 
     async fn mark_accepted_event_emitted(
@@ -737,17 +659,7 @@ impl AgreementRegistry for RegistryProvider {
         Ok(self
             .inner
             .get_agreements_pending_expired_emission(limit)
-            .await?
-            .into_iter()
-            .map(|p| agreement::PendingExpiredEvent {
-                agreement_id: p.agreement_id,
-                indexer_id: p.indexer_id,
-                deployment_id: p.deployment_id,
-                protocol_network: p.protocol_network,
-                request_proposed_at: p.request_proposed_at,
-                request_expired_at: p.request_expired_at,
-            })
-            .collect())
+            .await?)
     }
 
     async fn mark_expired_event_emitted(
@@ -1083,28 +995,14 @@ impl PendingCancellationRegistry for RegistryProvider {
 #[async_trait]
 impl SetAsideChangeRegistry for RegistryProvider {
     async fn record_set_aside_changes(&self, changes: &[SetAsideChange]) -> RegistryResult<()> {
-        let pg_changes: Vec<dipper_pgregistry::SetAsideChange> = changes
-            .iter()
-            .map(|change| dipper_pgregistry::SetAsideChange {
-                agreement_id: change.agreement_id,
-                block: change.block,
-            })
-            .collect();
         self.inner
-            .record_set_aside_changes(&pg_changes)
+            .record_set_aside_changes(changes)
             .await
             .map_err(Into::into)
     }
 
     async fn get_set_aside_changes(&self) -> RegistryResult<Vec<SetAsideChange>> {
-        let rows = self.inner.get_set_aside_changes().await?;
-        Ok(rows
-            .into_iter()
-            .map(|row| SetAsideChange {
-                agreement_id: row.agreement_id,
-                block: row.block,
-            })
-            .collect())
+        Ok(self.inner.get_set_aside_changes().await?)
     }
 
     async fn delete_set_aside_changes(
