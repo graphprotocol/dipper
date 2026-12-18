@@ -117,6 +117,43 @@ pub enum CancelKind {
     ByIndexer,
 }
 
+/// The change the chain shows for 1 agreement, which `apply_reconciliation` applies.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Reconciliation {
+    /// `Created | Expired → AcceptedOnChain`.
+    Accept,
+    /// A cancel by the party `CancelKind` names.
+    Cancel(CancelKind),
+    /// An accept and its cancel seen in 1 snapshot. An accept that lands without its cancel is
+    /// rolled back.
+    AcceptThenCancel(CancelKind),
+}
+
+impl Reconciliation {
+    /// The change for an accept, a cancel or both, or `None` when there is neither.
+    pub fn new(accept: bool, cancel: Option<CancelKind>) -> Option<Self> {
+        match (accept, cancel) {
+            (true, None) => Some(Self::Accept),
+            (false, Some(kind)) => Some(Self::Cancel(kind)),
+            (true, Some(kind)) => Some(Self::AcceptThenCancel(kind)),
+            (false, None) => None,
+        }
+    }
+
+    /// Whether it moves the agreement to `AcceptedOnChain`.
+    pub fn accepts(self) -> bool {
+        matches!(self, Self::Accept | Self::AcceptThenCancel(_))
+    }
+
+    /// The cancel it records, if any.
+    pub fn cancel(self) -> Option<CancelKind> {
+        match self {
+            Self::Accept => None,
+            Self::Cancel(kind) | Self::AcceptThenCancel(kind) => Some(kind),
+        }
+    }
+}
+
 /// Outcome of an atomic `apply_reconciliation` call. The two booleans
 /// report which transitions actually affected a row, so the caller can
 /// gate post-commit side effects (e.g. running pending-cancellation
@@ -131,8 +168,7 @@ pub struct ReconciliationOutcome {
 #[derive(Debug, Clone)]
 pub struct ReconciliationItem {
     pub agreement_id: dipper_core::ids::IndexingAgreementId,
-    pub apply_accept: bool,
-    pub cancel: Option<CancelKind>,
+    pub change: Reconciliation,
     /// On-chain payload observed for this transition, persisted alongside the
     /// status change so a later emission sweep can rebuild the lifecycle event
     /// from the row alone. Only the fields relevant to the applied transition
@@ -393,6 +429,22 @@ const BUSY_BENCH: RefusalBench = RefusalBench {
     no_reason_ends: true,
     ladder_minutes: &BUSY_BENCH_MINUTES,
 };
+
+/// Statuses an accept seen on-chain moves to `AcceptedOnChain`. An offer marked `Expired` may
+/// have been accepted before a lagging listener saw it.
+const ACCEPT_FROM: &[IndexingAgreementStatus] = &[
+    IndexingAgreementStatus::Created,
+    IndexingAgreementStatus::Expired,
+];
+
+/// Statuses dipper marks `Cancelling` before sending an on-chain cancel: an agreement in any of
+/// them may be live on-chain.
+const CANCELLING_FROM: &[IndexingAgreementStatus] = &[
+    IndexingAgreementStatus::Created,
+    IndexingAgreementStatus::AcceptedOnChain,
+    IndexingAgreementStatus::Rejected,
+    IndexingAgreementStatus::Expired,
+];
 
 /// Statuses an on-chain cancel by dipper ends.
 const CANCEL_BY_REQUESTER_FROM: &[IndexingAgreementStatus] = &[
@@ -1270,27 +1322,12 @@ impl PgRegistry {
         &self,
         agreement_id: &IndexingAgreementId,
     ) -> Result<(), Error> {
-        let record: Option<(IndexingAgreementId,)> = sqlx::query_as(
-            r#"
-            UPDATE dipper_reg_indexing_agreements
-            SET
-                status = $1,
-                updated_at = timezone('UTC', now())
-            WHERE id = $2 AND status = $3
-            RETURNING id
-            "#,
+        self.set_status_from_without_transaction(
+            agreement_id,
+            IndexingAgreementStatus::Unresponsive,
+            &[IndexingAgreementStatus::Created],
         )
-        .bind(IndexingAgreementStatus::Unresponsive)
-        .bind(agreement_id)
-        .bind(IndexingAgreementStatus::Created)
-        .fetch_optional(&self.pool)
-        .await?;
-
-        if record.is_none() {
-            return Err(Error::NoRecordsUpdated);
-        }
-
-        Ok(())
+        .await
     }
 
     /// Record the hash of the latest `offer()` transaction, unless the agreement has ended. A
@@ -1360,12 +1397,7 @@ impl PgRegistry {
         self.set_status_from(
             agreement_id,
             IndexingAgreementStatus::Cancelling,
-            &[
-                IndexingAgreementStatus::Created,
-                IndexingAgreementStatus::AcceptedOnChain,
-                IndexingAgreementStatus::Rejected,
-                IndexingAgreementStatus::Expired,
-            ],
+            CANCELLING_FROM,
         )
         .await
     }
@@ -1543,6 +1575,30 @@ impl PgRegistry {
         }
     }
 
+    /// Like `set_status_from`, but as 1 statement outside a transaction, for marking an agreement
+    /// unresponsive or expired: these have always run that way, so a call dropped mid-statement may
+    /// still take effect.
+    async fn set_status_from_without_transaction(
+        &self,
+        agreement_id: &IndexingAgreementId,
+        new_status: IndexingAgreementStatus,
+        allowed_from: &[IndexingAgreementStatus],
+    ) -> Result<(), Error> {
+        let moved = batch_set_status(
+            &self.pool,
+            std::slice::from_ref(agreement_id),
+            "$1",
+            &[new_status],
+            allowed_from,
+        )
+        .await?;
+        if moved.is_empty() {
+            Err(Error::NoRecordsUpdated)
+        } else {
+            Ok(())
+        }
+    }
+
     /// Atomically apply a reconciliation-driven state transition (accept
     /// and/or cancel) in a single database transaction so the
     /// chain_listener's Accept-then-Cancel-in-one-snapshot path does not
@@ -1558,8 +1614,8 @@ impl PgRegistry {
     /// this tx but the paired cancel matched no row — committing then
     /// would leave the AcceptedOnChain write visible without its
     /// follow-up cancel, which the Accept-then-Cancel-in-one-snapshot
-    /// invariant forbids. When both writes find no matching row (caller
-    /// passed `apply_accept = false` and the cancel filter rejected, e.g.
+    /// invariant forbids. When no write finds a matching row (caller
+    /// passed a cancel alone and the cancel filter rejected it, e.g.
     /// the row is in a terminal-but-not-cancel state like `Unresponsive`
     /// that the chain_listener's Rust-side guard does not catch), commit
     /// the empty tx and return `Ok` with both flags false. The
@@ -1568,20 +1624,16 @@ impl PgRegistry {
     pub async fn apply_reconciliation(
         &self,
         agreement_id: &IndexingAgreementId,
-        apply_accept: bool,
-        cancel: Option<CancelKind>,
+        change: Reconciliation,
     ) -> Result<ReconciliationOutcome, Error> {
         let mut tx = self.pool.begin().await?;
 
-        let did_accept = if apply_accept {
+        let did_accept = if change.accepts() {
             update_status_from(
                 &mut tx,
                 agreement_id,
                 IndexingAgreementStatus::AcceptedOnChain,
-                &[
-                    IndexingAgreementStatus::Created,
-                    IndexingAgreementStatus::Expired,
-                ],
+                ACCEPT_FROM,
             )
             .await?
         } else {
@@ -1589,7 +1641,7 @@ impl PgRegistry {
         };
 
         let mut did_cancel = false;
-        if let Some(kind) = cancel {
+        if let Some(kind) = change.cancel() {
             did_cancel = apply_cancel(&mut tx, agreement_id, kind).await?;
             if did_accept && !did_cancel {
                 return Err(Error::NoRecordsUpdated);
@@ -1613,10 +1665,6 @@ impl PgRegistry {
     ///
     /// Caller contract: input ids must be unique. Duplicates would leave
     /// stale outcome flags from the first iteration; debug_asserted.
-    #[expect(
-        clippy::expect_used,
-        reason = "predates this lint; fix when next touched"
-    )]
     pub async fn apply_reconciliation_batch(
         &self,
         items: &[ReconciliationItem],
@@ -1642,34 +1690,31 @@ impl PgRegistry {
         }
 
         // Single-pass partition into the four item shapes.
-        let mut paired: Vec<&ReconciliationItem> = Vec::new();
+        let mut paired: Vec<(&ReconciliationItem, CancelKind)> = Vec::new();
         let mut accept_only: Vec<IndexingAgreementId> = Vec::new();
         let mut cancel_by_requester: Vec<IndexingAgreementId> = Vec::new();
         let mut cancel_by_indexer: Vec<IndexingAgreementId> = Vec::new();
         for item in items {
-            match (item.apply_accept, item.cancel) {
-                (true, Some(_)) => paired.push(item),
-                (true, None) => accept_only.push(item.agreement_id),
-                (false, Some(CancelKind::ByRequester)) => {
+            match item.change {
+                Reconciliation::AcceptThenCancel(kind) => paired.push((item, kind)),
+                Reconciliation::Accept => accept_only.push(item.agreement_id),
+                Reconciliation::Cancel(CancelKind::ByRequester) => {
                     cancel_by_requester.push(item.agreement_id)
                 }
-                (false, Some(CancelKind::ByIndexer)) => cancel_by_indexer.push(item.agreement_id),
-                (false, None) => {}
+                Reconciliation::Cancel(CancelKind::ByIndexer) => {
+                    cancel_by_indexer.push(item.agreement_id)
+                }
             }
         }
 
         let mut tx = self.pool.begin().await?;
 
-        for item in paired {
-            let cancel_kind = item.cancel.expect("paired implies Some");
+        for (item, cancel_kind) in paired {
             let did_accept = update_status_from(
                 &mut tx,
                 &item.agreement_id,
                 IndexingAgreementStatus::AcceptedOnChain,
-                &[
-                    IndexingAgreementStatus::Created,
-                    IndexingAgreementStatus::Expired,
-                ],
+                ACCEPT_FROM,
             )
             .await?;
             let did_cancel = apply_cancel(&mut tx, &item.agreement_id, cancel_kind).await?;
@@ -1689,10 +1734,7 @@ impl PgRegistry {
             &mut tx,
             &accept_only,
             IndexingAgreementStatus::AcceptedOnChain,
-            &[
-                IndexingAgreementStatus::Created,
-                IndexingAgreementStatus::Expired,
-            ],
+            ACCEPT_FROM,
         )
         .await?
         {
@@ -2170,27 +2212,12 @@ impl PgRegistry {
         &self,
         agreement_id: &IndexingAgreementId,
     ) -> Result<(), Error> {
-        let record: Option<(IndexingAgreementId,)> = sqlx::query_as(
-            r#"
-            UPDATE dipper_reg_indexing_agreements
-            SET
-                status = $1,
-                updated_at = timezone('UTC', now())
-            WHERE id = $2 AND status = $3
-            RETURNING id
-            "#,
+        self.set_status_from_without_transaction(
+            agreement_id,
+            IndexingAgreementStatus::Expired,
+            &[IndexingAgreementStatus::Created],
         )
-        .bind(IndexingAgreementStatus::Expired)
-        .bind(agreement_id)
-        .bind(IndexingAgreementStatus::Created)
-        .fetch_optional(&self.pool)
-        .await?;
-
-        if record.is_none() {
-            return Err(Error::NoRecordsUpdated);
-        }
-
-        Ok(())
+        .await
     }
 
     /// Mark an agreement as `Rejected` (indexer rejected the proposal off-chain).
@@ -3028,7 +3055,7 @@ async fn batch_update_status_from(
     new_status: IndexingAgreementStatus,
     allowed_from: &[IndexingAgreementStatus],
 ) -> Result<Vec<IndexingAgreementId>, Error> {
-    batch_set_status(tx, agreement_ids, "$1", &[new_status], allowed_from).await
+    batch_set_status(&mut **tx, agreement_ids, "$1", &[new_status], allowed_from).await
 }
 
 /// Record a cancel by `kind`, seen on the chain, in 1 row; true if it ended the row.
@@ -3056,7 +3083,14 @@ async fn batch_apply_cancel(
                 IndexingAgreementStatus::CanceledByRequester,
             ];
             let status = "CASE WHEN abandoned THEN $1 ELSE $2 END";
-            batch_set_status(tx, agreement_ids, status, &ended, CANCEL_BY_REQUESTER_FROM).await
+            batch_set_status(
+                &mut **tx,
+                agreement_ids,
+                status,
+                &ended,
+                CANCEL_BY_REQUESTER_FROM,
+            )
+            .await
         }
         CancelKind::ByIndexer => {
             let ended = IndexingAgreementStatus::CanceledByIndexer;
@@ -3066,9 +3100,10 @@ async fn batch_apply_cancel(
 }
 
 /// Set the status of the rows in `agreement_ids` whose status is in `allowed_from` to
-/// `status_sql`, which reads `new_statuses` as `$1`, `$2` and so on, returning their ids.
-async fn batch_set_status(
-    tx: &mut sqlx::Transaction<'_, Postgres>,
+/// `status_sql`, which reads `new_statuses` as `$1`, `$2` and so on, returning their ids. Runs
+/// through `executor`, which may be the pool or an open transaction.
+async fn batch_set_status<'e>(
+    executor: impl sqlx::PgExecutor<'e>,
     agreement_ids: &[IndexingAgreementId],
     status_sql: &str,
     new_statuses: &[IndexingAgreementStatus],
@@ -3101,7 +3136,7 @@ async fn batch_set_status(
     for status in allowed_from {
         query = query.bind(*status);
     }
-    let rows: Vec<(IndexingAgreementId,)> = query.fetch_all(&mut **tx).await?;
+    let rows: Vec<(IndexingAgreementId,)> = query.fetch_all(executor).await?;
     Ok(rows.into_iter().map(|(id,)| id).collect())
 }
 
@@ -3309,6 +3344,30 @@ mod tests {
                     canceled_tx: Some("0xend".to_owned()),
                 },
             })
+        );
+    }
+
+    /// Whether the chain listener saw an accept, and which cancel, go into 1 change and come back
+    /// out as they went in. With neither there is no change to apply.
+    #[test]
+    fn a_reconciliation_keeps_the_accept_and_cancel_it_was_built_from() {
+        for accept in [false, true] {
+            for cancel in [
+                None,
+                Some(CancelKind::ByRequester),
+                Some(CancelKind::ByIndexer),
+            ] {
+                match Reconciliation::new(accept, cancel) {
+                    Some(change) => {
+                        assert_eq!((change.accepts(), change.cancel()), (accept, cancel));
+                    }
+                    None => assert_eq!((accept, cancel), (false, None)),
+                }
+            }
+        }
+        assert_eq!(
+            Reconciliation::new(true, Some(CancelKind::ByIndexer)),
+            Some(Reconciliation::AcceptThenCancel(CancelKind::ByIndexer))
         );
     }
 }

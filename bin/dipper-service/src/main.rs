@@ -142,56 +142,17 @@ pub async fn main() -> anyhow::Result<()> {
 
     // Reject a config the protocol-managed path can't run with before building
     // anything from it.
-    if let Err(err) = conf.dips.validate() {
-        anyhow::bail!("invalid dips agreement config: {err}");
-    }
-    if let Some(events_conf) = &conf.event_streaming_config
-        && let Err(err) = events_conf.validate()
-    {
-        anyhow::bail!("invalid event streaming config: {err}");
-    }
-    if let Some(consumer_conf) = &conf.indexing_request_consumer
-        && let Err(err) = consumer_conf.validate()
-    {
-        anyhow::bail!("invalid indexing request consumer config: {err}");
-    }
-    if let Some(warning) = conf.consumer_requester_warning() {
-        tracing::warn!("{warning}");
-    }
-    if let Err(err) = conf.health.validate(conf.admin_rpc.listen_addr) {
-        anyhow::bail!("invalid health config: {err}");
-    }
-    if let Some(liveness_conf) = &conf.liveness_checker
-        && let Err(err) = liveness_conf.validate()
-    {
-        anyhow::bail!("invalid liveness checker config: {err}");
-    }
-    if let Err(err) = conf.request_chain_check.validate() {
-        anyhow::bail!("invalid request chain check config: {err}");
-    }
-    if let Some(watcher_conf) = &conf.dips_info_watcher
-        && let Err(err) = watcher_conf.validate()
-    {
-        anyhow::bail!("invalid DIPs info watcher config: {err}");
-    }
-    if let Err(err) = conf.suggested_minimums.validate() {
-        anyhow::bail!("invalid suggested minimums config: {err}");
-    }
-    if let Err(err) = conf.validate_chain_listener() {
-        anyhow::bail!("invalid chain listener config: {err}");
-    }
-    if let Err(err) = conf.validate_expiration_and_reassignment() {
-        anyhow::bail!("invalid config: {err}");
-    }
-    // Before connecting, so a pool too small for the worker loops is refused at once rather
-    // than after the RPC, database and indexer URL startup steps.
-    if let Err(err) = conf.validate_db_pool() {
-        anyhow::bail!("invalid config: {err}");
+    if let Err(err) = conf.validate(|warning| tracing::warn!("{warning}")) {
+        anyhow::bail!(err);
     }
     // 1 line for each background service that will not run, so none is off unnoticed.
     for off in conf.background_services_off() {
         off.log();
     }
+    let chain_client_conf = match conf.required_chain_client() {
+        Ok(cfg) => cfg.clone(),
+        Err(err) => anyhow::bail!(err),
+    };
 
     let (agreement_conf, pricing_table) = conf.dips.into_runtime();
 
@@ -209,20 +170,8 @@ pub async fn main() -> anyhow::Result<()> {
     let chain_id = conf.signer.chain_id;
     let recurring_collector = agreement_conf.recurring_collector;
 
-    // The chain client is mandatory: dipper signs RCAs under the RecurringCollector's EIP-712
-    // domain and settles offers on-chain, so a deployed contract and reachable RPC are required.
-    // Fetch the domain (EIP-5267) with retries, then refuse to start rather than sign unverified.
-    let chain_client_conf = match &conf.chain_client {
-        Some(cfg) if cfg.enabled => cfg.clone(),
-        _ => anyhow::bail!(
-            "chain_client must be enabled with at least one RPC provider and a deployed \
-             recurring_collector: dipper fetches the RecurringCollector EIP-712 domain \
-             on-chain and cannot sign agreements without it"
-        ),
-    };
-    if let Err(err) = chain_client_conf.validate() {
-        anyhow::bail!("invalid chain client config: {err}");
-    }
+    // Fetch the RecurringCollector's EIP-712 domain (EIP-5267) with retries, then refuse to start
+    // rather than sign unverified.
     let rca_domain = {
         let cfg = &chain_client_conf;
         let mut attempt: u32 = 0;
@@ -496,14 +445,10 @@ pub async fn main() -> anyhow::Result<()> {
     //- The chain client (for on-chain transactions). Required: presence validated above.
     //  Kept concrete as well, for the escrow reconciler's reads of the manager.
     let alloy_chain_client = {
-        let cfg = conf
-            .chain_client
-            .as_ref()
-            .expect("chain_client presence validated at startup");
         // Extract the secret key bytes from the signer config
         let secret_bytes: [u8; 32] = conf.signer.secret_key.as_ref().to_bytes().into();
         let client = chain_client::AlloyChainClient::new(
-            cfg,
+            &chain_client_conf,
             chain_id,
             recurring_collector,
             agreement_conf.recurring_agreement_manager,
@@ -525,16 +470,13 @@ pub async fn main() -> anyhow::Result<()> {
     //- Protocol-managed mode requires dipper's signer to hold AGREEMENT_MANAGER_ROLE on
     //  the manager; without it every offer and cancel reverts on-chain. Fail fast at
     //  startup instead of discovering the missing grant one reverted offer at a time.
-    if let Some(cfg) = conf.chain_client.as_ref().filter(|cfg| cfg.enabled) {
-        let manager = agreement_conf.recurring_agreement_manager;
-        chain_client::verify_signer_has_agreement_manager_role(
-            cfg,
-            manager,
-            wallet_signer.address(),
-        )
-        .await
-        .map_err(|err| anyhow::anyhow!("AGREEMENT_MANAGER_ROLE preflight failed: {err}"))?;
-    }
+    chain_client::verify_signer_has_agreement_manager_role(
+        &chain_client_conf,
+        agreement_conf.recurring_agreement_manager,
+        wallet_signer.address(),
+    )
+    .await
+    .map_err(|err| anyhow::anyhow!("AGREEMENT_MANAGER_ROLE preflight failed: {err}"))?;
 
     //- The entity count cache (shared with worker jobs for optimistic fee estimation)
     let entity_count_cache = network::service::entity_count_cache::new_cache();
