@@ -9,9 +9,9 @@ use thegraph_core::{DeploymentId, IndexerId, alloy::primitives::ChainId};
 
 use super::{
     agreement::{
-        AgreementFeeRate, AgreementRegistry, CancelKind, CancellingAgreement, IndexingAgreement,
+        AgreementFeeRate, AgreementRegistry, CancellingAgreement, IndexingAgreement,
         NewAgreementParams, PendingAcceptedEvent, PendingExpiredEvent, PendingTerminatedEvent,
-        ReconciliationItem, ReconciliationOutcome, WithheldIndexers,
+        Reconciliation, ReconciliationItem, ReconciliationOutcome, WithheldIndexers,
     },
     result::Result,
 };
@@ -196,8 +196,7 @@ pub trait StubAgreementRegistry: Send + Sync {
     async fn apply_reconciliation(
         &self,
         _id: &IndexingAgreementId,
-        _apply_accept: bool,
-        _cancel: Option<CancelKind>,
+        _change: Reconciliation,
     ) -> Result<ReconciliationOutcome> {
         unimplemented!("apply_reconciliation")
     }
@@ -210,7 +209,7 @@ pub trait StubAgreementRegistry: Send + Sync {
         let mut outcomes = HashMap::with_capacity(items.len());
         for item in items {
             let outcome = self
-                .apply_reconciliation(&item.agreement_id, item.apply_accept, item.cancel)
+                .apply_reconciliation(&item.agreement_id, item.change)
                 .await?;
             outcomes.insert(item.agreement_id, outcome);
         }
@@ -565,10 +564,9 @@ impl<T: StubAgreementRegistry> AgreementRegistry for T {
     async fn apply_reconciliation(
         &self,
         id: &IndexingAgreementId,
-        apply_accept: bool,
-        cancel: Option<CancelKind>,
+        change: Reconciliation,
     ) -> Result<ReconciliationOutcome> {
-        StubAgreementRegistry::apply_reconciliation(self, id, apply_accept, cancel).await
+        StubAgreementRegistry::apply_reconciliation(self, id, change).await
     }
 
     async fn apply_reconciliation_batch(

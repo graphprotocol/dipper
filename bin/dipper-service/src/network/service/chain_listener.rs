@@ -1664,12 +1664,11 @@ where
         None
     };
 
-    if apply_accept || cancel_kind.is_some() {
+    if let Some(change) = crate::registry::Reconciliation::new(apply_accept, cancel_kind) {
         Ok(Some(PreparedReconciliation {
             item: ReconciliationItem {
                 agreement_id: agreement.id,
-                apply_accept,
-                cancel: cancel_kind,
+                change,
                 // Capture the observed on-chain payload for the transition(s)
                 // this item applies, so it is persisted with the status change
                 // and a later emission sweep can rebuild the event from the row.
@@ -1844,7 +1843,7 @@ where
     }
 
     if outcome.did_cancel {
-        match prep.item.cancel {
+        match prep.item.change.cancel() {
             Some(CancelKind::ByRequester) => tracing::info!(
                 agreement_id = %prep.agreement.id,
                 "Agreement marked as ended by dipper (on-chain confirmation)"
@@ -1896,7 +1895,7 @@ async fn reassess_after_indexer_cancel<R, W>(
     R: crate::registry::IndexingRequestRegistry + Sync,
     W: WorkerQueue + Sync,
 {
-    if !outcome.did_cancel || !matches!(prep.item.cancel, Some(CancelKind::ByIndexer)) {
+    if !outcome.did_cancel || !matches!(prep.item.change.cancel(), Some(CancelKind::ByIndexer)) {
         return;
     }
     let agreement = &prep.agreement;
@@ -2075,7 +2074,7 @@ where
     };
 
     let outcome = registry
-        .apply_reconciliation(&prep.agreement.id, prep.item.apply_accept, prep.item.cancel)
+        .apply_reconciliation(&prep.agreement.id, prep.item.change)
         .await?;
 
     finalize_reconciliation(
@@ -3311,9 +3310,9 @@ mod tests {
         async fn apply_reconciliation(
             &self,
             id: &IndexingAgreementId,
-            apply_accept: bool,
-            cancel: Option<crate::registry::CancelKind>,
+            change: crate::registry::Reconciliation,
         ) -> RegistryResult<crate::registry::ReconciliationOutcome> {
+            let (apply_accept, cancel) = (change.accepts(), change.cancel());
             let mut state = self.state.lock().unwrap();
 
             if let Some(kind_check) = cancel {
@@ -3416,8 +3415,7 @@ mod tests {
                 let outcome = crate::registry::StubAgreementRegistry::apply_reconciliation(
                     self,
                     &item.agreement_id,
-                    item.apply_accept,
-                    item.cancel,
+                    item.change,
                 )
                 .await?;
                 outcomes.insert(item.agreement_id, outcome);
@@ -4626,8 +4624,8 @@ mod tests {
         // Local is in a terminal-but-not-cancel status (Unresponsive),
         // remote snapshot says canceled. The chain_listener's Rust-side
         // already_terminal_cancel guard does not catch Unresponsive,
-        // so apply_reconciliation is invoked with apply_accept=false and
-        // cancel=Some(...). The cancel UPDATE matches no row because
+        // so apply_reconciliation is invoked with a cancel alone
+        // (`Reconciliation::Cancel`). The cancel UPDATE matches no row because
         // Unresponsive is not in the allowed_from list. The function
         // must commit the empty tx and return Ok with both flags false,
         // so the chain_listener treats the snapshot as a successful no-op

@@ -570,8 +570,7 @@ mod tests {
         async fn apply_reconciliation(
             &self,
             _id: &IndexingAgreementId,
-            _apply_accept: bool,
-            _cancel: Option<crate::registry::CancelKind>,
+            _change: crate::registry::Reconciliation,
         ) -> crate::registry::Result<crate::registry::ReconciliationOutcome> {
             Ok(crate::registry::ReconciliationOutcome {
                 did_accept: false,
