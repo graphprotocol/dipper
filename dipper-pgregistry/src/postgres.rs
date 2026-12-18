@@ -394,6 +394,13 @@ const BUSY_BENCH: RefusalBench = RefusalBench {
     ladder_minutes: &BUSY_BENCH_MINUTES,
 };
 
+/// Statuses an accept seen on-chain moves to `AcceptedOnChain`. An offer marked `Expired` may
+/// have been accepted before a lagging listener saw it.
+const ACCEPT_FROM: &[IndexingAgreementStatus] = &[
+    IndexingAgreementStatus::Created,
+    IndexingAgreementStatus::Expired,
+];
+
 /// Statuses an on-chain cancel by dipper ends.
 const CANCEL_BY_REQUESTER_FROM: &[IndexingAgreementStatus] = &[
     IndexingAgreementStatus::Created,
@@ -1563,10 +1570,7 @@ impl PgRegistry {
                 &mut tx,
                 agreement_id,
                 IndexingAgreementStatus::AcceptedOnChain,
-                &[
-                    IndexingAgreementStatus::Created,
-                    IndexingAgreementStatus::Expired,
-                ],
+                ACCEPT_FROM,
             )
             .await?
         } else {
@@ -1651,10 +1655,7 @@ impl PgRegistry {
                 &mut tx,
                 &item.agreement_id,
                 IndexingAgreementStatus::AcceptedOnChain,
-                &[
-                    IndexingAgreementStatus::Created,
-                    IndexingAgreementStatus::Expired,
-                ],
+                ACCEPT_FROM,
             )
             .await?;
             let did_cancel = apply_cancel(&mut tx, &item.agreement_id, cancel_kind).await?;
@@ -1674,10 +1675,7 @@ impl PgRegistry {
             &mut tx,
             &accept_only,
             IndexingAgreementStatus::AcceptedOnChain,
-            &[
-                IndexingAgreementStatus::Created,
-                IndexingAgreementStatus::Expired,
-            ],
+            ACCEPT_FROM,
         )
         .await?
         {
