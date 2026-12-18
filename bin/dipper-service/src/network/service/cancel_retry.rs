@@ -16,7 +16,7 @@ use crate::{
     config::IndexingAgreementConfig,
     registry::{
         AgreementRegistry, CancelKind, CancellingAgreement, IndexingAgreement,
-        IndexingAgreementStatus, IndexingRequestRegistry,
+        IndexingAgreementStatus, IndexingRequestRegistry, Reconciliation,
     },
     stop_handle::StopHandle,
     worker::service::{JobPriority, WorkerQueue},
@@ -350,7 +350,7 @@ async fn record_end_by_indexer<R: AgreementRegistry + Sync>(
     {
         Ok(()) => {
             registry
-                .apply_reconciliation(&agreement.id, false, Some(CancelKind::ByIndexer))
+                .apply_reconciliation(&agreement.id, Reconciliation::Cancel(CancelKind::ByIndexer))
                 .await
         }
         Err(err) => Err(err),
@@ -600,10 +600,9 @@ mod tests {
         async fn apply_reconciliation(
             &self,
             id: &IndexingAgreementId,
-            _apply_accept: bool,
-            cancel: Option<CancelKind>,
+            change: Reconciliation,
         ) -> crate::registry::Result<crate::registry::ReconciliationOutcome> {
-            assert_eq!(cancel, Some(CancelKind::ByIndexer));
+            assert_eq!(change, Reconciliation::Cancel(CancelKind::ByIndexer));
             self.marked_by_indexer.lock().unwrap().push(*id);
             Ok(crate::registry::ReconciliationOutcome {
                 did_accept: false,

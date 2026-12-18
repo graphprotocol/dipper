@@ -117,6 +117,43 @@ pub enum CancelKind {
     ByIndexer,
 }
 
+/// The change the chain shows for 1 agreement, which `apply_reconciliation` applies.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Reconciliation {
+    /// `Created | Expired → AcceptedOnChain`.
+    Accept,
+    /// A cancel by the party `CancelKind` names.
+    Cancel(CancelKind),
+    /// An accept and its cancel seen in 1 snapshot. An accept that lands without its cancel is
+    /// rolled back.
+    AcceptThenCancel(CancelKind),
+}
+
+impl Reconciliation {
+    /// The change for an accept, a cancel or both, or `None` when there is neither.
+    pub fn new(accept: bool, cancel: Option<CancelKind>) -> Option<Self> {
+        match (accept, cancel) {
+            (true, None) => Some(Self::Accept),
+            (false, Some(kind)) => Some(Self::Cancel(kind)),
+            (true, Some(kind)) => Some(Self::AcceptThenCancel(kind)),
+            (false, None) => None,
+        }
+    }
+
+    /// Whether it moves the agreement to `AcceptedOnChain`.
+    pub fn accepts(self) -> bool {
+        matches!(self, Self::Accept | Self::AcceptThenCancel(_))
+    }
+
+    /// The cancel it records, if any.
+    pub fn cancel(self) -> Option<CancelKind> {
+        match self {
+            Self::Accept => None,
+            Self::Cancel(kind) | Self::AcceptThenCancel(kind) => Some(kind),
+        }
+    }
+}
+
 /// Outcome of an atomic `apply_reconciliation` call. The two booleans
 /// report which transitions actually affected a row, so the caller can
 /// gate post-commit side effects (e.g. running pending-cancellation
@@ -131,8 +168,7 @@ pub struct ReconciliationOutcome {
 #[derive(Debug, Clone)]
 pub struct ReconciliationItem {
     pub agreement_id: dipper_core::ids::IndexingAgreementId,
-    pub apply_accept: bool,
-    pub cancel: Option<CancelKind>,
+    pub change: Reconciliation,
     /// On-chain payload observed for this transition, persisted alongside the
     /// status change so a later emission sweep can rebuild the lifecycle event
     /// from the row alone. Only the fields relevant to the applied transition
@@ -1578,8 +1614,8 @@ impl PgRegistry {
     /// this tx but the paired cancel matched no row — committing then
     /// would leave the AcceptedOnChain write visible without its
     /// follow-up cancel, which the Accept-then-Cancel-in-one-snapshot
-    /// invariant forbids. When both writes find no matching row (caller
-    /// passed `apply_accept = false` and the cancel filter rejected, e.g.
+    /// invariant forbids. When no write finds a matching row (caller
+    /// passed a cancel alone and the cancel filter rejected it, e.g.
     /// the row is in a terminal-but-not-cancel state like `Unresponsive`
     /// that the chain_listener's Rust-side guard does not catch), commit
     /// the empty tx and return `Ok` with both flags false. The
@@ -1588,12 +1624,11 @@ impl PgRegistry {
     pub async fn apply_reconciliation(
         &self,
         agreement_id: &IndexingAgreementId,
-        apply_accept: bool,
-        cancel: Option<CancelKind>,
+        change: Reconciliation,
     ) -> Result<ReconciliationOutcome, Error> {
         let mut tx = self.pool.begin().await?;
 
-        let did_accept = if apply_accept {
+        let did_accept = if change.accepts() {
             update_status_from(
                 &mut tx,
                 agreement_id,
@@ -1606,7 +1641,7 @@ impl PgRegistry {
         };
 
         let mut did_cancel = false;
-        if let Some(kind) = cancel {
+        if let Some(kind) = change.cancel() {
             did_cancel = apply_cancel(&mut tx, agreement_id, kind).await?;
             if did_accept && !did_cancel {
                 return Err(Error::NoRecordsUpdated);
@@ -1630,10 +1665,6 @@ impl PgRegistry {
     ///
     /// Caller contract: input ids must be unique. Duplicates would leave
     /// stale outcome flags from the first iteration; debug_asserted.
-    #[expect(
-        clippy::expect_used,
-        reason = "predates this lint; fix when next touched"
-    )]
     pub async fn apply_reconciliation_batch(
         &self,
         items: &[ReconciliationItem],
@@ -1659,26 +1690,26 @@ impl PgRegistry {
         }
 
         // Single-pass partition into the four item shapes.
-        let mut paired: Vec<&ReconciliationItem> = Vec::new();
+        let mut paired: Vec<(&ReconciliationItem, CancelKind)> = Vec::new();
         let mut accept_only: Vec<IndexingAgreementId> = Vec::new();
         let mut cancel_by_requester: Vec<IndexingAgreementId> = Vec::new();
         let mut cancel_by_indexer: Vec<IndexingAgreementId> = Vec::new();
         for item in items {
-            match (item.apply_accept, item.cancel) {
-                (true, Some(_)) => paired.push(item),
-                (true, None) => accept_only.push(item.agreement_id),
-                (false, Some(CancelKind::ByRequester)) => {
+            match item.change {
+                Reconciliation::AcceptThenCancel(kind) => paired.push((item, kind)),
+                Reconciliation::Accept => accept_only.push(item.agreement_id),
+                Reconciliation::Cancel(CancelKind::ByRequester) => {
                     cancel_by_requester.push(item.agreement_id)
                 }
-                (false, Some(CancelKind::ByIndexer)) => cancel_by_indexer.push(item.agreement_id),
-                (false, None) => {}
+                Reconciliation::Cancel(CancelKind::ByIndexer) => {
+                    cancel_by_indexer.push(item.agreement_id)
+                }
             }
         }
 
         let mut tx = self.pool.begin().await?;
 
-        for item in paired {
-            let cancel_kind = item.cancel.expect("paired implies Some");
+        for (item, cancel_kind) in paired {
             let did_accept = update_status_from(
                 &mut tx,
                 &item.agreement_id,
@@ -3313,6 +3344,30 @@ mod tests {
                     canceled_tx: Some("0xend".to_owned()),
                 },
             })
+        );
+    }
+
+    /// Whether the chain listener saw an accept, and which cancel, go into 1 change and come back
+    /// out as they went in. With neither there is no change to apply.
+    #[test]
+    fn a_reconciliation_keeps_the_accept_and_cancel_it_was_built_from() {
+        for accept in [false, true] {
+            for cancel in [
+                None,
+                Some(CancelKind::ByRequester),
+                Some(CancelKind::ByIndexer),
+            ] {
+                match Reconciliation::new(accept, cancel) {
+                    Some(change) => {
+                        assert_eq!((change.accepts(), change.cancel()), (accept, cancel));
+                    }
+                    None => assert_eq!((accept, cancel), (false, None)),
+                }
+            }
+        }
+        assert_eq!(
+            Reconciliation::new(true, Some(CancelKind::ByIndexer)),
+            Some(Reconciliation::AcceptThenCancel(CancelKind::ByIndexer))
         );
     }
 }

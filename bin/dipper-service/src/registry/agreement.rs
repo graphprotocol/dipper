@@ -16,8 +16,8 @@ use dipper_core::ids::{IndexingAgreementId, IndexingRequestId};
 pub use dipper_pgregistry::{
     CancelKind, IndexingAgreementIndexer as Indexer, IndexingAgreementTerms as Terms,
     IndexingAgreementTermsMetadata as TermsMetadata, NewAgreementParams, PendingAcceptedEvent,
-    PendingExpiredEvent, PendingTerminatedEvent, ReconciliationAudit, ReconciliationItem,
-    ReconciliationOutcome,
+    PendingExpiredEvent, PendingTerminatedEvent, Reconciliation, ReconciliationAudit,
+    ReconciliationItem, ReconciliationOutcome,
 };
 use thegraph_core::{DeploymentId, IndexerId, alloy::primitives::ChainId};
 use time::OffsetDateTime;
@@ -261,9 +261,9 @@ pub trait AgreementRegistry {
     /// concurrent readers from seeing the intermediate `AcceptedOnChain`
     /// row.
     ///
-    /// - `apply_accept`: attempt `Created | Expired → AcceptedOnChain`.
+    /// - An accept in `change`: attempt `Created | Expired → AcceptedOnChain`.
     ///   May be a no-op if the row is already in another status.
-    /// - `cancel`: optionally apply `CanceledByRequester` or
+    /// - A cancel in `change`: apply `CanceledByRequester` or
     ///   `CanceledByIndexer` from an accepting/pre-accept state. Dipper's cancel of one it was
     ///   ending because its indexer stopped serving it applies `AbandonedByIndexer` instead.
     ///
@@ -273,8 +273,7 @@ pub trait AgreementRegistry {
     async fn apply_reconciliation(
         &self,
         id: &IndexingAgreementId,
-        apply_accept: bool,
-        cancel: Option<CancelKind>,
+        change: Reconciliation,
     ) -> RegistryResult<ReconciliationOutcome>;
 
     /// Batched `apply_reconciliation`. Returns one outcome per input id;
@@ -292,7 +291,7 @@ pub trait AgreementRegistry {
         let mut outcomes = std::collections::HashMap::with_capacity(items.len());
         for item in items {
             let outcome = self
-                .apply_reconciliation(&item.agreement_id, item.apply_accept, item.cancel)
+                .apply_reconciliation(&item.agreement_id, item.change)
                 .await?;
             outcomes.insert(item.agreement_id, outcome);
         }

@@ -30,8 +30,8 @@ use self::result::Result as RegistryResult;
 pub use self::{
     agreement::{
         AgreementFeeRate, AgreementRegistry, CancelKind, CancellingAgreement, IndexingAgreement,
-        NewAgreementParams, ReconciliationAudit, ReconciliationItem, ReconciliationOutcome,
-        Status as IndexingAgreementStatus, Terms as IndexingAgreementTerms,
+        NewAgreementParams, Reconciliation, ReconciliationAudit, ReconciliationItem,
+        ReconciliationOutcome, Status as IndexingAgreementStatus, Terms as IndexingAgreementTerms,
         TermsMetadata as IndexingAgreementTermsMetadata, WithheldIndexers,
     },
     dips_info::{DipsInfoChecks, DipsInfoRegistry},
@@ -553,13 +553,9 @@ impl AgreementRegistry for RegistryProvider {
     async fn apply_reconciliation(
         &self,
         id: &IndexingAgreementId,
-        apply_accept: bool,
-        cancel: Option<agreement::CancelKind>,
+        change: agreement::Reconciliation,
     ) -> RegistryResult<agreement::ReconciliationOutcome> {
-        Ok(self
-            .inner
-            .apply_reconciliation(id, apply_accept, cancel)
-            .await?)
+        Ok(self.inner.apply_reconciliation(id, change).await?)
     }
 
     async fn apply_reconciliation_batch(
