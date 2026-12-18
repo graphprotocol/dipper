@@ -9,9 +9,10 @@ use thegraph_core::{DeploymentId, IndexerId, alloy::primitives::ChainId};
 
 use super::{
     agreement::{
-        AgreementFeeRate, AgreementRegistry, CancellingAgreement, IndexingAgreement,
-        NewAgreementParams, PendingAcceptedEvent, PendingExpiredEvent, PendingTerminatedEvent,
-        Reconciliation, ReconciliationItem, ReconciliationOutcome, WithheldIndexers,
+        AgreementFeeRate, AgreementRegistry, AgreementsById, CancellingAgreement,
+        IndexingAgreement, NewAgreementParams, PendingAcceptedEvent, PendingExpiredEvent,
+        PendingTerminatedEvent, Reconciliation, ReconciliationItem, ReconciliationOutcome,
+        WithheldIndexers,
     },
     result::Result,
 };
@@ -33,11 +34,18 @@ pub trait StubAgreementRegistry: Send + Sync {
     async fn get_indexing_agreements_by_ids(
         &self,
         ids: &[IndexingAgreementId],
-    ) -> Result<HashMap<IndexingAgreementId, IndexingAgreement>> {
-        let mut out = HashMap::with_capacity(ids.len());
+    ) -> Result<AgreementsById> {
+        let mut out = AgreementsById::default();
         for id in ids {
-            if let Some(agreement) = self.get_indexing_agreement_by_id(id).await? {
-                out.insert(*id, agreement);
+            match self.get_indexing_agreement_by_id(id).await {
+                Ok(Some(agreement)) => {
+                    out.found.insert(*id, agreement);
+                }
+                Ok(None) => {}
+                Err(super::result::Error::Unreadable(_)) => {
+                    out.unreadable.insert(*id);
+                }
+                Err(err) => return Err(err),
             }
         }
         Ok(out)
@@ -388,7 +396,7 @@ impl<T: StubAgreementRegistry> AgreementRegistry for T {
     async fn get_indexing_agreements_by_ids(
         &self,
         ids: &[IndexingAgreementId],
-    ) -> Result<HashMap<IndexingAgreementId, IndexingAgreement>> {
+    ) -> Result<AgreementsById> {
         StubAgreementRegistry::get_indexing_agreements_by_ids(self, ids).await
     }
 

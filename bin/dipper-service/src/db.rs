@@ -16,7 +16,7 @@ pub const DEFAULT_MAX_CONNECTIONS: u32 = 32;
 /// How long a caller waits for a free pooled connection before erroring. Set
 /// explicitly so connection-pool starvation surfaces as a bounded error
 /// instead of relying on the driver default.
-const ACQUIRE_TIMEOUT: Duration = Duration::from_secs(30);
+pub(crate) const ACQUIRE_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// How to reach the database as configured, credentials included.
 fn connect_options(conf: &DbConfig) -> anyhow::Result<PgConnectOptions> {

@@ -47,9 +47,9 @@ pub trait WorkerQueue {
         priority: JobPriority,
     ) -> anyhow::Result<JobId>;
 
-    /// Submit an RCA offer on-chain as the first step of a new proposal. The
-    /// job retries until the indexer's window to accept has closed, so a
-    /// provider outage costs one offer only if it outlasts that window.
+    /// Submit an RCA offer on-chain once the indexer has accepted a proposal. The job retries until
+    /// the indexer's window to accept closes; at most 1 is ever queued per agreement, so a push
+    /// retried after its reply was lost can't send the offer twice.
     async fn submit_offer(
         &self,
         agreement_id: IndexingAgreementId,
@@ -61,21 +61,29 @@ pub trait WorkerQueue {
     ) -> anyhow::Result<JobId>;
 }
 
+/// Retries allowed on the jobs whose work has to land before the indexer's window to accept
+/// closes, each sized so its budget lasts that long.
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) struct RetryBudgets {
+    /// See [`WorkerQueue::submit_offer`].
+    pub(super) submit_offer: u32,
+    /// See [`WorkerQueue::send_indexing_agreement_proposal`].
+    pub(super) proposal: u32,
+}
+
 /// The worker that processes messages from the queue.
 #[derive(Clone)]
 pub struct WorkerQueueHandle<Q> {
     queue: Q,
-    /// Retries allowed on an offer submission, sized so the budget lasts as
-    /// long as the indexer's window to accept. See [`WorkerQueue::submit_offer`].
-    submit_offer_max_retries: u32,
+    retry_budgets: RetryBudgets,
 }
 
 impl<Q> WorkerQueueHandle<Q> {
     /// Create a new instance of the worker queue handle
-    pub(super) fn new(queue: Q, submit_offer_max_retries: u32) -> Self {
+    pub(super) fn new(queue: Q, retry_budgets: RetryBudgets) -> Self {
         Self {
             queue,
-            submit_offer_max_retries,
+            retry_budgets,
         }
     }
 }
@@ -95,7 +103,7 @@ where
         priority: JobPriority,
     ) -> anyhow::Result<JobId> {
         self.queue
-            .push(
+            .push_with_max_retries(
                 Message::SendIndexingAgreementProposal(SendIndexingAgreementProposal {
                     indexer_url,
                     agreement_id,
@@ -104,6 +112,7 @@ where
                     deployment_chain_id,
                 }),
                 priority,
+                self.retry_budgets.proposal,
             )
             .await
     }
@@ -169,7 +178,8 @@ where
         priority: JobPriority,
     ) -> anyhow::Result<JobId> {
         self.queue
-            .push_with_max_retries(
+            .push_once_with_max_retries(
+                format!("submit_offer:{agreement_id}"),
                 Message::SubmitOffer(SubmitOffer {
                     agreement_id,
                     indexing_request_id,
@@ -178,7 +188,7 @@ where
                     deployment_chain_id,
                 }),
                 priority,
-                self.submit_offer_max_retries,
+                self.retry_budgets.submit_offer,
             )
             .await
     }
@@ -198,6 +208,8 @@ mod tests {
     #[derive(Default)]
     struct RecordingQueue {
         pushes: Mutex<Vec<Option<u32>>>,
+        /// The key of each push made at most once per key.
+        keys: Mutex<Vec<String>>,
         unfinished: Vec<Message>,
     }
 
@@ -225,6 +237,18 @@ mod tests {
             _priority: JobPriority,
             max_retries: u32,
         ) -> anyhow::Result<JobId> {
+            self.pushes.lock().unwrap().push(Some(max_retries));
+            Ok(JobId::default())
+        }
+
+        async fn push_once_with_max_retries(
+            &self,
+            key: String,
+            _msg: Message,
+            _priority: JobPriority,
+            max_retries: u32,
+        ) -> anyhow::Result<JobId> {
+            self.keys.lock().unwrap().push(key);
             self.pushes.lock().unwrap().push(Some(max_retries));
             Ok(JobId::default())
         }
@@ -271,7 +295,7 @@ mod tests {
                 ],
                 ..RecordingQueue::default()
             },
-            4,
+            RetryBudgets::default(),
         );
 
         let queued = queue.queued_reassessments().await.unwrap();
@@ -280,7 +304,13 @@ mod tests {
     }
 
     fn handle(max_retries: u32) -> WorkerQueueHandle<RecordingQueue> {
-        WorkerQueueHandle::new(RecordingQueue::default(), max_retries)
+        WorkerQueueHandle::new(
+            RecordingQueue::default(),
+            RetryBudgets {
+                submit_offer: max_retries,
+                proposal: max_retries + 1,
+            },
+        )
     }
 
     /// The budget the worker sized from the acceptance window has to reach the
@@ -308,10 +338,35 @@ mod tests {
         assert_eq!(*queue.queue.pushes.lock().unwrap(), vec![Some(4)]);
     }
 
-    /// A proposal has no deadline of its own to spend retries against, so it
-    /// keeps the queue-wide budget.
+    /// An offer is pushed at most once per agreement, so a push retried after its reply was lost
+    /// can't queue a second offer job and send the offer on-chain twice.
     #[tokio::test]
-    async fn a_proposal_keeps_the_queue_default_retry_budget() {
+    async fn an_offer_is_pushed_at_most_once_per_agreement() {
+        let queue = handle(4);
+        let agreement_id = IndexingAgreementId::from_bytes([3; 16]);
+
+        queue
+            .submit_offer(
+                agreement_id,
+                IndexingRequestId::new(),
+                "https://indexer.example.com".parse().unwrap(),
+                deployment_id!("QmUzRg2HHMpbgf6Q4VHKNDbtBEJnyp5JWCh2gUX9AV6jXv"),
+                1,
+                JobPriority::Background,
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(
+            *queue.queue.keys.lock().unwrap(),
+            vec![format!("submit_offer:{agreement_id}")]
+        );
+    }
+
+    /// A proposal retried after a failed database read is worth sending until its acceptance
+    /// window closes, so it carries the budget sized from that window, not the queue default.
+    #[tokio::test]
+    async fn a_proposal_carries_the_window_sized_retry_budget() {
         //* Arrange
         let queue = handle(4);
 
@@ -329,6 +384,6 @@ mod tests {
             .unwrap();
 
         //* Assert
-        assert_eq!(*queue.queue.pushes.lock().unwrap(), vec![None]);
+        assert_eq!(*queue.queue.pushes.lock().unwrap(), vec![Some(5)]);
     }
 }
