@@ -96,9 +96,21 @@ impl Client {
         api_key: Option<Hidden<String>>,
         timeout: Duration,
     ) -> Result<Self, reqwest::Error> {
-        let http = reqwest::Client::builder().timeout(timeout).build()?;
+        Self::from_builder(
+            reqwest::Client::builder().timeout(timeout),
+            endpoint,
+            api_key,
+        )
+    }
+
+    /// [`Client::new`], sending each query with the HTTP client `http` builds.
+    fn from_builder(
+        http: reqwest::ClientBuilder,
+        endpoint: SecretUrl,
+        api_key: Option<Hidden<String>>,
+    ) -> Result<Self, reqwest::Error> {
         Ok(Self {
-            http,
+            http: http.build()?,
             endpoint,
             api_key,
         })
@@ -224,6 +236,26 @@ mod tests {
     fn rows(ids: &[&str]) -> ResponseTemplate {
         let rows: Vec<_> = ids.iter().map(|id| json!({ "id": id })).collect();
         ResponseTemplate::new(200).set_body_json(json!({ "data": { "rows": rows } }))
+    }
+
+    /// Startup stops on this error, so it must not be swallowed into a client with no timeout.
+    #[test]
+    fn a_client_that_cannot_be_built_is_an_error_that_says_why() {
+        //* Given
+        // A header can't hold a line break, so the HTTP client can't be built.
+        let http = reqwest::Client::builder().user_agent("dipper\n");
+
+        //* When
+        let built = Client::from_builder(http, "http://localhost/".parse().unwrap(), None);
+
+        //* Then
+        let Err(err) = built else {
+            panic!("a client was built");
+        };
+        assert_eq!(
+            with_causes(&err),
+            "builder error: failed to parse header value"
+        );
     }
 
     #[tokio::test]
