@@ -1525,13 +1525,18 @@ impl PgRegistry {
         new_status: IndexingAgreementStatus,
         allowed_from: &[IndexingAgreementStatus],
     ) -> Result<(), Error> {
-        let mut tx = self.pool.begin().await?;
-        let updated = update_status_from(&mut tx, agreement_id, new_status, allowed_from).await?;
-        tx.commit().await?;
-        if updated {
-            Ok(())
-        } else {
+        let moved = batch_set_status(
+            &self.pool,
+            std::slice::from_ref(agreement_id),
+            "$1",
+            &[new_status],
+            allowed_from,
+        )
+        .await?;
+        if moved.is_empty() {
             Err(Error::NoRecordsUpdated)
+        } else {
+            Ok(())
         }
     }
 
@@ -2996,7 +3001,7 @@ async fn batch_update_status_from(
     new_status: IndexingAgreementStatus,
     allowed_from: &[IndexingAgreementStatus],
 ) -> Result<Vec<IndexingAgreementId>, Error> {
-    batch_set_status(tx, agreement_ids, "$1", &[new_status], allowed_from).await
+    batch_set_status(&mut **tx, agreement_ids, "$1", &[new_status], allowed_from).await
 }
 
 /// Record a cancel by `kind`, seen on the chain, in 1 row; true if it ended the row.
@@ -3024,7 +3029,14 @@ async fn batch_apply_cancel(
                 IndexingAgreementStatus::CanceledByRequester,
             ];
             let status = "CASE WHEN abandoned THEN $1 ELSE $2 END";
-            batch_set_status(tx, agreement_ids, status, &ended, CANCEL_BY_REQUESTER_FROM).await
+            batch_set_status(
+                &mut **tx,
+                agreement_ids,
+                status,
+                &ended,
+                CANCEL_BY_REQUESTER_FROM,
+            )
+            .await
         }
         CancelKind::ByIndexer => {
             let ended = IndexingAgreementStatus::CanceledByIndexer;
@@ -3034,9 +3046,10 @@ async fn batch_apply_cancel(
 }
 
 /// Set the status of the rows in `agreement_ids` whose status is in `allowed_from` to
-/// `status_sql`, which reads `new_statuses` as `$1`, `$2` and so on, returning their ids.
-async fn batch_set_status(
-    tx: &mut sqlx::Transaction<'_, Postgres>,
+/// `status_sql`, which reads `new_statuses` as `$1`, `$2` and so on, returning their ids. Runs
+/// through `executor`, which may be the pool or an open transaction.
+async fn batch_set_status<'e>(
+    executor: impl sqlx::PgExecutor<'e>,
     agreement_ids: &[IndexingAgreementId],
     status_sql: &str,
     new_statuses: &[IndexingAgreementStatus],
@@ -3069,7 +3082,7 @@ async fn batch_set_status(
     for status in allowed_from {
         query = query.bind(*status);
     }
-    let rows: Vec<(IndexingAgreementId,)> = query.fetch_all(&mut **tx).await?;
+    let rows: Vec<(IndexingAgreementId,)> = query.fetch_all(executor).await?;
     Ok(rows.into_iter().map(|(id,)| id).collect())
 }
 
