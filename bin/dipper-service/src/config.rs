@@ -59,9 +59,16 @@ fn debug_endpoint(url: &Url, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Resul
     f.write_str(&endpoint_name(url))
 }
 
-fn debug_optional_endpoint(url: &Option<Url>, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+fn debug_secret_endpoint(url: &SecretUrl, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    debug_endpoint(url.expose(), f)
+}
+
+fn debug_optional_endpoint(
+    url: &Option<SecretUrl>,
+    f: &mut std::fmt::Formatter<'_>,
+) -> std::fmt::Result {
     match url {
-        Some(url) => debug_endpoint(url, f),
+        Some(url) => debug_secret_endpoint(url, f),
         None => f.write_str("None"),
     }
 }
@@ -1591,7 +1598,7 @@ pub struct ChainListenerConfig {
     #[debug(with = debug_optional_endpoint)]
     #[serde(default)]
     #[serde_as(as = "Option<serde_with::DisplayFromStr>")]
-    pub subgraph_endpoint: Option<Url>,
+    pub subgraph_endpoint: Option<SecretUrl>,
 
     /// API key for subgraph authentication (optional for local/test subgraphs).
     #[serde(default)]
@@ -1658,7 +1665,7 @@ pub struct ChainListenerConfig {
 
 impl ChainListenerConfig {
     /// The subgraph endpoint to poll when the listener is to run, or `None` when it is off.
-    pub fn running_endpoint(&self) -> Option<&Url> {
+    pub fn running_endpoint(&self) -> Option<&SecretUrl> {
         if self.enabled {
             self.subgraph_endpoint.as_ref()
         } else {
@@ -2327,9 +2334,9 @@ pub struct IndexerUrlsConfig {
     /// The indexing-payments subgraph query endpoint used to look up
     /// registered indexer URLs. Same form as `chain_listener.subgraph_endpoint`:
     /// a full query URL, gateway-served or self-hosted.
-    #[debug(with = debug_endpoint)]
+    #[debug(with = debug_secret_endpoint)]
     #[serde_as(as = "serde_with::DisplayFromStr")]
-    pub subgraph_endpoint: Url,
+    pub subgraph_endpoint: SecretUrl,
 
     /// Bearer token for the endpoint (needed for gateway-served subgraphs)
     #[serde(default)]

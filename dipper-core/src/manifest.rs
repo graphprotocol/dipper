@@ -2,7 +2,10 @@
 //! this to pick the chain for a request, and the service to check the chain a request
 //! arrives with, so both read a manifest the same way.
 
-use std::{collections::BTreeSet, time::Duration};
+use std::{
+    collections::{BTreeSet, HashSet},
+    time::Duration,
+};
 
 use graph_networks_registry::NetworksRegistry;
 use thegraph_core::{DeploymentId, alloy::primitives::ChainId};
@@ -10,6 +13,10 @@ use url::Url;
 
 /// Larger manifests are refused rather than read into memory: real ones are a few KiB.
 pub const MAX_MANIFEST_BYTES: usize = 4 * 1024 * 1024;
+
+/// Indexers refuse a manifest linking more distinct files (schema, mapping WASM, ABIs) than
+/// this, since checking each one costs them work, so no indexer could take its request on.
+pub const MAX_LINKED_FILES: usize = 1_000;
 
 /// Why a manifest could not be read from IPFS. Reqwest errors are kept without their URL,
 /// since an IPFS endpoint can carry credentials in it.
@@ -80,7 +87,8 @@ pub async fn fetch_manifest(
     String::from_utf8(body).map_err(|_| ManifestFetchError::NotUtf8)
 }
 
-/// Why a manifest does not name exactly 1 network.
+/// Why a manifest gives no network a request can use: it names none or several, or it links
+/// more files than indexers accept.
 #[derive(Debug, thiserror::Error)]
 pub enum ManifestNetworkError {
     #[error("the subgraph manifest is not valid YAML")]
@@ -89,6 +97,10 @@ pub enum ManifestNetworkError {
     NoNetwork,
     #[error("the subgraph manifest's data sources name more than 1 network: {}", .0.join(", "))]
     SeveralNetworks(Vec<String>),
+    #[error(
+        "the subgraph manifest links more than {MAX_LINKED_FILES} files, which indexers refuse"
+    )]
+    TooManyLinkedFiles,
 }
 
 /// Why a network name has no EVM chain ID in the networks registry.
@@ -100,23 +112,41 @@ pub enum NetworkLookupError {
     NotEvm { network: String, caip2_id: String },
 }
 
-/// The 1 network a subgraph manifest indexes, read from its data sources alone. That is
-/// graph-node's rule: it never reads a template's network, so a template left on another
-/// network must not get a subgraph that graph-node indexes refused here.
+/// The 1 network a subgraph manifest indexes, read from its data sources alone, as graph-node
+/// does: a template left on another network must not get a subgraph refused here. A manifest
+/// linking more files than indexers accept is refused too.
 pub fn network_from_manifest(manifest: &str) -> Result<String, ManifestNetworkError> {
     #[derive(serde::Deserialize)]
     struct Manifest {
         #[serde(default, rename = "dataSources")]
         data_sources: Vec<Source>,
+        schema: Option<serde_yaml::Value>,
+        templates: Option<serde_yaml::Value>,
     }
 
     #[derive(serde::Deserialize)]
     struct Source {
         network: Option<String>,
+        mapping: Option<serde_yaml::Value>,
     }
 
     let manifest: Manifest =
         serde_yaml::from_str(manifest).map_err(ManifestNetworkError::InvalidYaml)?;
+    let template_mappings = manifest
+        .templates
+        .as_ref()
+        .and_then(serde_yaml::Value::as_sequence)
+        .into_iter()
+        .flatten()
+        .filter_map(|template| template.get("mapping"));
+    let mappings = manifest
+        .data_sources
+        .iter()
+        .filter_map(|source| source.mapping.as_ref())
+        .chain(template_mappings);
+    if links_too_many_files(manifest.schema.as_ref(), mappings) {
+        return Err(ManifestNetworkError::TooManyLinkedFiles);
+    }
     let networks: BTreeSet<String> = manifest
         .data_sources
         .into_iter()
@@ -130,6 +160,33 @@ pub fn network_from_manifest(manifest: &str) -> Result<String, ManifestNetworkEr
             networks.into_iter().collect(),
         )),
     }
+}
+
+/// Whether more than `MAX_LINKED_FILES` distinct files are linked, counted the way indexers
+/// count them. Links are read leniently, so a manifest that parsed before still parses.
+fn links_too_many_files<'a>(
+    schema: Option<&'a serde_yaml::Value>,
+    mappings: impl Iterator<Item = &'a serde_yaml::Value>,
+) -> bool {
+    fn link(holder: &serde_yaml::Value) -> Option<&str> {
+        let path = holder.get("file")?.get("/")?.as_str()?;
+        let cid = path.strip_prefix("/ipfs/").unwrap_or(path);
+        (!cid.is_empty()).then_some(cid)
+    }
+
+    let abis = |mapping: &'a serde_yaml::Value| {
+        mapping
+            .get("abis")
+            .and_then(serde_yaml::Value::as_sequence)
+            .into_iter()
+            .flatten()
+    };
+    let mut seen = HashSet::new();
+    schema
+        .into_iter()
+        .chain(mappings.flat_map(|mapping| std::iter::once(mapping).chain(abis(mapping))))
+        .filter_map(link)
+        .any(|cid| seen.insert(cid) && seen.len() > MAX_LINKED_FILES)
 }
 
 /// The EVM chain ID for a network name or alias in the networks registry.
@@ -365,6 +422,49 @@ mod tests {
         assert!(matches!(
             network_from_manifest("not: [valid"),
             Err(ManifestNetworkError::InvalidYaml(_))
+        ));
+    }
+
+    /// A manifest on mainnet whose 1 data source links `files` distinct ABI files.
+    fn manifest_linking(files: usize) -> String {
+        let abis: String = (0..files)
+            .map(|i| format!("        - file:\n            /: /ipfs/QmAbi{i}\n"))
+            .collect();
+        format!(
+            "dataSources:\n  - kind: ethereum\n    network: mainnet\n    mapping:\n      abis:\n{abis}"
+        )
+    }
+
+    /// Indexers refuse a manifest that links more files than they accept, so no indexer
+    /// could take on a request for it.
+    #[test]
+    fn test_network_from_manifest_refuses_a_manifest_linking_too_many_files() {
+        let result = network_from_manifest(&manifest_linking(1_001));
+
+        assert!(
+            matches!(result, Err(ManifestNetworkError::TooManyLinkedFiles)),
+            "{result:?}"
+        );
+        assert_eq!(
+            network_from_manifest(&manifest_linking(1_000)).unwrap(),
+            "mainnet"
+        );
+    }
+
+    /// Indexers count the schema and each data source's and template's mapping and ABI files,
+    /// each distinct file once, so dipper counts them the same way.
+    #[test]
+    fn test_network_from_manifest_counts_each_linked_file_once_wherever_it_is() {
+        let duplicate = format!(
+            "{}templates:\n  - kind: ethereum\n    mapping:\n      file:\n        /: /ipfs/QmAbi0\n",
+            manifest_linking(1_000)
+        );
+        assert_eq!(network_from_manifest(&duplicate).unwrap(), "mainnet");
+
+        let with_schema = format!("schema:\n  file:\n    /: /ipfs/QmSchema\n{duplicate}");
+        assert!(matches!(
+            network_from_manifest(&with_schema),
+            Err(ManifestNetworkError::TooManyLinkedFiles)
         ));
     }
 
