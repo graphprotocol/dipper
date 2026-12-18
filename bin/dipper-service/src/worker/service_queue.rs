@@ -61,21 +61,29 @@ pub trait WorkerQueue {
     ) -> anyhow::Result<JobId>;
 }
 
+/// Retries allowed on the jobs whose work has to land before the indexer's window to accept
+/// closes, each sized so its budget lasts that long.
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) struct RetryBudgets {
+    /// See [`WorkerQueue::submit_offer`].
+    pub(super) submit_offer: u32,
+    /// See [`WorkerQueue::send_indexing_agreement_proposal`].
+    pub(super) proposal: u32,
+}
+
 /// The worker that processes messages from the queue.
 #[derive(Clone)]
 pub struct WorkerQueueHandle<Q> {
     queue: Q,
-    /// Retries allowed on an offer submission, sized so the budget lasts as
-    /// long as the indexer's window to accept. See [`WorkerQueue::submit_offer`].
-    submit_offer_max_retries: u32,
+    retry_budgets: RetryBudgets,
 }
 
 impl<Q> WorkerQueueHandle<Q> {
     /// Create a new instance of the worker queue handle
-    pub(super) fn new(queue: Q, submit_offer_max_retries: u32) -> Self {
+    pub(super) fn new(queue: Q, retry_budgets: RetryBudgets) -> Self {
         Self {
             queue,
-            submit_offer_max_retries,
+            retry_budgets,
         }
     }
 }
@@ -95,7 +103,7 @@ where
         priority: JobPriority,
     ) -> anyhow::Result<JobId> {
         self.queue
-            .push(
+            .push_with_max_retries(
                 Message::SendIndexingAgreementProposal(SendIndexingAgreementProposal {
                     indexer_url,
                     agreement_id,
@@ -104,6 +112,7 @@ where
                     deployment_chain_id,
                 }),
                 priority,
+                self.retry_budgets.proposal,
             )
             .await
     }
@@ -178,7 +187,7 @@ where
                     deployment_chain_id,
                 }),
                 priority,
-                self.submit_offer_max_retries,
+                self.retry_budgets.submit_offer,
             )
             .await
     }
@@ -271,7 +280,7 @@ mod tests {
                 ],
                 ..RecordingQueue::default()
             },
-            4,
+            RetryBudgets::default(),
         );
 
         let queued = queue.queued_reassessments().await.unwrap();
@@ -280,7 +289,13 @@ mod tests {
     }
 
     fn handle(max_retries: u32) -> WorkerQueueHandle<RecordingQueue> {
-        WorkerQueueHandle::new(RecordingQueue::default(), max_retries)
+        WorkerQueueHandle::new(
+            RecordingQueue::default(),
+            RetryBudgets {
+                submit_offer: max_retries,
+                proposal: max_retries + 1,
+            },
+        )
     }
 
     /// The budget the worker sized from the acceptance window has to reach the
@@ -308,10 +323,10 @@ mod tests {
         assert_eq!(*queue.queue.pushes.lock().unwrap(), vec![Some(4)]);
     }
 
-    /// A proposal has no deadline of its own to spend retries against, so it
-    /// keeps the queue-wide budget.
+    /// A proposal retried after a failed database read is worth sending until its acceptance
+    /// window closes, so it carries the budget sized from that window, not the queue default.
     #[tokio::test]
-    async fn a_proposal_keeps_the_queue_default_retry_budget() {
+    async fn a_proposal_carries_the_window_sized_retry_budget() {
         //* Arrange
         let queue = handle(4);
 
@@ -329,6 +344,6 @@ mod tests {
             .unwrap();
 
         //* Assert
-        assert_eq!(*queue.queue.pushes.lock().unwrap(), vec![None]);
+        assert_eq!(*queue.queue.pushes.lock().unwrap(), vec![Some(5)]);
     }
 }
