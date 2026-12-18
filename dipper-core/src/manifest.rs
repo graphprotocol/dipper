@@ -468,6 +468,51 @@ mod tests {
         ));
     }
 
+    /// Indexers count a data source's mapping file and each template's mapping and ABI files
+    /// too, so each of these pushes a manifest already at the limit over it.
+    #[test]
+    fn test_network_from_manifest_counts_every_place_a_file_is_linked() {
+        let at_limit = manifest_linking(1_000);
+        let one_more = [
+            format!("{at_limit}      file:\n        /: /ipfs/QmWasm\n"),
+            format!(
+                "{at_limit}templates:\n  - kind: ethereum\n    mapping:\n      file:\n        /: /ipfs/QmTemplateWasm\n"
+            ),
+            format!(
+                "{at_limit}templates:\n  - kind: ethereum\n    mapping:\n      abis:\n        - file:\n            /: /ipfs/QmTemplateAbi\n"
+            ),
+        ];
+
+        for manifest in &one_more {
+            assert!(
+                matches!(
+                    network_from_manifest(manifest),
+                    Err(ManifestNetworkError::TooManyLinkedFiles)
+                ),
+                "{manifest}"
+            );
+        }
+    }
+
+    /// Indexers strip a leading /ipfs/ and skip empty links, so a bare copy of a linked file
+    /// or an empty link does not count as another file.
+    #[test]
+    fn test_network_from_manifest_counts_links_the_way_indexers_compare_them() {
+        let at_limit = manifest_linking(1_000);
+
+        for link in ["QmAbi0", "", "/ipfs/"] {
+            let manifest = format!(
+                "{at_limit}templates:\n  - kind: ethereum\n    mapping:\n      file:\n        /: '{link}'\n"
+            );
+
+            assert_eq!(
+                network_from_manifest(&manifest).unwrap(),
+                "mainnet",
+                "{link:?}"
+            );
+        }
+    }
+
     #[test]
     fn test_chain_id_for_network_accepts_ids_and_aliases() {
         let registry = registry();
