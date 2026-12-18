@@ -305,7 +305,7 @@ mod tests {
 
     use super::*;
     use crate::{
-        chain_client::AgreementOnChain,
+        chain_client::{AgreementOnChain, StubChainClient},
         indexer_rpc_client::compute_on_chain_id,
         registry::{
             IndexingAgreement, IndexingAgreementTerms, IndexingAgreementTermsMetadata,
@@ -366,7 +366,7 @@ mod tests {
     }
 
     #[async_trait]
-    impl ChainClient for MockChainClient {
+    impl StubChainClient for MockChainClient {
         async fn offer_via_manager(
             &self,
             _rca: &dipper_rpc::indexer::indexer_client::sol::RecurringCollectionAgreement,
@@ -401,20 +401,6 @@ mod tests {
             self.on_chain.store(false, Ordering::SeqCst);
             Ok(Some(B256::repeat_byte(0xcd)))
         }
-        async fn reconcile_provider(
-            &self,
-            _collector: Address,
-            _provider: Address,
-        ) -> Result<Option<B256>, ChainClientError> {
-            unimplemented!()
-        }
-        async fn reconcile_agreement(
-            &self,
-            _collector: Address,
-            _agreement_id: &[u8; 16],
-        ) -> Result<Option<B256>, ChainClientError> {
-            unimplemented!()
-        }
         async fn agreement_on_chain(
             &self,
             _agreement_id: &[u8; 16],
@@ -422,9 +408,6 @@ mod tests {
             Ok(AgreementOnChain::live_if(
                 self.on_chain.load(Ordering::SeqCst),
             ))
-        }
-        async fn latest_block_timestamp(&self) -> Result<u64, ChainClientError> {
-            unimplemented!()
         }
     }
 

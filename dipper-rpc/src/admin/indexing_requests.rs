@@ -1,4 +1,4 @@
-use dipper_core::ids::IndexingRequestId;
+use dipper_core::{ids::IndexingRequestId, status::request as name};
 use jsonrpsee::{core::RpcResult, proc_macros::rpc};
 use thegraph_core::{
     DeploymentId,
@@ -210,9 +210,9 @@ impl serde::Serialize for IndexingRequestStatus {
         S: serde::Serializer,
     {
         let status = match self {
-            IndexingRequestStatus::Open => "OPEN",
-            IndexingRequestStatus::Canceled => "CANCELED",
-            IndexingRequestStatus::Unknown => "UNKNOWN",
+            IndexingRequestStatus::Open => name::OPEN,
+            IndexingRequestStatus::Canceled => name::CANCELED,
+            IndexingRequestStatus::Unknown => name::UNKNOWN,
         };
         serializer.serialize_str(status)
     }
@@ -224,9 +224,9 @@ impl<'de> serde::Deserialize<'de> for IndexingRequestStatus {
         D: serde::Deserializer<'de>,
     {
         let status = String::deserialize(deserializer)?;
-        let status = if status.eq_ignore_ascii_case("OPEN") {
+        let status = if status.eq_ignore_ascii_case(name::OPEN) {
             IndexingRequestStatus::Open
-        } else if status.eq_ignore_ascii_case("CANCELED") {
+        } else if status.eq_ignore_ascii_case(name::CANCELED) {
             IndexingRequestStatus::Canceled
         } else {
             IndexingRequestStatus::Unknown
@@ -243,8 +243,35 @@ mod tests {
         signed_message::ToSolStruct,
     };
 
-    use super::SetIndexingTargetCandidates;
+    use super::{IndexingRequestStatus, SetIndexingTargetCandidates};
     use crate::admin::eip712_domain;
+
+    /// The JSON the admin API sends for each status, and reads back in any case.
+    #[test]
+    fn each_status_is_sent_and_read_by_its_name() {
+        let statuses = [
+            (IndexingRequestStatus::Open, "OPEN"),
+            (IndexingRequestStatus::Canceled, "CANCELED"),
+        ];
+
+        for (status, name) in statuses {
+            let json = format!("\"{name}\"");
+            assert_eq!(serde_json::to_string(&status).unwrap(), json);
+            assert_eq!(
+                serde_json::from_str::<IndexingRequestStatus>(&json).unwrap(),
+                status
+            );
+            let lower = json.to_lowercase();
+            assert_eq!(
+                serde_json::from_str::<IndexingRequestStatus>(&lower).unwrap(),
+                status
+            );
+        }
+        let unknown = IndexingRequestStatus::Unknown;
+        assert_eq!(serde_json::to_string(&unknown).unwrap(), r#""UNKNOWN""#);
+        let other = serde_json::from_str::<IndexingRequestStatus>(r#""UNKNOWN""#).unwrap();
+        assert_eq!(other, unknown);
+    }
 
     /// The hash an operator signs for a request, on the dipper serving `protocol_chain`.
     fn signing_hash(protocol_chain: u64, num_candidates: Option<usize>, signed_at: u64) -> B256 {

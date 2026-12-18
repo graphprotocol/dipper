@@ -223,17 +223,18 @@ pub enum Status {
 
 impl std::fmt::Display for Status {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        use dipper_core::status::agreement as name;
         let status = match self {
-            Status::Created => "CREATED",
-            Status::Unresponsive => "UNRESPONSIVE",
-            Status::CanceledByRequester => "CANCELED_BY_REQUESTER",
-            Status::CanceledByIndexer => "CANCELED_BY_INDEXER",
-            Status::Expired => "EXPIRED",
-            Status::AcceptedOnChain => "ACCEPTED_ON_CHAIN",
-            Status::Rejected => "REJECTED",
-            Status::AbandonedByIndexer => "ABANDONED_BY_INDEXER",
-            Status::Cancelling => "CANCELLING",
-            Status::Unknown => "UNKNOWN",
+            Status::Created => name::CREATED,
+            Status::Unresponsive => name::UNRESPONSIVE,
+            Status::CanceledByRequester => name::CANCELED_BY_REQUESTER,
+            Status::CanceledByIndexer => name::CANCELED_BY_INDEXER,
+            Status::Expired => name::EXPIRED,
+            Status::AcceptedOnChain => name::ACCEPTED_ON_CHAIN,
+            Status::Rejected => name::REJECTED,
+            Status::AbandonedByIndexer => name::ABANDONED_BY_INDEXER,
+            Status::Cancelling => name::CANCELLING,
+            Status::Unknown => name::UNKNOWN,
         };
         f.write_str(status)
     }
@@ -376,6 +377,28 @@ mod tests {
     use thegraph_core::alloy::primitives::{U256, address};
 
     use super::*;
+
+    /// The database stores each status as its number, and logs and the admin API show its name.
+    #[test]
+    fn each_status_keeps_its_stored_number_and_name() {
+        let statuses = [
+            (Status::Created, -1, "CREATED"),
+            (Status::Unresponsive, 1, "UNRESPONSIVE"),
+            (Status::CanceledByRequester, 3, "CANCELED_BY_REQUESTER"),
+            (Status::CanceledByIndexer, 4, "CANCELED_BY_INDEXER"),
+            (Status::Expired, 5, "EXPIRED"),
+            (Status::AcceptedOnChain, 6, "ACCEPTED_ON_CHAIN"),
+            (Status::Rejected, 7, "REJECTED"),
+            (Status::AbandonedByIndexer, 8, "ABANDONED_BY_INDEXER"),
+            (Status::Cancelling, 9, "CANCELLING"),
+            (Status::Unknown, i32::MAX, "UNKNOWN"),
+        ];
+
+        for (status, stored, name) in statuses {
+            assert_eq!(status as i32, stored, "{status:?}");
+            assert_eq!(status.to_string(), name, "{status:?}");
+        }
+    }
 
     #[test]
     fn test_terms_serde_round_trip() {

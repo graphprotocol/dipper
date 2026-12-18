@@ -36,10 +36,7 @@ pub trait WorkerQueue {
     ) -> anyhow::Result<JobId>;
 
     /// The requests a reassessment job is queued, waiting to retry or running for.
-    /// Default: none, so mocks need not override.
-    async fn queued_reassessments(&self) -> anyhow::Result<HashSet<IndexingRequestId>> {
-        Ok(HashSet::new())
-    }
+    async fn queued_reassessments(&self) -> anyhow::Result<HashSet<IndexingRequestId>>;
 
     /// Check on-chain an agreement dipper rejected or cancelled that was accepted anyway, and
     /// move it back into `Cancelling` if it is live, recording `accept`.

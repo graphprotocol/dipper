@@ -445,6 +445,73 @@ impl ServiceOff {
 }
 
 impl Config {
+    /// Refuses a config with a section dipper can't run with, naming the first one found. The
+    /// `chain_client` section is left to `required_chain_client`, which `main` calls after logging
+    /// the services that are off. The consumer warning reaches `warn` even if a later check fails.
+    pub fn validate(&self, warn: impl FnOnce(&str)) -> Result<(), String> {
+        self.dips
+            .validate()
+            .map_err(|err| format!("invalid dips agreement config: {err}"))?;
+        if let Some(events_conf) = &self.event_streaming_config {
+            events_conf
+                .validate()
+                .map_err(|err| format!("invalid event streaming config: {err}"))?;
+        }
+        if let Some(consumer_conf) = &self.indexing_request_consumer {
+            consumer_conf
+                .validate()
+                .map_err(|err| format!("invalid indexing request consumer config: {err}"))?;
+        }
+        if let Some(warning) = self.consumer_requester_warning() {
+            warn(&warning);
+        }
+        self.health
+            .validate(self.admin_rpc.listen_addr)
+            .map_err(|err| format!("invalid health config: {err}"))?;
+        if let Some(liveness_conf) = &self.liveness_checker {
+            liveness_conf
+                .validate()
+                .map_err(|err| format!("invalid liveness checker config: {err}"))?;
+        }
+        self.request_chain_check
+            .validate()
+            .map_err(|err| format!("invalid request chain check config: {err}"))?;
+        if let Some(watcher_conf) = &self.dips_info_watcher {
+            watcher_conf
+                .validate()
+                .map_err(|err| format!("invalid DIPs info watcher config: {err}"))?;
+        }
+        self.suggested_minimums
+            .validate()
+            .map_err(|err| format!("invalid suggested minimums config: {err}"))?;
+        self.validate_chain_listener()
+            .map_err(|err| format!("invalid chain listener config: {err}"))?;
+        self.validate_expiration_and_reassignment()
+            .map_err(|err| format!("invalid config: {err}"))?;
+        // Before connecting, so a pool too small for the worker loops is refused at once rather
+        // than after the RPC, database and indexer URL startup steps.
+        self.validate_db_pool()
+            .map_err(|err| format!("invalid config: {err}"))
+    }
+
+    /// The chain client settings, which dipper can't start without: it signs agreements under the
+    /// RecurringCollector's EIP-712 domain, read on-chain, and settles offers on-chain, so it
+    /// needs a deployed contract and a reachable RPC provider.
+    pub fn required_chain_client(&self) -> Result<&ChainClientConfig, String> {
+        let Some(chain_client) = self.chain_client.as_ref().filter(|cfg| cfg.enabled) else {
+            return Err(
+                "chain_client must be enabled with at least one RPC provider and a deployed \
+                 recurring_collector: dipper fetches the RecurringCollector EIP-712 domain \
+                 on-chain and cannot sign agreements without it"
+                    .to_string(),
+            );
+        };
+        chain_client
+            .validate()
+            .map_err(|err| format!("invalid chain client config: {err}"))?;
+        Ok(chain_client)
+    }
+
     /// Refuses a config that leaves the chain listener out without saying so. Without the listener
     /// an accepted offer looks unanswered, so it may only be off when the config says so.
     pub fn validate_chain_listener(&self) -> Result<(), String> {
@@ -2411,133 +2478,50 @@ pub struct IndexingAgreementChainPrices {
 }
 
 impl IndexingAgreementConfig {
-    pub fn data_service(&self) -> Address {
-        self.data_service
-    }
-
-    pub fn recurring_collector(&self) -> Address {
-        self.recurring_collector
-    }
-
-    pub fn recurring_agreement_manager(&self) -> Address {
-        self.recurring_agreement_manager
-    }
-
-    pub fn max_agreement_grt_per_30_days(&self) -> f64 {
-        self.max_agreement_grt_per_30_days
-    }
-
-    pub fn max_seconds_per_collection(&self) -> u32 {
-        self.max_seconds_per_collection
-    }
-
-    pub fn min_seconds_per_collection(&self) -> u32 {
-        self.min_seconds_per_collection
-    }
-
-    pub fn duration_seconds(&self) -> u64 {
-        self.duration_seconds
-    }
-
-    pub fn deadline_seconds(&self) -> u64 {
-        self.deadline_seconds
-    }
-
     /// The base-price ceiling for a chain: its own entry, or the fallback when it has none.
     pub fn max_grt_per_30_days_for(&self, chain: &str) -> f64 {
         self.base_price_ceilings.for_chain(chain)
     }
-
-    pub fn max_grt_per_billion_entities_per_30_days(&self) -> f64 {
-        self.max_grt_per_billion_entities_per_30_days
-    }
-
-    pub fn declined_indexer_lookback_days(&self) -> i32 {
-        self.declined_indexer_lookback_days
-    }
-
-    pub fn price_rejection_lookback_days(&self) -> i32 {
-        self.price_rejection_lookback_days
-    }
-
-    pub fn transient_rejection_lookback_minutes(&self) -> i32 {
-        self.transient_rejection_lookback_minutes
-    }
-
-    pub fn uncertain_rejection_lookback_days(&self) -> i32 {
-        self.uncertain_rejection_lookback_days
-    }
-
-    pub fn unresponsive_indexer_lookback_days(&self) -> i32 {
-        self.unresponsive_indexer_lookback_days
-    }
-
-    pub fn non_accepting_test_interval_minutes(&self) -> i32 {
-        self.non_accepting_test_interval_minutes
-    }
-
-    pub fn mass_unresponsive_trip_fraction(&self) -> f64 {
-        self.mass_unresponsive_trip_fraction
-    }
-
-    pub fn mass_unresponsive_reset_fraction(&self) -> f64 {
-        self.mass_unresponsive_reset_fraction
-    }
-
-    pub fn dips_accepting_snapshot_max_age_hours(&self) -> i64 {
-        self.dips_accepting_snapshot_max_age_hours
-    }
-
-    pub fn dips_accepting_cache_ttl_seconds(&self) -> u64 {
-        self.dips_accepting_cache_ttl_seconds
-    }
-
-    pub fn max_in_flight_offers_per_indexer(&self) -> Option<u32> {
-        self.max_in_flight_offers_per_indexer
-    }
-
-    pub fn max_in_flight_offers_total(&self) -> Option<u32> {
-        self.max_in_flight_offers_total
-    }
 }
 
-impl From<DipsAgreementConfig>
-    for (
+impl DipsAgreementConfig {
+    /// The agreement settings and the per-chain prices the service runs with, built from the
+    /// DIPs section of the config file.
+    pub fn into_runtime(
+        self,
+    ) -> (
         Arc<IndexingAgreementConfig>,
         Arc<BTreeMap<ChainId, IndexingAgreementChainPrices>>,
-    )
-{
-    fn from(value: DipsAgreementConfig) -> Self {
+    ) {
         let config = IndexingAgreementConfig {
-            data_service: value.data_service,
-            recurring_collector: value.recurring_collector,
-            recurring_agreement_manager: value.recurring_agreement_manager,
-            max_agreement_grt_per_30_days: value.max_agreement_grt_per_30_days,
-            max_seconds_per_collection: value.max_seconds_per_collection,
-            min_seconds_per_collection: value.min_seconds_per_collection,
-            duration_seconds: value.duration_seconds.unwrap_or(u64::MAX),
-            deadline_seconds: value.deadline_seconds,
+            data_service: self.data_service,
+            recurring_collector: self.recurring_collector,
+            recurring_agreement_manager: self.recurring_agreement_manager,
+            max_agreement_grt_per_30_days: self.max_agreement_grt_per_30_days,
+            max_seconds_per_collection: self.max_seconds_per_collection,
+            min_seconds_per_collection: self.min_seconds_per_collection,
+            duration_seconds: self.duration_seconds.unwrap_or(u64::MAX),
+            deadline_seconds: self.deadline_seconds,
             base_price_ceilings: Arc::new(BasePriceCeilings::new(
-                value.max_grt_per_30_days,
-                value.fallback_max_grt_per_30_days,
+                self.max_grt_per_30_days,
+                self.fallback_max_grt_per_30_days,
                 built_in_minimums(),
             )),
-            max_grt_per_billion_entities_per_30_days: value
-                .max_grt_per_billion_entities_per_30_days,
-            declined_indexer_lookback_days: value.declined_indexer_lookback_days,
-            price_rejection_lookback_days: value.price_rejection_lookback_days,
-            transient_rejection_lookback_minutes: value.transient_rejection_lookback_minutes,
-            uncertain_rejection_lookback_days: value.uncertain_rejection_lookback_days,
-            unresponsive_indexer_lookback_days: value.unresponsive_indexer_lookback_days,
-            non_accepting_test_interval_minutes: value.non_accepting_test_interval_minutes,
-            mass_unresponsive_trip_fraction: value.mass_unresponsive_trip_fraction,
-            mass_unresponsive_reset_fraction: value.mass_unresponsive_reset_fraction,
-            dips_accepting_snapshot_max_age_hours: value.dips_accepting_snapshot_max_age_hours,
-            dips_accepting_cache_ttl_seconds: value.dips_accepting_cache_ttl_seconds,
-            max_in_flight_offers_per_indexer: value.max_in_flight_offers_per_indexer,
-            max_in_flight_offers_total: value.max_in_flight_offers_total,
+            max_grt_per_billion_entities_per_30_days: self.max_grt_per_billion_entities_per_30_days,
+            declined_indexer_lookback_days: self.declined_indexer_lookback_days,
+            price_rejection_lookback_days: self.price_rejection_lookback_days,
+            transient_rejection_lookback_minutes: self.transient_rejection_lookback_minutes,
+            uncertain_rejection_lookback_days: self.uncertain_rejection_lookback_days,
+            unresponsive_indexer_lookback_days: self.unresponsive_indexer_lookback_days,
+            non_accepting_test_interval_minutes: self.non_accepting_test_interval_minutes,
+            mass_unresponsive_trip_fraction: self.mass_unresponsive_trip_fraction,
+            mass_unresponsive_reset_fraction: self.mass_unresponsive_reset_fraction,
+            dips_accepting_snapshot_max_age_hours: self.dips_accepting_snapshot_max_age_hours,
+            dips_accepting_cache_ttl_seconds: self.dips_accepting_cache_ttl_seconds,
+            max_in_flight_offers_per_indexer: self.max_in_flight_offers_per_indexer,
+            max_in_flight_offers_total: self.max_in_flight_offers_total,
         };
-        let prices = value
+        let prices = self
             .pricing_table
             .into_iter()
             .map(|(chain_id, prices)| {
@@ -3102,17 +3086,20 @@ mod tests {
         assert_eq!(conf.validate(), Ok(()));
     }
 
-    /// The agreement settings in the example configmap must still start dipper once its
-    /// placeholders for contracts not yet deployed are filled in.
+    /// The example configmap must pass every check startup makes once its placeholders for
+    /// contracts not yet deployed are filled in.
     #[test]
-    fn the_example_configmap_dips_section_passes_validation() {
-        let mut dips = example_config()["dips"].clone();
-        dips["recurring_collector"] = "0x2222222222222222222222222222222222222222".into();
-        dips["recurring_agreement_manager"] = "0x3333333333333333333333333333333333333333".into();
-        let conf: DipsAgreementConfig =
-            serde_json::from_value(dips).expect("the example's dips section parses");
+    fn the_example_configmap_passes_every_startup_check() {
+        let config = example_config_edited(|_| {});
+        let mut warnings = Vec::new();
 
-        assert_eq!(conf.validate(), Ok(()));
+        let checked = config.validate(|warning| warnings.push(warning.to_string()));
+
+        assert_eq!(checked, Ok(()));
+        assert!(warnings.is_empty(), "{warnings:?}");
+        config
+            .required_chain_client()
+            .expect("the example's chain_client section passes");
     }
 
     #[test]
@@ -3131,8 +3118,7 @@ mod tests {
         .expect("deserialization");
         // Unset, the fallback is the highest default chain ceiling (arbitrum-one's).
         assert_eq!(conf.fallback_max_grt_per_30_days, None);
-        let (agreement_conf, _) =
-            <(Arc<IndexingAgreementConfig>, Arc<BTreeMap<ChainId, _>>)>::from(conf);
+        let (agreement_conf, _) = conf.into_runtime();
         assert_eq!(agreement_conf.max_grt_per_30_days_for("mainnet"), 450.0);
         assert_eq!(agreement_conf.max_grt_per_30_days_for("gnosis"), 1800.0);
     }
@@ -3370,27 +3356,24 @@ mod tests {
         );
         assert_eq!(config.non_accepting_test_interval_minutes, 60);
 
-        // Test the From conversion - None should map to u64::MAX
-        let (agreement_config, _) = <(
-            Arc<IndexingAgreementConfig>,
-            Arc<BTreeMap<u64, IndexingAgreementChainPrices>>,
-        )>::from(config);
+        // Test the conversion - None should map to u64::MAX
+        let (agreement_config, _) = config.into_runtime();
         assert_eq!(
-            agreement_config.duration_seconds(),
+            agreement_config.duration_seconds,
             u64::MAX,
             "duration_seconds None should convert to u64::MAX"
         );
         assert_eq!(
-            agreement_config.max_in_flight_offers_per_indexer(),
+            agreement_config.max_in_flight_offers_per_indexer,
             Some(5),
-            "per-indexer cap should survive the From conversion"
+            "per-indexer cap should survive the conversion"
         );
         assert_eq!(
-            agreement_config.max_in_flight_offers_total(),
+            agreement_config.max_in_flight_offers_total,
             Some(100),
-            "total cap should survive the From conversion"
+            "total cap should survive the conversion"
         );
-        assert_eq!(agreement_config.non_accepting_test_interval_minutes(), 60);
+        assert_eq!(agreement_config.non_accepting_test_interval_minutes, 60);
     }
 
     /// With no time between test offers, an indexer that stopped accepting would never be held
@@ -4354,6 +4337,31 @@ mod tests {
         assert_eq!(warning(None, &[OPERATOR]), None, "no consumer, no warning");
     }
 
+    /// Startup logs the warning about the Kafka consumer's requester before it checks the sections
+    /// after the consumer's, so the warning shows even when one of those is refused.
+    #[test]
+    fn the_consumer_warning_comes_before_a_later_section_is_refused() {
+        let config = example_config_edited(|config| {
+            config["indexing_request_consumer"] = serde_json::json!({
+                "kafka": { "brokers": ["localhost:9092"], "topic": "t" },
+                "requested_by": "0x1111111111111111111111111111111111111111",
+            });
+            config["health"]["listen_addr"] = config["admin_rpc"]["listen_addr"].clone();
+        });
+        let mut warnings = Vec::new();
+
+        let err = config
+            .validate(|warning| warnings.push(warning.to_string()))
+            .expect_err("the health endpoint shares the admin RPC's port");
+
+        assert!(err.starts_with("invalid health config: "), "{err}");
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(
+            warnings[0].starts_with("indexing_request_consumer.requested_by"),
+            "{warnings:?}"
+        );
+    }
+
     /// Without the listener dipper never learns an offer was accepted, so leaving the section out
     /// must stop startup rather than run with it silently off.
     #[test]
@@ -5120,6 +5128,30 @@ mod tests {
         assert_eq!(with(12), Ok(()));
         let err = with(13).expect_err("too close to the takeover's wait");
         assert!(err.contains("at most 12s"), "{err}");
+    }
+
+    /// Dipper can't sign agreements without the chain client, so startup refuses a config that
+    /// leaves it out or turns it off, as well as one whose own settings are refused.
+    #[test]
+    fn startup_refuses_a_chain_client_that_is_missing_off_or_invalid() {
+        let refusal = |edit: fn(&mut serde_json::Value)| {
+            example_config_edited(edit)
+                .required_chain_client()
+                .map(|_| ())
+                .expect_err("the chain client is refused")
+        };
+
+        let missing = refusal(|config| remove_sections(config, &["chain_client"]));
+        let off = refusal(|config| config["chain_client"]["enabled"] = false.into());
+        let invalid = refusal(|config| config["chain_client"]["request_timeout"] = 13.into());
+
+        for err in [&missing, &off] {
+            assert!(err.starts_with("chain_client must be enabled"), "{err}");
+        }
+        assert!(
+            invalid.starts_with("invalid chain client config: chain_client.request_timeout"),
+            "{invalid}"
+        );
     }
 
     #[test]

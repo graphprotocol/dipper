@@ -8,6 +8,8 @@ use dipper_iisa::CandidateSelection;
 use time::OffsetDateTime;
 use tokio::{sync::watch, task::JoinSet};
 
+#[cfg(test)]
+pub use super::service_queue_stub::StubWorkerQueue;
 use super::{
     context::{Ctx, InnerCtx},
     handlers::{
@@ -413,7 +415,7 @@ where
     // A proposal or offer is worth retrying for as long as the indexer can still accept it, so
     // each budget comes from that window. Sized on the job's shortest backoff, it cannot run out
     // early whichever failure the job keeps hitting.
-    let acceptance_window = Duration::from_secs(agreement_conf.deadline_seconds());
+    let acceptance_window = Duration::from_secs(agreement_conf.deadline_seconds);
     let retry_budgets = RetryBudgets {
         submit_offer: retries_within_window(
             acceptance_window,

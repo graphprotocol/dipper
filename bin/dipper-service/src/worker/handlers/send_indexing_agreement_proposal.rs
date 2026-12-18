@@ -820,8 +820,7 @@ mod tests {
         async fn apply_reconciliation(
             &self,
             _id: &IndexingAgreementId,
-            _apply_accept: bool,
-            _cancel: Option<crate::registry::CancelKind>,
+            _change: crate::registry::Reconciliation,
         ) -> crate::registry::Result<crate::registry::ReconciliationOutcome> {
             Ok(crate::registry::ReconciliationOutcome {
                 did_accept: false,
@@ -903,28 +902,7 @@ mod tests {
     }
 
     #[async_trait]
-    impl IndexingRequestRegistry for MockRegistry {
-        async fn set_indexing_target_candidates(
-            &self,
-            _requested_by: thegraph_core::alloy::primitives::Address,
-            _deployment_id: DeploymentId,
-            _deployment_chain_id: ChainId,
-            _num_candidates: usize,
-        ) -> crate::registry::Result<crate::registry::SetTargetOutcome> {
-            Ok(crate::registry::SetTargetOutcome::Inserted {
-                id: IndexingRequestId::new(),
-            })
-        }
-
-        async fn get_indexing_requests_page(
-            &self,
-            _after: Option<IndexingRequestId>,
-            _status: Option<crate::registry::IndexingRequestStatus>,
-            _limit: u32,
-        ) -> crate::registry::Result<crate::registry::RequestsPage> {
-            Ok(crate::registry::RequestsPage::default())
-        }
-
+    impl crate::registry::StubIndexingRequestRegistry for MockRegistry {
         async fn get_indexing_request_by_id(
             &self,
             _id: &IndexingRequestId,
@@ -936,28 +914,6 @@ mod tests {
                 ));
             }
             Ok(state.request.clone())
-        }
-
-        async fn get_indexing_requests_by_deployment_id(
-            &self,
-            _deployment_id: &DeploymentId,
-        ) -> crate::registry::Result<Vec<IndexingRequest>> {
-            Ok(vec![])
-        }
-
-        async fn get_open_indexing_requests_for_reassessment(
-            &self,
-            _min_age_seconds: i64,
-            _batch_size: i64,
-        ) -> crate::registry::Result<Vec<IndexingRequest>> {
-            Ok(vec![])
-        }
-        async fn get_short_requests_on_deployments_with_ended_agreements(
-            &self,
-            _since_seconds: i64,
-            _batch_size: i64,
-        ) -> crate::registry::Result<Vec<crate::registry::IndexingRequest>> {
-            unimplemented!()
         }
     }
 
@@ -1022,19 +978,7 @@ mod tests {
     }
 
     #[async_trait]
-    impl WorkerQueue for MockQueue {
-        async fn send_indexing_agreement_proposal(
-            &self,
-            _indexer_url: Url,
-            _agreement_id: IndexingAgreementId,
-            _indexing_request_id: IndexingRequestId,
-            _deployment_id: DeploymentId,
-            _deployment_chain_id: ChainId,
-            _priority: JobPriority,
-        ) -> anyhow::Result<JobId> {
-            Ok(JobId::default())
-        }
-
+    impl crate::worker::service::StubWorkerQueue for MockQueue {
         async fn reassess_indexing_request(
             &self,
             request_id: IndexingRequestId,
@@ -1052,15 +996,6 @@ mod tests {
                 .reassess_calls
                 .push((request_id, deployment_id, chain_id, num_candidates));
             Ok(JobId::default())
-        }
-
-        async fn cancel_rejected_agreement_on_chain(
-            &self,
-            _agreement_id: IndexingAgreementId,
-            _accept: Option<crate::worker::service::ChainAccept>,
-            _priority: JobPriority,
-        ) -> anyhow::Result<JobId> {
-            unimplemented!()
         }
 
         async fn submit_offer(
