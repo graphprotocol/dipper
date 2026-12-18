@@ -294,15 +294,21 @@ pub async fn main() -> anyhow::Result<()> {
         let subgraph_endpoint = conf.indexer_urls.subgraph_endpoint;
         let api_key = conf.indexer_urls.api_key;
 
+        let subgraph = subgraph::Client::new(
+            subgraph_endpoint,
+            api_key,
+            network::service::indexer_urls::QUERY_TIMEOUT,
+        )
+        .map_err(|err| {
+            anyhow::anyhow!(
+                "failed to build the indexer URLs subgraph client: {}",
+                crate::log_text::with_causes(&err)
+            )
+        })?;
+
         // Fetch the initial snapshot with bounded exponential-backoff retries.
         // The subgraph may be temporarily unavailable (e.g. during a chain halt).
         let init_snapshot = {
-            let client = reqwest::Client::builder()
-                .timeout(std::time::Duration::from_secs(30))
-                .build()
-                .expect("failed to build HTTP client");
-            let subgraph =
-                subgraph::Client::new(client, subgraph_endpoint.clone(), api_key.clone());
             let mut attempt: u32 = 0;
             loop {
                 match network::service::indexer_urls::fetch_allowed(&subgraph, addresses).await {
@@ -346,8 +352,7 @@ pub async fn main() -> anyhow::Result<()> {
 
         network::service::indexer_urls::new(
             network::service::indexer_urls::Ctx {
-                endpoint: subgraph_endpoint,
-                api_key,
+                subgraph,
                 update_interval: conf.indexer_urls.update_interval,
                 addresses,
             },
@@ -499,16 +504,31 @@ pub async fn main() -> anyhow::Result<()> {
     };
     // Spawned into the task tree below rather than detached, so a dead cache
     // restarts the process instead of quietly serving stale entity counts.
-    let entity_count_service = running_chain_listener.as_ref().map(|(cl_conf, endpoint)| {
-        network::service::entity_count_cache::new(network::service::entity_count_cache::Ctx {
-            cache: entity_count_cache.clone(),
-            endpoint: endpoint.clone(),
-            api_key: cl_conf.subgraph_api_key.clone(),
-            // Entity counts change slowly (once per collection epoch).
-            // Refresh hourly to balance freshness and query cost.
-            interval: std::time::Duration::from_secs(3600),
-        })
-    });
+    let entity_count_service = match running_chain_listener.as_ref() {
+        Some((cl_conf, endpoint)) => {
+            let subgraph = subgraph::Client::new(
+                endpoint.clone(),
+                cl_conf.subgraph_api_key.clone(),
+                network::service::entity_count_cache::QUERY_TIMEOUT,
+            )
+            .map_err(|err| {
+                anyhow::anyhow!(
+                    "failed to build the entity count cache subgraph client: {}",
+                    crate::log_text::with_causes(&err)
+                )
+            })?;
+            Some(network::service::entity_count_cache::new(
+                network::service::entity_count_cache::Ctx {
+                    cache: entity_count_cache.clone(),
+                    subgraph,
+                    // Entity counts change slowly (once per collection epoch).
+                    // Refresh hourly to balance freshness and query cost.
+                    interval: std::time::Duration::from_secs(3600),
+                },
+            ))
+        }
+        None => None,
+    };
 
     // - The Subgraph Indexing Agreements Events emitter
     // Optional, enabled by the config
@@ -627,7 +647,13 @@ pub async fn main() -> anyhow::Result<()> {
                 bypass_chain_clock_defenses: chain_listener_conf.bypass_chain_clock_defenses,
             };
             let event_source =
-                network::service::chain_events::SubgraphEventSource::new(event_source_config);
+                network::service::chain_events::SubgraphEventSource::new(event_source_config)
+                    .map_err(|err| {
+                        anyhow::anyhow!(
+                            "failed to build the chain listener subgraph client: {}",
+                            crate::log_text::with_causes(&err)
+                        )
+                    })?;
 
             let ctx = network::service::chain_listener::Ctx {
                 registry: registry.clone(),
