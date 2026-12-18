@@ -437,6 +437,15 @@ const ACCEPT_FROM: &[IndexingAgreementStatus] = &[
     IndexingAgreementStatus::Expired,
 ];
 
+/// Statuses dipper marks `Cancelling` before sending an on-chain cancel: an agreement in any of
+/// them may be live on-chain.
+const CANCELLING_FROM: &[IndexingAgreementStatus] = &[
+    IndexingAgreementStatus::Created,
+    IndexingAgreementStatus::AcceptedOnChain,
+    IndexingAgreementStatus::Rejected,
+    IndexingAgreementStatus::Expired,
+];
+
 /// Statuses an on-chain cancel by dipper ends.
 const CANCEL_BY_REQUESTER_FROM: &[IndexingAgreementStatus] = &[
     IndexingAgreementStatus::Created,
@@ -1388,12 +1397,7 @@ impl PgRegistry {
         self.set_status_from(
             agreement_id,
             IndexingAgreementStatus::Cancelling,
-            &[
-                IndexingAgreementStatus::Created,
-                IndexingAgreementStatus::AcceptedOnChain,
-                IndexingAgreementStatus::Rejected,
-                IndexingAgreementStatus::Expired,
-            ],
+            CANCELLING_FROM,
         )
         .await
     }
@@ -1561,13 +1565,18 @@ impl PgRegistry {
         new_status: IndexingAgreementStatus,
         allowed_from: &[IndexingAgreementStatus],
     ) -> Result<(), Error> {
-        let mut tx = self.pool.begin().await?;
-        let updated = update_status_from(&mut tx, agreement_id, new_status, allowed_from).await?;
-        tx.commit().await?;
-        if updated {
-            Ok(())
-        } else {
+        let moved = batch_set_status(
+            &self.pool,
+            std::slice::from_ref(agreement_id),
+            "$1",
+            &[new_status],
+            allowed_from,
+        )
+        .await?;
+        if moved.is_empty() {
             Err(Error::NoRecordsUpdated)
+        } else {
+            Ok(())
         }
     }
 
@@ -2204,29 +2213,28 @@ impl PgRegistry {
         agreement_id: &IndexingAgreementId,
         rejection_reason: Option<&str>,
     ) -> Result<(), Error> {
-        let mut tx = self.pool.begin().await?;
-        let rejected = update_status_from(
-            &mut tx,
-            agreement_id,
-            IndexingAgreementStatus::Rejected,
-            &[IndexingAgreementStatus::Created],
-        )
-        .await?;
-        if !rejected {
-            return Err(Error::NoRecordsUpdated);
-        }
-        sqlx::query(
+        let record: Option<(IndexingAgreementId,)> = sqlx::query_as(
             r#"
             UPDATE dipper_reg_indexing_agreements
-            SET rejection_reason = $2
-            WHERE id = $1
+            SET
+                status = $1,
+                updated_at = timezone('UTC', now()),
+                rejection_reason = $4
+            WHERE id = $2 AND status = $3
+            RETURNING id
             "#,
         )
+        .bind(IndexingAgreementStatus::Rejected)
         .bind(agreement_id)
+        .bind(IndexingAgreementStatus::Created)
         .bind(rejection_reason)
-        .execute(&mut *tx)
+        .fetch_optional(&self.pool)
         .await?;
-        tx.commit().await?;
+
+        if record.is_none() {
+            return Err(Error::NoRecordsUpdated);
+        }
+
         Ok(())
     }
 
@@ -3028,7 +3036,7 @@ async fn batch_update_status_from(
     new_status: IndexingAgreementStatus,
     allowed_from: &[IndexingAgreementStatus],
 ) -> Result<Vec<IndexingAgreementId>, Error> {
-    batch_set_status(tx, agreement_ids, "$1", &[new_status], allowed_from).await
+    batch_set_status(&mut **tx, agreement_ids, "$1", &[new_status], allowed_from).await
 }
 
 /// Record a cancel by `kind`, seen on the chain, in 1 row; true if it ended the row.
@@ -3056,7 +3064,14 @@ async fn batch_apply_cancel(
                 IndexingAgreementStatus::CanceledByRequester,
             ];
             let status = "CASE WHEN abandoned THEN $1 ELSE $2 END";
-            batch_set_status(tx, agreement_ids, status, &ended, CANCEL_BY_REQUESTER_FROM).await
+            batch_set_status(
+                &mut **tx,
+                agreement_ids,
+                status,
+                &ended,
+                CANCEL_BY_REQUESTER_FROM,
+            )
+            .await
         }
         CancelKind::ByIndexer => {
             let ended = IndexingAgreementStatus::CanceledByIndexer;
@@ -3066,9 +3081,10 @@ async fn batch_apply_cancel(
 }
 
 /// Set the status of the rows in `agreement_ids` whose status is in `allowed_from` to
-/// `status_sql`, which reads `new_statuses` as `$1`, `$2` and so on, returning their ids.
-async fn batch_set_status(
-    tx: &mut sqlx::Transaction<'_, Postgres>,
+/// `status_sql`, which reads `new_statuses` as `$1`, `$2` and so on, returning their ids. Runs
+/// through `executor`, which may be the pool or an open transaction.
+async fn batch_set_status<'e>(
+    executor: impl sqlx::PgExecutor<'e>,
     agreement_ids: &[IndexingAgreementId],
     status_sql: &str,
     new_statuses: &[IndexingAgreementStatus],
@@ -3101,7 +3117,7 @@ async fn batch_set_status(
     for status in allowed_from {
         query = query.bind(*status);
     }
-    let rows: Vec<(IndexingAgreementId,)> = query.fetch_all(&mut **tx).await?;
+    let rows: Vec<(IndexingAgreementId,)> = query.fetch_all(executor).await?;
     Ok(rows.into_iter().map(|(id,)| id).collect())
 }
 

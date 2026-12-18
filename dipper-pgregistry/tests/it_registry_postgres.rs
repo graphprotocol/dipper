@@ -1183,12 +1183,22 @@ async fn mark_indexing_agreement_as_rejected_fails_if_not_created() {
 
     //* When
     let result = registry
-        .mark_indexing_agreement_as_rejected(&agreement_id, None)
+        .mark_indexing_agreement_as_rejected(&agreement_id, Some("OTHER"))
         .await;
 
     //* Then
     let err = result.expect_err("Should fail for non-Created agreement");
     assert!(matches!(err, Error::NoRecordsUpdated));
+    let agreement = registry
+        .get_indexing_agreement_by_id(&agreement_id)
+        .await
+        .expect("Failed to get agreement")
+        .expect("Agreement not found");
+    assert_eq!(agreement.status, IndexingAgreementStatus::AcceptedOnChain);
+    assert_eq!(
+        agreement.rejection_reason, None,
+        "A refused row must not take the reason"
+    );
 }
 
 #[tokio::test]
@@ -1209,42 +1219,6 @@ async fn mark_indexing_agreement_as_rejected_fails_if_not_found() {
     //* Then
     let err = result.expect_err("Should fail for non-existent agreement");
     assert!(matches!(err, Error::NoRecordsUpdated));
-}
-
-#[tokio::test]
-async fn mark_indexing_agreement_as_rejected_leaves_a_row_not_in_created_unchanged() {
-    //* Given
-    let (db, _temp_db) = temp_registry_db().await;
-    run_fixture(
-        &db,
-        include_str!("fixtures/0003_multi_indexer_agreements.sql"),
-    )
-    .await
-    .expect("Failed to run fixture");
-    let registry = PgRegistry::new(db);
-
-    // Agreement in AcceptedOnChain status (not Created)
-    let agreement_id =
-        IndexingAgreementId::from_bytes([0xaa, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2]);
-
-    //* When
-    let result = registry
-        .mark_indexing_agreement_as_rejected(&agreement_id, Some("OTHER"))
-        .await;
-
-    //* Then
-    let err = result.expect_err("Should fail for non-Created agreement");
-    assert!(matches!(err, Error::NoRecordsUpdated));
-    let agreement = registry
-        .get_indexing_agreement_by_id(&agreement_id)
-        .await
-        .expect("Failed to get agreement")
-        .expect("Agreement not found");
-    assert_eq!(agreement.status, IndexingAgreementStatus::AcceptedOnChain);
-    assert_eq!(
-        agreement.rejection_reason, None,
-        "A refused row must not take the reason"
-    );
 }
 
 #[tokio::test]
