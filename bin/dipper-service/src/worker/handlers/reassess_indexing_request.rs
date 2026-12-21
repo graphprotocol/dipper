@@ -150,6 +150,7 @@ where
         baseline.held.len(),
         &offers,
         &awaiting_replacement,
+        &context.indexer_denylist,
         baseline.num_candidates,
     );
 
@@ -550,6 +551,8 @@ struct Changes {
     to_cancel: HashSet<IndexerId>,
     /// Picks that are new to the target, offerable or not, which pair with cancels.
     diff_add_count: usize,
+    /// How many agreements stay only because IISA picked no one.
+    kept_for_want_of_picks: usize,
 }
 
 /// Compute the diff between the request's agreements and IISA's `target`. New offers fill only
@@ -561,14 +564,21 @@ fn plan_changes<V>(
     held: usize,
     offers: &HashMap<IndexerId, V>,
     awaiting_replacement: &HashSet<IndexerId>,
+    denylist: &[IndexerId],
     num_candidates: usize,
 ) -> Changes {
     let target_ids: HashSet<IndexerId> = target.iter().map(|s| s.id).collect();
-    let to_cancel: HashSet<IndexerId> = current_ids
+    let mut to_cancel: HashSet<IndexerId> = current_ids
         .difference(&target_ids)
         .filter(|id| !awaiting_replacement.contains(*id))
         .copied()
         .collect();
+    let leaving = to_cancel.len();
+    // A broken IISA can pick no one too, and following it would end every agreement with none to
+    // replace it.
+    if target.is_empty() && num_candidates > 0 {
+        to_cancel.retain(|id| denylist.contains(id));
+    }
     let diff_add_count = target_ids.difference(current_ids).count();
     let kept = current_ids.intersection(&target_ids).count();
     let room = num_candidates.saturating_sub(held + kept);
@@ -580,6 +590,7 @@ fn plan_changes<V>(
         .collect();
     Changes {
         to_add,
+        kept_for_want_of_picks: leaving - to_cancel.len(),
         to_cancel,
         diff_add_count,
     }
@@ -613,6 +624,16 @@ fn log_diff(
         unofferable_count,
         "reassessment diff computed"
     );
+    if changes.kept_for_want_of_picks > 0 {
+        tracing::error!(
+            event = "iisa_selection_empty",
+            indexing_request_id = %indexing_request_id,
+            deployment_id = %deployment_id,
+            kept = changes.kept_for_want_of_picks,
+            "IISA picked no indexers for a request that wants some, so its agreements stay. Check \
+             that IISA is working and that the price ceilings leave it an indexer to pick"
+        );
+    }
 }
 
 /// How many of the planned additions go out this pass.

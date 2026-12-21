@@ -872,6 +872,7 @@ impl Default for AlertsConfig {
                 "studio_request_set_aside",
                 "studio_request_still_waiting",
                 "iisa_request_rejected",
+                "iisa_selection_empty",
                 "dips_info_missing",
                 "dips_info_checks_paused",
                 "dips_info_missing_denylisted",

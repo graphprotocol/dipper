@@ -1995,10 +1995,46 @@ mod lifecycle_event_tests {
         cancelled.assert_nothing();
     }
 
+    /// An IISA that is broken, or that someone else answers for, can pick no one; following it
+    /// would leave the request with no indexers at all.
+    #[tokio::test]
+    async fn keeps_every_agreement_and_alerts_when_iisa_picks_no_one() {
+        let chain_client = MockChainClient::default();
+        let registry = MockRegistry {
+            active_agreements: vec![
+                agreement(indexer_id(0x11), IndexingAgreementStatus::AcceptedOnChain),
+                agreement(indexer_id(0x12), IndexingAgreementStatus::Created),
+            ],
+            ..MockRegistry::default()
+        };
+        let (marked_cancelling, marked_cancelled) = (
+            Arc::clone(&registry.marked_cancelling),
+            Arc::clone(&registry.marked_cancelled),
+        );
+        let ctx = build_ctx(
+            registry,
+            MockIisa::default(),
+            MockQueue::default(),
+            chain_client.clone(),
+            CapturingEventsProducer::new(),
+            indexer_urls::Snapshot::new(),
+        );
+
+        let logs = crate::test_support::logged(async {
+            run(ctx, 2).await.expect("handler ok");
+        })
+        .await;
+
+        assert!(chain_client.cancelled.lock().unwrap().is_empty());
+        assert!(marked_cancelling.lock().unwrap().is_empty());
+        assert!(marked_cancelled.lock().unwrap().is_empty());
+        assert!(logs.contains("iisa_selection_empty"), "{logs}");
+    }
+
     #[tokio::test]
     async fn emits_shortfall_when_coverage_drops_below_target() {
-        // An indexer leaves the target group and IISA can't replace it, so coverage falls below
-        // the requested count. The diff only cancels (to_add empty), yet the shortfall still fires.
+        // IISA picks no one, so coverage is below the requested count. The diff changes nothing,
+        // yet the shortfall still fires.
         let leaving = indexer_id(0x11);
         let events = CapturingEventsProducer::new();
         let registry = MockRegistry {
@@ -2848,6 +2884,7 @@ mod plan_tests {
             to_add: ids(bytes),
             to_cancel: HashSet::new(),
             diff_add_count,
+            kept_for_want_of_picks: 0,
         }
     }
 
@@ -2861,6 +2898,7 @@ mod plan_tests {
             1,
             &offerable(&[3, 4, 5]),
             &HashSet::new(),
+            &[],
             3,
         );
 
@@ -2877,6 +2915,7 @@ mod plan_tests {
             0,
             &offerable(&[2]),
             &ids(&[4]),
+            &[],
             2,
         );
 
@@ -2886,6 +2925,7 @@ mod plan_tests {
                 to_add: ids(&[2]),
                 to_cancel: ids(&[3]),
                 diff_add_count: 1,
+                kept_for_want_of_picks: 0,
             }
         );
     }
@@ -2893,7 +2933,15 @@ mod plan_tests {
     /// A request cancelled to 0 cancels every agreement and adds none.
     #[test]
     fn a_target_of_0_cancels_every_agreement() {
-        let changes = plan_changes(&[], &ids(&[1, 2]), 0, &offerable(&[]), &HashSet::new(), 0);
+        let changes = plan_changes(
+            &[],
+            &ids(&[1, 2]),
+            0,
+            &offerable(&[]),
+            &HashSet::new(),
+            &[],
+            0,
+        );
 
         assert_eq!(
             changes,
@@ -2901,6 +2949,31 @@ mod plan_tests {
                 to_add: HashSet::new(),
                 to_cancel: ids(&[1, 2]),
                 diff_add_count: 0,
+                kept_for_want_of_picks: 0,
+            }
+        );
+    }
+
+    /// When IISA picks no one, only an indexer dipper itself has ruled out loses its agreement.
+    #[test]
+    fn picking_no_one_cancels_only_the_agreements_of_denylisted_indexers() {
+        let changes = plan_changes(
+            &[],
+            &ids(&[1, 2, 3]),
+            0,
+            &offerable(&[]),
+            &HashSet::new(),
+            &[id(2)],
+            3,
+        );
+
+        assert_eq!(
+            changes,
+            Changes {
+                to_add: HashSet::new(),
+                to_cancel: ids(&[2]),
+                diff_add_count: 0,
+                kept_for_want_of_picks: 2,
             }
         );
     }
