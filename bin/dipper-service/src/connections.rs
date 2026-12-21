@@ -2,31 +2,41 @@
 //! them silent can't use up the file descriptors dipper's database and RPC connections need: each
 //! server closes a silent connection after a while, and keeps only so many open.
 
-use std::{collections::VecDeque, fmt::Display, future::Future, time::Duration};
+use std::{collections::VecDeque, pin::pin, sync::Arc, time::Duration};
 
-use axum::serve::Listener;
+use axum::{
+    Router,
+    extract::{Request, State},
+    http::StatusCode,
+    middleware::{self, Next},
+    response::{IntoResponse, Response},
+    serve::Listener,
+};
 use hyper_util::{
     rt::{TokioExecutor, TokioIo, TokioTimer},
-    server::{
-        conn::auto,
-        graceful::{GracefulConnection, GracefulShutdown},
-    },
+    server::{conn::auto, graceful::GracefulShutdown},
+    service::TowerToHyperService,
 };
 use tokio::{
-    net::{TcpListener, TcpStream},
+    net::TcpListener,
+    sync::{Mutex, mpsc},
     task::JoinHandle,
+    time::timeout,
 };
 
 /// The most connections 1 server keeps open. The probes, a scraper and a few operators need far
 /// fewer, and past it the oldest is closed, so a new probe is answered however many sit idle.
-pub const MAX_OPEN: usize = 100;
+const MAX_OPEN: usize = 100;
 
 /// How long a connection may take to send a request's headers, counted from when it opens or from
 /// the answer before.
-pub const HEADERS_WITHIN: Duration = Duration::from_secs(10);
+const HEADERS_WITHIN: Duration = Duration::from_secs(10);
+
+/// How long a stopping server gives its clients to send the rest of a request or read an answer.
+const STALLED_AT_STOP: Duration = Duration::from_secs(1);
 
 /// The HTTP/1 settings a server here uses. Without a timer hyper skips its time limits.
-pub fn http1() -> auto::Builder<TokioExecutor> {
+fn http1() -> auto::Builder<TokioExecutor> {
     let mut http = auto::Builder::new(TokioExecutor::new()).http1_only();
     http.http1()
         .timer(TokioTimer::new())
@@ -34,59 +44,159 @@ pub fn http1() -> auto::Builder<TokioExecutor> {
     http
 }
 
-/// Serves each connection to `listener` with what `connect` makes of it until `stop` resolves,
-/// then lets the requests being answered finish. `server` names the server in the metrics.
-pub async fn serve<C>(
+/// 1 open connection.
+struct Connection {
+    task: JoinHandle<()>,
+    /// Held while a request is worked on.
+    working: Arc<Mutex<()>>,
+}
+
+impl Connection {
+    /// Closes the connection unless a request on it is being worked on. Says whether it did, once
+    /// the socket is closed: aborting the task only asks for that.
+    async fn close_unless_working(&mut self) -> bool {
+        // Held until the task has ended, so it can't start on a request meanwhile.
+        let Ok(_idle) = self.working.try_lock() else {
+            return false;
+        };
+        self.task.abort();
+        let _ = (&mut self.task).await;
+        true
+    }
+}
+
+/// Works on 1 request while holding the connection's `working` lock.
+async fn work(State(working): State<Arc<Mutex<()>>>, request: Request, next: Next) -> Response {
+    // HTTP/1 brings 1 request at a time, so only a connection being closed is locked here.
+    let Ok(_working) = working.try_lock() else {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    };
+    next.run(request).await
+}
+
+/// Answers requests to `listener` with `app` until `stop` fires, then finishes those it is working
+/// on. It drops `stop` only once all of that is done, which is what a stop waits for. `server` names
+/// the server in the metrics.
+pub async fn serve(
     server: &'static str,
     mut listener: TcpListener,
-    connect: impl Fn(TokioIo<TcpStream>) -> C,
-    stop: impl Future<Output = ()>,
-) where
-    C: GracefulConnection + Send + 'static,
-    C::Error: Display,
-{
+    app: Router,
+    mut stop: mpsc::Receiver<()>,
+) {
+    let http = http1();
     let graceful = GracefulShutdown::new();
-    let mut open: VecDeque<JoinHandle<()>> = VecDeque::new();
-    tokio::pin!(stop);
+    let mut open: VecDeque<Connection> = VecDeque::new();
     loop {
         // This `accept` handles errors itself, pausing for 1 second when no descriptor is free.
         let (stream, _) = tokio::select! {
             accepted = Listener::accept(&mut listener) => accepted,
-            () = &mut stop => break,
+            _ = stop.recv() => break,
         };
-        open.retain(|connection| !connection.is_finished());
+        open.retain(|connection| !connection.task.is_finished());
         if open.len() >= MAX_OPEN
             && let Some(oldest) = open.pop_front()
         {
-            oldest.abort();
+            oldest.task.abort();
             // The socket closes only once the task has ended. Waiting for that also lets the
             // connections just taken be answered before a burst of new ones pushes them out.
-            let _ = oldest.await;
+            let _ = oldest.task.await;
             metrics::counter!(crate::telemetry::CONNECTIONS_CLOSED, "server" => server)
                 .increment(1);
         }
         let _ = stream.set_nodelay(true);
-        let connection = graceful.watch(connect(TokioIo::new(stream)));
-        open.push_back(tokio::spawn(async move {
+        let working = Arc::default();
+        let app = app
+            .clone()
+            .layer(middleware::from_fn_with_state(Arc::clone(&working), work));
+        let connection = http
+            .serve_connection(TokioIo::new(stream), TowerToHyperService::new(app))
+            .into_owned();
+        let connection = graceful.watch(connection);
+        let task = tokio::spawn(async move {
             if let Err(err) = connection.await {
                 tracing::debug!(server, error = %err, "an HTTP connection ended early");
             }
-        }));
+        });
+        open.push_back(Connection { task, working });
     }
     drop(listener);
-    graceful.shutdown().await;
+
+    // Idle connections close at once. Any other is given a moment, then closed unless dipper is
+    // the one still working, so a client that stalls can't hold up the stop.
+    let mut finished = pin!(graceful.shutdown());
+    while timeout(STALLED_AT_STOP, &mut finished).await.is_err() {
+        let mut working = VecDeque::new();
+        for mut connection in open.drain(..) {
+            if !connection.close_unless_working().await {
+                working.push_back(connection);
+            }
+        }
+        open = working;
+    }
 }
 
 #[cfg(test)]
 pub mod tests {
-    use std::net::SocketAddr;
+    use std::{
+        net::SocketAddr,
+        sync::atomic::{AtomicBool, Ordering},
+    };
 
+    use axum::routing::get;
     use tokio::{
         io::{AsyncReadExt, AsyncWriteExt},
-        time::{Instant, timeout},
+        net::TcpStream,
+        sync::Notify,
+        time::Instant,
     };
 
     use super::*;
+    use crate::stop_handle::StopHandle;
+
+    /// A connection to `addr` on which `sent` has been sent.
+    async fn send(addr: SocketAddr, sent: &str) -> TcpStream {
+        let mut stream = TcpStream::connect(addr).await.unwrap();
+        stream.write_all(sent.as_bytes()).await.unwrap();
+        stream
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_stop_waits_for_running_requests_but_not_for_stalled_clients() {
+        //* Given - a request that takes longer than a stalled client is given at a stop
+        let (started, done) = (Arc::new(Notify::new()), Arc::new(AtomicBool::new(false)));
+        let slow = {
+            let (started, done) = (started.clone(), done.clone());
+            async move || {
+                started.notify_one();
+                tokio::time::sleep(STALLED_AT_STOP * 5).await;
+                done.store(true, Ordering::SeqCst);
+                "done"
+            }
+        };
+        let app = Router::new()
+            .route("/slow", get(slow))
+            .route("/big", get(async || vec![0; 32 * 1024 * 1024]));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (stop, rx_stop) = StopHandle::new();
+        tokio::spawn(serve("test", listener, app, rx_stop));
+
+        let _half_sent = send(addr, "GET /slow HTTP/1.1\r\nHost: x\r\n").await;
+        let mut half_read = send(addr, "GET /big HTTP/1.1\r\nHost: x\r\n\r\n").await;
+        half_read.read_exact(&mut [0; 100]).await.unwrap();
+        let mut waiting = send(addr, "GET /slow HTTP/1.1\r\nHost: x\r\n\r\n").await;
+        started.notified().await;
+
+        //* When
+        let stopped = timeout(STALLED_AT_STOP * 8, stop.stop()).await;
+
+        //* Then
+        assert!(stopped.is_ok(), "a stalled client held up the stop");
+        assert!(done.load(Ordering::SeqCst), "stopped in mid-request");
+        let mut answer = String::new();
+        waiting.read_to_string(&mut answer).await.unwrap();
+        assert!(answer.ends_with("done"), "{answer}");
+    }
 
     /// Checks that the server at `addr` closes a connection that sends nothing, and 1 that stops
     /// partway through its headers, once [`HEADERS_WITHIN`] has passed. Needs a paused clock.
