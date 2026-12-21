@@ -10,7 +10,7 @@ on:
     - cron: '23 6 * * *'
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.head_ref || github.run_id }}
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
   cancel-in-progress: true
 
 # Only reads the code: findings go to the job log rather than the repository's security tab,
@@ -29,11 +29,9 @@ jobs:
         with:
           persist-credentials: false
 
-      # The scanner's image is named by its digest (release v2.7.0), so its tag cannot be pointed at
-      # other code later. It is run directly rather than through Google's action, whose wrapper
-      # reports success when it finds no lock file, and which hands the image this job's cache
-      # token and the runner's Docker socket. The lock file is named rather than searched for:
-      # the search skips whatever git ignores, so it can come back having read nothing.
+      # Pinned by digest (release v2.7.0) and run directly: Google's action reports success when it
+      # finds no lock file, and hands the image this job's cache token and the Docker socket. The
+      # lock file is named because a search skips what git ignores, so it can read nothing.
       - name: Scan dependencies against the OSV database
         run: |
           docker run --rm --volume "$PWD:/src:ro" --workdir /src \
