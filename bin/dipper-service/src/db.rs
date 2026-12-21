@@ -1,10 +1,10 @@
-use std::time::Duration;
+use std::{net::IpAddr, time::Duration};
 
 use anyhow::Context;
 use dipper_pgregistry::writer_fence;
 use sqlx::{
-    Connection as _, PgConnection, Pool, Postgres,
-    postgres::{PgConnectOptions, PgPoolOptions},
+    ConnectOptions as _, Connection as _, PgConnection, Pool, Postgres,
+    postgres::{PgConnectOptions, PgPoolOptions, PgSslMode},
 };
 use uuid::Uuid;
 
@@ -34,11 +34,66 @@ fn connect_options(conf: &DbConfig) -> anyhow::Result<PgConnectOptions> {
     })
 }
 
+/// Refuses a `db.url` that leads to another machine without checking who answers there, unless
+/// `db.allow_unverified_server` is on.
+pub fn check_server_is_verified(conf: &DbConfig) -> Result<(), String> {
+    match unverified(conf) {
+        Ok(Some(why)) if !conf.allow_unverified_server => Err(format!(
+            "{why}, so anyone on the network between could read the password and answer in the \
+             database's place. Add sslmode=verify-full to db.url, and sslrootcert=<path> for a CA \
+             that isn't public, or use sslmode=verify-ca with sslrootcert where the certificate \
+             doesn't name the host. To connect without the check, set db.allow_unverified_server \
+             to true"
+        )),
+        Ok(_) => Ok(()),
+        Err(err) => Err(format!("{err:#}")),
+    }
+}
+
+/// Why dipper can't tell the server `db.url` leads to from another answering in its place; `None`
+/// when it can, or when the connection never leaves this machine.
+fn unverified(conf: &DbConfig) -> anyhow::Result<Option<&'static str>> {
+    let options = connect_options(conf)?;
+    // sqlx shows these 2 only in a URL. Placeholders stand in for what may not parse in 1.
+    let shown = options.clone().username("u").host("h").to_url_lossy();
+    let setting = |name: &str| {
+        shown
+            .query_pairs()
+            .find_map(|(key, value)| (key == name).then(|| value.into_owned()))
+    };
+    let host = setting("hostaddr").unwrap_or_else(|| options.get_host().to_owned());
+    if options.get_socket().is_some() || is_this_machine(&host) {
+        return Ok(None);
+    }
+    Ok(match options.get_ssl_mode() {
+        PgSslMode::VerifyFull => None,
+        PgSslMode::VerifyCa if setting("sslrootcert").is_some() => None,
+        PgSslMode::VerifyCa => Some(
+            "db.url sets sslmode=verify-ca without sslrootcert, which accepts any certificate a \
+             public CA signed, whoever it names",
+        ),
+        _ => Some("db.url leads to another machine without checking the server's certificate"),
+    })
+}
+
+/// Whether `host` is this machine: a socket's folder, `localhost` or a loopback address.
+fn is_this_machine(host: &str) -> bool {
+    host.starts_with('/')
+        || host.eq_ignore_ascii_case("localhost")
+        || host
+            .trim_matches(['[', ']'])
+            .parse::<IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback())
+}
+
 /// Connects the pool every database call of this process goes through, once the database answers.
 /// Its sessions carry `writer` as their token: the writer fence lets their writes through only while
 /// this process is the writer, and a takeover ends them (see [`crate::writer`]).
 pub async fn connect(conf: &DbConfig, writer: Uuid) -> anyhow::Result<Pool<Postgres>> {
     let conn_options = connect_options(conf)?;
+    if let Some(why) = unverified(conf)? {
+        tracing::warn!("{why}; db.allow_unverified_server lets it connect all the same");
+    }
     // Without a password, dipper only gets in where the server asks for none.
     if conf.password.is_none() {
         tracing::info!(
@@ -209,6 +264,38 @@ mod tests {
             "connect_wait": 1,
         }))
         .expect("a valid db config")
+    }
+
+    #[test]
+    fn a_database_on_another_machine_must_prove_who_it_is() {
+        let refused = [
+            "postgres://db.example.com/dipper",
+            "postgres://10.0.0.5:5432/dipper?sslmode=disable",
+            "postgres://10.0.0.5:5432/dipper?sslmode=require",
+            "postgres://10.0.0.5:5432/dipper?sslmode=require&sslrootcert=/config/db-ca.pem",
+            "postgres://10.0.0.5:5432/dipper?sslmode=verify-ca",
+            "postgres://localhost:5432/dipper?hostaddr=10.0.0.5",
+            "postgres://localhost:5432/dipper?host=db.example.com",
+        ];
+        let accepted = [
+            "postgres://db.example.com/dipper?sslmode=verify-full",
+            "postgres://10.0.0.5:5432/dipper?sslmode=verify-ca&sslrootcert=/config/db-ca.pem",
+            "postgres://localhost:5432/dipper",
+            "postgres://127.0.0.1:5432/dipper",
+            "postgres://[::1]:5432/dipper",
+            "postgres:///dipper?host=/var/run/postgresql",
+        ];
+
+        for url in refused {
+            let mut conf = db_config(url);
+            let err = check_server_is_verified(&conf).expect_err(url);
+            assert!(err.contains("db.allow_unverified_server"), "{url}: {err}");
+            conf.allow_unverified_server = true;
+            assert_eq!(check_server_is_verified(&conf), Ok(()), "{url}");
+        }
+        for url in accepted {
+            assert_eq!(check_server_is_verified(&db_config(url)), Ok(()), "{url}");
+        }
     }
 
     #[tokio::test]

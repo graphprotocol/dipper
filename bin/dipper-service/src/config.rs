@@ -476,6 +476,8 @@ impl Config {
                 .validate()
                 .map_err(|err| format!("invalid liveness checker config: {err}"))?;
         }
+        crate::db::check_server_is_verified(&self.db)
+            .map_err(|err| format!("invalid database config: {err}"))?;
         self.request_chain_check
             .validate()
             .map_err(|err| format!("invalid request chain check config: {err}"))?;
@@ -2277,12 +2279,13 @@ pub struct DbConfig {
     /// certificate covers. `verify-ca` checks the signature but not the name, as libpq does; use
     /// it for a server whose certificate does not name the host in the URL, such as a Cloud SQL
     /// private-IP instance, whose certificate names only its DNS name with a trailing dot, which
-    /// `verify-full` never accepts. `require` encrypts
-    /// without checking the certificate. `sslrootcert=<path>` adds a CA to trust, such as a
-    /// managed database's server CA, to the public roots dipper trusts anyway, and only takes
-    /// effect with a `verify-*` mode; a replaced file applies to connections opened after it.
-    /// Without `sslmode`, dipper uses TLS when the server offers it and plain text otherwise
-    /// (`prefer`), but if the TLS handshake then fails, it does not fall back to plain text.
+    /// `verify-full` never accepts. `sslrootcert=<path>` adds a CA to trust, such as a managed
+    /// database's server CA, to the public roots dipper trusts anyway; a replaced file applies to
+    /// connections opened after it. `verify-ca` needs it, and is the weaker of the 2 even so: it
+    /// takes a certificate for any name from those public roots as well.
+    ///
+    /// Startup refuses a URL that leads off this machine without 1 of those 2 modes, as every
+    /// other mode lets whoever answers pass for the database: see `allow_unverified_server`.
     #[debug(with = debug_database)]
     #[serde_as(as = "serde_with::DisplayFromStr")]
     pub url: Url,
@@ -2309,6 +2312,12 @@ pub struct DbConfig {
     #[serde(default = "default_db_connect_wait")]
     #[serde_as(as = "serde_with::DurationSeconds")]
     pub connect_wait: Duration,
+
+    /// Whether to connect to a database on another machine without checking its certificate
+    /// (default: false). Anyone on the network between could then read the password and answer in
+    /// the database's place, so turn it on only for a network you trust, such as a test one.
+    #[serde(default)]
+    pub allow_unverified_server: bool,
 }
 
 fn default_db_connect_wait() -> Duration {
@@ -5119,6 +5128,17 @@ mod tests {
         }));
         let db = db.expect("a db section without a password is valid");
         assert!(db.password.is_none(), "no password is set");
+    }
+
+    #[test]
+    fn startup_refuses_a_database_it_cannot_tell_from_another() {
+        let config = example_config_edited(|config| {
+            config["db"]["url"] = "postgres://db.example.com:5432/dipper".into();
+        });
+
+        let err = config.validate(|_| {}).expect_err("no sslmode");
+
+        assert!(err.contains("db.allow_unverified_server"), "{err}");
     }
 
     #[test]
