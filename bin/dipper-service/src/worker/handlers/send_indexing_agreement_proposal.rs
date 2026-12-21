@@ -1547,6 +1547,24 @@ mod tests {
         assert!(started.elapsed() <= STEPS_START_BY);
     }
 
+    /// Each step has its own time for retries, which the end of the time for all steps cuts short.
+    #[tokio::test(start_paused = true)]
+    async fn a_step_failing_once_the_time_for_steps_is_over_is_not_tried_again() {
+        let job_started = Instant::now();
+        tokio::time::advance(STEPS_START_BY).await;
+        let agreement_id = IndexingAgreementId::from_bytes(rand::random());
+        let mut calls = 0;
+
+        let result: JobResult<()> = after_send("a step", &agreement_id, job_started, || {
+            calls += 1;
+            async { Err(JobError::Retryable(anyhow::anyhow!("down"), Duration::ZERO)) }
+        })
+        .await;
+
+        assert!(matches!(result, Err(JobError::Fatal(_))), "{result:?}");
+        assert_eq!(calls, 1);
+    }
+
     /// A status write that lands but loses its reply is tried again and read back: 1 extra call.
     /// With every later call waiting out the connection timeout, the job still ends in time, as a
     /// run cut off by its timeout is run again and then queues no reassessment.
