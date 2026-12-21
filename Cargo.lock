@@ -3419,11 +3419,9 @@ version = "0.7.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "541ee516428478dad886d3e9029eb9ce16a365e74dfa45e6b95a17d6e03bc7ab"
 dependencies = [
- "reqwest 0.11.27",
  "serde",
  "serde_json",
  "thiserror 2.0.18",
- "tokio",
 ]
 
 [[package]]
