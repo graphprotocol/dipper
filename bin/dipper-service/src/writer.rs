@@ -240,7 +240,7 @@ fn say_waiting(waited: Duration) {
 fn worth_asking_again(err: &sqlx::Error) -> bool {
     match err {
         // Connection exceptions (08) and operator intervention (57), such as another starting
-        // process's takeover ending this session, or a statement timeout.
+        // process's takeover ending this session.
         sqlx::Error::Database(db) => db
             .code()
             .is_some_and(|code| code.starts_with("08") || code.starts_with("57")),
