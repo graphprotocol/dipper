@@ -21,7 +21,7 @@ use tokio::{
     net::TcpListener,
     sync::{Mutex, mpsc},
     task::JoinHandle,
-    time::timeout,
+    time::{Instant, sleep_until, timeout},
 };
 
 /// The most connections 1 server keeps open. The probes, a scraper and a few operators need far
@@ -31,6 +31,10 @@ const MAX_OPEN: usize = 100;
 /// How long a connection may take to send a request's headers, counted from when it opens or from
 /// the answer before.
 const HEADERS_WITHIN: Duration = Duration::from_secs(10);
+
+/// How far apart a server starts on requests, so that clients asking nonstop can't take the CPU
+/// time the workers need. The probes, a scraper and a few operators ask far less often.
+const REQUESTS_APART: Duration = Duration::from_millis(2);
 
 /// How long a stopping server gives its clients to send the rest of a request or read an answer.
 const STALLED_AT_STOP: Duration = Duration::from_secs(1);
@@ -65,10 +69,24 @@ impl Connection {
     }
 }
 
-/// Works on 1 request while holding the connection's `working` lock.
-async fn work(State(working): State<Arc<Mutex<()>>>, request: Request, next: Next) -> Response {
+/// What a connection's requests wait for before they are worked on.
+#[derive(Clone)]
+struct Turn {
+    /// When the server may start on the next request, whichever connection it is on.
+    next_start: Arc<Mutex<Instant>>,
+    /// The connection's own lock, as in [`Connection`].
+    working: Arc<Mutex<()>>,
+}
+
+/// Works on 1 request, once it is its turn, while holding the connection's `working` lock.
+async fn work(State(turn): State<Turn>, request: Request, next: Next) -> Response {
+    {
+        let mut next_start = turn.next_start.lock().await;
+        sleep_until(*next_start).await;
+        *next_start = Instant::now() + REQUESTS_APART;
+    }
     // HTTP/1 brings 1 request at a time, so only a connection being closed is locked here.
-    let Ok(_working) = working.try_lock() else {
+    let Ok(_working) = turn.working.try_lock() else {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     };
     next.run(request).await
@@ -85,6 +103,7 @@ pub async fn serve(
 ) {
     let http = http1();
     let graceful = GracefulShutdown::new();
+    let next_start = Arc::new(Mutex::new(Instant::now()));
     let mut open: VecDeque<Connection> = VecDeque::new();
     loop {
         // This `accept` handles errors itself, pausing for 1 second when no descriptor is free.
@@ -105,9 +124,13 @@ pub async fn serve(
         }
         let _ = stream.set_nodelay(true);
         let working = Arc::default();
+        let turn = Turn {
+            next_start: Arc::clone(&next_start),
+            working: Arc::clone(&working),
+        };
         let app = app
             .clone()
-            .layer(middleware::from_fn_with_state(Arc::clone(&working), work));
+            .layer(middleware::from_fn_with_state(turn, work));
         let connection = http
             .serve_connection(TokioIo::new(stream), TowerToHyperService::new(app))
             .into_owned();
@@ -147,7 +170,6 @@ pub mod tests {
         io::{AsyncReadExt, AsyncWriteExt},
         net::TcpStream,
         sync::Notify,
-        time::Instant,
     };
 
     use super::*;
@@ -158,6 +180,37 @@ pub mod tests {
         let mut stream = TcpStream::connect(addr).await.unwrap();
         stream.write_all(sent.as_bytes()).await.unwrap();
         stream
+    }
+
+    /// The address of a server for `app` on a free port, and what stops it.
+    async fn serving(app: Router) -> (StopHandle, SocketAddr) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (stop, rx_stop) = StopHandle::new();
+        tokio::spawn(serve("test", listener, app, rx_stop));
+        (stop, addr)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn requests_are_started_on_a_little_apart_however_many_arrive_at_once() {
+        const REQUESTS: u32 = 50;
+        let (_stop, addr) = serving(Router::new().route("/", get(async || "ok"))).await;
+        let asked = Instant::now();
+
+        // Half on 1 connection and half on another, all sent before any is answered.
+        let request = "GET / HTTP/1.1\r\nHost: x\r\n\r\n".repeat(REQUESTS as usize / 2 - 1)
+            + "GET / HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n";
+        let (mut a, mut b) = (send(addr, &request).await, send(addr, &request).await);
+        let (mut answers, mut more) = (String::new(), String::new());
+        tokio::try_join!(a.read_to_string(&mut answers), b.read_to_string(&mut more)).unwrap();
+
+        answers.push_str(&more);
+        assert_eq!(
+            answers.matches("HTTP/1.1 200 OK").count(),
+            REQUESTS as usize
+        );
+        let least = REQUESTS_APART * (REQUESTS - 1);
+        assert!(asked.elapsed() >= least, "took {:?}", asked.elapsed());
     }
 
     #[tokio::test(start_paused = true)]
@@ -176,10 +229,7 @@ pub mod tests {
         let app = Router::new()
             .route("/slow", get(slow))
             .route("/big", get(async || vec![0; 32 * 1024 * 1024]));
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let (stop, rx_stop) = StopHandle::new();
-        tokio::spawn(serve("test", listener, app, rx_stop));
+        let (stop, addr) = serving(app).await;
 
         let _half_sent = send(addr, "GET /slow HTTP/1.1\r\nHost: x\r\n").await;
         let mut half_read = send(addr, "GET /big HTTP/1.1\r\nHost: x\r\n\r\n").await;
