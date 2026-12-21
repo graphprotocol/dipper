@@ -454,10 +454,7 @@ pub async fn main() -> anyhow::Result<()> {
             recurring_collector,
             agreement_conf.recurring_agreement_manager,
             &secret_bytes,
-            Arc::new(writer::WriterGate::new(
-                db::broadcast_check_pool(&db_conn),
-                writer_token,
-            )),
+            Arc::new(writer::WriterGate::new(&db_conn, writer_token)),
         )
         .expect("Failed to create AlloyChainClient");
         tracing::info!(

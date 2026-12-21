@@ -13,7 +13,10 @@
 
 use std::time::Duration;
 
-use sqlx::{Acquire as _, PgConnection, PgPool, Postgres, Transaction, postgres::PgConnectOptions};
+use sqlx::{
+    ConnectOptions as _, Connection as _, PgConnection, Postgres, Transaction,
+    postgres::PgConnectOptions,
+};
 use uuid::Uuid;
 
 /// The session setting that says which dipper process a session belongs to: its token, or
@@ -184,26 +187,25 @@ pub async fn release(conn: &mut PgConnection, token: Uuid) -> sqlx::Result<bool>
         .await
 }
 
-/// Lets 1 chain broadcast through only while this process is the writer. It holds a pooled
-/// connection in a transaction for as long as the broadcast lasts, and the fence's shared lock
-/// from the first check on, so a new writer's [`drain`] waits for the broadcast. Ask
+/// Lets 1 chain broadcast through only while this process is the writer. It holds a connection of
+/// its own in a transaction for as long as the broadcast lasts, and the fence's shared lock from the
+/// first check on, so a new writer's [`drain`] waits for the broadcast. Ask
 /// [`BroadcastGuard::still_writer`] before each attempt, and [`BroadcastGuard::end`] it when the
-/// broadcast ends.
+/// broadcast ends. Dropping it closes the connection, so a call that hangs can be given up on.
 pub struct BroadcastGuard {
-    tx: Transaction<'static, Postgres>,
+    conn: PgConnection,
     token: Uuid,
 }
 
 impl BroadcastGuard {
-    /// Starts the guard's transaction, on a connection from `pool`, under READ COMMITTED whatever
-    /// the database's default: each check must read the token afresh to see a takeover.
-    pub async fn begin(pool: &PgPool, token: Uuid) -> sqlx::Result<Self> {
-        Ok(Self {
-            tx: pool
-                .begin_with("BEGIN ISOLATION LEVEL READ COMMITTED")
-                .await?,
-            token,
-        })
+    /// Connects and starts the guard's transaction, under READ COMMITTED whatever the database's
+    /// default: each check must read the token afresh to see a takeover.
+    pub async fn begin(options: &PgConnectOptions, token: Uuid) -> sqlx::Result<Self> {
+        let mut conn = options.connect().await?;
+        sqlx::query("BEGIN ISOLATION LEVEL READ COMMITTED")
+            .execute(&mut conn)
+            .await?;
+        Ok(Self { conn, token })
     }
 
     /// Whether this process is still the writer, or the fence is off. Once it says false the
@@ -211,14 +213,15 @@ impl BroadcastGuard {
     pub async fn still_writer(&mut self) -> sqlx::Result<bool> {
         sqlx::query_scalar("SELECT dipper_writer_guard($1)")
             .bind(self.token)
-            .fetch_one(&mut *self.tx)
+            .fetch_one(&mut self.conn)
             .await
     }
 
     /// Ends the guard's transaction, which lets go of the fence's lock at once. Dropping the
-    /// guard instead leaves that to whenever the pool next flushes the connection.
-    pub async fn end(self) -> sqlx::Result<()> {
-        self.tx.rollback().await
+    /// guard instead leaves that to whenever Postgres notices the connection has gone.
+    pub async fn end(mut self) -> sqlx::Result<()> {
+        sqlx::query("ROLLBACK").execute(&mut self.conn).await?;
+        self.conn.close().await
     }
 }
 
