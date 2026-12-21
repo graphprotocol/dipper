@@ -2280,9 +2280,9 @@ pub struct DbConfig {
     /// it for a server whose certificate does not name the host in the URL, such as a Cloud SQL
     /// private-IP instance, whose certificate names only its DNS name with a trailing dot, which
     /// `verify-full` never accepts. `sslrootcert=<path>` adds a CA to trust, such as a managed
-    /// database's server CA, to the public roots dipper trusts anyway; a replaced file applies to
-    /// connections opened after it. `verify-ca` needs it, and is the weaker of the 2 even so: it
-    /// takes a certificate for any name from those public roots as well.
+    /// database's server CA, to the public roots dipper trusts anyway; dipper reads the file once,
+    /// so restart it after replacing the file. `verify-ca` needs it, and is the weaker of the 2 even
+    /// so: it takes a certificate for any name from those public roots as well.
     ///
     /// Startup refuses a URL that leads off this machine without 1 of those 2 modes, as every
     /// other mode lets whoever answers pass for the database: see `allow_unverified_server`.
