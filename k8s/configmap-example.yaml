@@ -110,10 +110,6 @@ data:
       },
       "chain_client": {
         "enabled": true,
-        "providers": [
-          "https://arb1.arbitrum.io/rpc",
-          "https://arbitrum-one.publicnode.com"
-        ],
         "request_timeout": 10,
         "max_retries": 3,
         "gas_price_multiplier": 1.2,

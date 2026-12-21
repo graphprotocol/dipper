@@ -454,9 +454,9 @@ async fn apply_unresponsive_breaker<R, W, I, T>(
     }
 }
 
-/// Ask IISA for the target group of `num_candidates` indexers. If IISA is unreachable or refuses
-/// the request, the job is retried, by default 2 times after 1 then 2 minutes, then dropped.
-/// Falling back to another selection could swap good indexers for random ones.
+/// Ask IISA for the target group of `num_candidates` indexers. Without a usable answer the job is
+/// retried, by default 2 times after 1 then 2 minutes, then dropped. Falling back to another
+/// selection could swap good indexers for random ones.
 async fn select_targets<R, W, I, T>(
     ctx: &Ctx<R, W, I, T>,
     Message {
@@ -498,7 +498,15 @@ where
             );
             Err(JobError::Retryable(err.into(), Duration::from_secs(60)))
         }
-        Err(SelectionError::Error(e)) => Err(JobError::Fatal(e)),
+        // Such as an answer that is too long or isn't JSON. A later one may be right.
+        Err(SelectionError::Error(err)) => {
+            tracing::warn!(
+                indexing_request_id=%indexing_request_id,
+                error=%format_args!("{err:#}"),
+                "IISA gave no usable answer to the selection request for reassessment, will retry"
+            );
+            Err(JobError::Retryable(err, Duration::from_secs(60)))
+        }
     }
 }
 

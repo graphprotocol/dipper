@@ -311,7 +311,7 @@ mod tests {
         let me = rustix::process::geteuid().as_raw();
 
         let (refused, read) = read_while(&|| write_private_as(me + 1, &pipe.0, "0xsecret"));
-        // Run as root, as in a container, every owner is allowed.
+        // Run as root, as in a container, the pipe is root's, which any caller may write to.
         if me != 0 {
             assert!(refused.is_err());
             assert_eq!(read, "");
