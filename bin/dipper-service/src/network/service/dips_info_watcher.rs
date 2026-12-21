@@ -312,8 +312,8 @@ impl Cycles {
 }
 
 /// Log what a recorded cycle means: 1 alert naming every indexer whose missing time passed
-/// `alert_after` in it, since Slack posts 1 message per event in each throttle window and only
-/// counts the rest, and a note for each one that had been alerted on and has answered again.
+/// `alert_after` in it, since Slack posts 1 alert in full per event in each throttle window and
+/// only counts the rest, and a note for each one that had been alerted on and has answered again.
 fn report(checks: &DipsInfoChecks, added: Duration, alert_after: Duration) {
     let mut reached: Vec<String> = checks
         .missing
