@@ -29,10 +29,11 @@ pub use self::indexing_request_stub::StubIndexingRequestRegistry;
 use self::result::Result as RegistryResult;
 pub use self::{
     agreement::{
-        AgreementFeeRate, AgreementRegistry, CancelKind, CancellingAgreement, IndexingAgreement,
-        NewAgreementParams, Reconciliation, ReconciliationAudit, ReconciliationItem,
-        ReconciliationOutcome, Status as IndexingAgreementStatus, Terms as IndexingAgreementTerms,
-        TermsMetadata as IndexingAgreementTermsMetadata, WithheldIndexers,
+        AgreementFeeRate, AgreementRegistry, AgreementsById, CancelKind, CancellingAgreement,
+        IndexingAgreement, NewAgreementParams, Reconciliation, ReconciliationAudit,
+        ReconciliationItem, ReconciliationOutcome, Status as IndexingAgreementStatus,
+        Terms as IndexingAgreementTerms, TermsMetadata as IndexingAgreementTermsMetadata,
+        WithheldIndexers,
     },
     dips_info::{DipsInfoChecks, DipsInfoRegistry},
     indexer_denylist::IndexerDenylistRegistry,
@@ -72,15 +73,76 @@ where
     }
 }
 
+/// The `event` tag on the error logged for a stored row this release can't read. Whatever needs the
+/// row waits for it or skips it until a release that can read it runs, so an operator must act.
+const UNREADABLE_ROW_EVENT: &str = "stored_row_unreadable";
+
+/// Converts rows read together by id, listing apart, with an alert, any this release can't read.
+fn read_batch<R, T>(
+    rows: impl IntoIterator<Item = (IndexingAgreementId, R)>,
+) -> (
+    std::collections::HashMap<IndexingAgreementId, T>,
+    std::collections::HashSet<IndexingAgreementId>,
+)
+where
+    T: TryFrom<R, Error = anyhow::Error>,
+{
+    let mut found = std::collections::HashMap::new();
+    let mut unreadable = std::collections::HashSet::new();
+    for (id, row) in rows {
+        match T::try_from(row) {
+            Ok(item) => {
+                found.insert(id, item);
+            }
+            Err(err) => {
+                tracing::error!(
+                    event = UNREADABLE_ROW_EVENT,
+                    error = %err,
+                    agreement_id = %id,
+                    "An agreement this release can't read is held back until a release that can \
+                     read it runs"
+                );
+                unreadable.insert(id);
+            }
+        }
+    }
+    (found, unreadable)
+}
+
+/// Converts a row read by its id, the one `describe` names. A row this release can't read is an
+/// [`Error::Unreadable`], not a missing row, since callers treat a missing row as gone for good.
+fn read_by_id<R, T>(row: Option<R>, describe: impl FnOnce() -> String) -> Result<Option<T>>
+where
+    T: TryFrom<R, Error = anyhow::Error>,
+{
+    row.map(|row| {
+        T::try_from(row).map_err(|err| {
+            let err = err.context(describe());
+            tracing::error!(
+                event = UNREADABLE_ROW_EVENT,
+                error = %format_args!("{err:#}"),
+                "A stored row can't be read by this release; what needs it waits for a release \
+                 that can"
+            );
+            Error::Unreadable(err)
+        })
+    })
+    .transpose()
+}
+
 /// Filter and log conversion errors instead of silently dropping them: use as
-/// `.filter_map(filter_map_with_logging)` so failed conversions leave a warning.
+/// `.filter_map(filter_map_with_logging)` so failed conversions leave an error tagged for alerting.
 fn filter_map_with_logging<T, E: std::fmt::Display>(
     result: std::result::Result<T, E>,
 ) -> Option<T> {
     match result {
         Ok(value) => Some(value),
         Err(e) => {
-            tracing::warn!(error = %e, "skipping record with conversion error");
+            tracing::error!(
+                event = UNREADABLE_ROW_EVENT,
+                error = %e,
+                "Skipping a stored row this release can't read"
+            );
             None
         }
     }
@@ -189,12 +251,9 @@ impl IndexingRequestRegistry for RegistryProvider {
         &self,
         id: &IndexingRequestId,
     ) -> RegistryResult<Option<IndexingRequest>> {
-        Ok(self
-            .inner
-            .get_indexing_request_by_id(id)
-            .await?
-            .map(TryInto::try_into)
-            .and_then(Result::ok))
+        read_by_id(self.inner.get_indexing_request_by_id(id).await?, || {
+            format!("indexing request {id}")
+        })
     }
 
     async fn get_indexing_requests_by_deployment_id(
@@ -273,30 +332,18 @@ impl AgreementRegistry for RegistryProvider {
         &self,
         id: &IndexingAgreementId,
     ) -> RegistryResult<Option<IndexingAgreement>> {
-        Ok(self
-            .inner
-            .get_indexing_agreement_by_id(id)
-            .await?
-            .map(TryInto::try_into)
-            .and_then(Result::ok))
+        read_by_id(self.inner.get_indexing_agreement_by_id(id).await?, || {
+            format!("indexing agreement {id}")
+        })
     }
 
     async fn get_indexing_agreements_by_ids(
         &self,
         ids: &[IndexingAgreementId],
-    ) -> RegistryResult<std::collections::HashMap<IndexingAgreementId, IndexingAgreement>> {
+    ) -> RegistryResult<AgreementsById> {
         let raw = self.inner.get_indexing_agreements_by_ids(ids).await?;
-        Ok(raw
-            .into_iter()
-            .filter_map(|(id, raw_agreement)| {
-                IndexingAgreement::try_from(raw_agreement)
-                    .map(|a| (id, a))
-                    .map_err(|e| {
-                        tracing::warn!(error = %e, agreement_id = %id, "skipping agreement with conversion error");
-                    })
-                    .ok()
-            })
-            .collect())
+        let (found, unreadable) = read_batch(raw);
+        Ok(AgreementsById { found, unreadable })
     }
 
     async fn get_indexing_agreements_by_deployment_id(
@@ -1242,8 +1289,84 @@ mod tests {
     use dipper_core::ids::IndexingAgreementId;
     use dipper_pgregistry::{EndCorrection, RecordedEnd};
 
-    use super::{IndexingRequestRegistry, RegistryProvider, warn_if_end_corrected};
+    use super::{
+        IndexingRequest, IndexingRequestRegistry, RegistryProvider, read_batch, read_by_id,
+        warn_if_end_corrected,
+    };
     use crate::test_support::logged;
+
+    /// A row with a status this release doesn't know, as after going back to an older release, is
+    /// an error that names the row, not a row reported as missing.
+    #[tokio::test]
+    async fn a_row_that_cant_be_read_is_an_error_not_a_missing_row() {
+        let id = dipper_core::ids::IndexingRequestId::from_bytes([7; 16]);
+        let row = dipper_pgregistry::IndexingRequest {
+            id,
+            created_at: time::OffsetDateTime::UNIX_EPOCH,
+            updated_at: time::OffsetDateTime::UNIX_EPOCH,
+            status: dipper_pgregistry::IndexingRequestStatus::Unknown,
+            requested_by: thegraph_core::alloy::primitives::Address::ZERO,
+            deployment_id: thegraph_core::deployment_id!(
+                "QmUzRg2HHMpbgf6Q4VHKNDbtBEJnyp5JWCh2gUX9AV6jXv"
+            ),
+            deployment_chain_id: 1,
+            num_candidates: 1,
+        };
+
+        let mut result = None;
+        let logs = logged(async {
+            result = Some(read_by_id::<_, IndexingRequest>(Some(row), || {
+                format!("indexing request {id}")
+            }));
+        })
+        .await;
+
+        assert!(
+            logs.contains("ERROR") && logs.contains(r#"event="stored_row_unreadable""#),
+            "{logs}"
+        );
+        match result.expect("ran") {
+            Err(err @ crate::registry::Error::Unreadable(_)) => {
+                assert!(err.to_string().contains(&id.to_string()), "{err}");
+            }
+            other => panic!("expected an unreadable row, got {other:?}"),
+        }
+    }
+
+    /// A row read in a batch that this release can't read is listed apart, with an alert, so the
+    /// caller can hold its work back rather than take the agreement for another payer's.
+    #[tokio::test]
+    async fn a_row_read_in_a_batch_that_cant_be_read_is_listed_apart() {
+        struct Row(bool);
+        #[derive(Debug)]
+        struct Read;
+        impl TryFrom<Row> for Read {
+            type Error = anyhow::Error;
+            fn try_from(row: Row) -> anyhow::Result<Self> {
+                if row.0 {
+                    Ok(Read)
+                } else {
+                    anyhow::bail!("an agreement status this release doesn't know")
+                }
+            }
+        }
+        let readable = IndexingAgreementId::from_bytes([1; 16]);
+        let unreadable = IndexingAgreementId::from_bytes([2; 16]);
+
+        let mut result = None;
+        let logs = logged(async {
+            result = Some(read_batch::<_, Read>([
+                (readable, Row(true)),
+                (unreadable, Row(false)),
+            ]));
+        })
+        .await;
+
+        let (found, listed_apart) = result.expect("ran");
+        assert!(found.contains_key(&readable) && !found.contains_key(&unreadable));
+        assert_eq!(listed_apart, std::collections::HashSet::from([unreadable]));
+        assert!(logs.contains(r#"event="stored_row_unreadable""#), "{logs}");
+    }
 
     /// A count the 32-bit column can't hold is refused before any query, never wrapped or
     /// saturated, so no live database is needed.

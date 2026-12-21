@@ -236,6 +236,10 @@ mod lifecycle_event_tests {
         pending_cancellations: HashMap<IndexingAgreementId, Vec<IndexingAgreementId>>,
         /// When true, reading an offer's pending cancellations fails.
         pending_lookup_fails: bool,
+        /// When true, reading the request fails as if the database were down.
+        request_read_fails: bool,
+        /// When true, reading the denylist fails as if the database were down.
+        denylist_read_fails: bool,
     }
 
     #[async_trait]
@@ -244,6 +248,11 @@ mod lifecycle_event_tests {
             &self,
             id: &IndexingRequestId,
         ) -> RegistryResult<Option<IndexingRequest>> {
+            if self.request_read_fails {
+                return Err(crate::registry::Error::BackendError(
+                    dipper_pgregistry::Error::DbError(sqlx::Error::PoolTimedOut),
+                ));
+            }
             Ok(self.request.clone().filter(|request| request.id == *id))
         }
         async fn set_indexing_request_shortfall_active(
@@ -377,6 +386,11 @@ mod lifecycle_event_tests {
     impl IndexerDenylistRegistry for MockRegistry {
         // gather_selection_context: empty denylist.
         async fn get_indexer_denylist(&self) -> RegistryResult<Vec<IndexerId>> {
+            if self.denylist_read_fails {
+                return Err(crate::registry::Error::BackendError(
+                    dipper_pgregistry::Error::DbError(sqlx::Error::PoolTimedOut),
+                ));
+            }
             Ok(Vec::new())
         }
     }
@@ -616,6 +630,24 @@ mod lifecycle_event_tests {
             snapshot,
         );
         (ctx, queue)
+    }
+
+    /// A database read that fails, of the request or of what selection needs, is retried later
+    /// rather than dropping the job, since the database may answer next time.
+    #[tokio::test]
+    async fn a_failed_database_read_is_retried_not_dropped() {
+        for fail in [
+            (|registry: &mut MockRegistry| registry.request_read_fails = true) as fn(&mut _),
+            |registry: &mut MockRegistry| registry.denylist_read_fails = true,
+        ] {
+            let (mut ctx, queue) = ctx_picking(indexer_id(0x82));
+            fail(&mut ctx.registry);
+
+            let result = run(ctx, 1).await;
+
+            assert!(matches!(result, Err(JobError::Retryable(..))), "{result:?}");
+            assert!(queue.proposals.lock().unwrap().is_empty());
+        }
     }
 
     /// A job queued while its request wanted indexers but run after the request was cancelled

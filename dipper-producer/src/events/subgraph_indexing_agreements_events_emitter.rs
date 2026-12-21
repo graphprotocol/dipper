@@ -22,22 +22,16 @@ use crate::{
     proto,
 };
 
-/// Failure of a durable-tier emit (see [`SubgraphIndexingAgreementEventsProducer`]).
-///
-/// The caller must treat this as "not yet emitted" and leave its DB marker
-/// unset so the event is retried on the next sweep.
+/// Failure of a durable-tier emit (see [`SubgraphIndexingAgreementEventsProducer`]). The caller
+/// treats it as "not yet emitted" and leaves its DB marker unset, so the next sweep retries it.
 #[derive(Debug, thiserror::Error)]
 pub enum EmitError {
     #[error("failed to send lifecycle event to broker: {0}")]
     Send(String),
 }
 
-/// CAIP-2 identifier for an EVM (`eip155`) chain.
-///
-/// Wraps a numeric [`ChainId`] and renders to its CAIP-2 string form
-/// `eip155:{chain_id}` (e.g. `eip155:42161`) when written to the wire. Construct
-/// one from a chain id via [`From`] / `ChainId::into`, so call sites pass the raw
-/// chain id without repeating the `eip155:` formatting.
+/// CAIP-2 identifier for an EVM chain: wraps a numeric [`ChainId`] and renders as
+/// `eip155:{chain_id}` (e.g. `eip155:42161`) on the wire, so call sites pass the raw chain id.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Caip2ChainId(ChainId);
 
@@ -53,22 +47,9 @@ impl std::fmt::Display for Caip2ChainId {
     }
 }
 
-/// Produces Subgraph Indexing Agreement lifecycle events.
-///
-/// Abstracts [`SubgraphIndexingAgreementsEventsEmitter`] so callers can depend on
-/// the behavior rather than the concrete Kafka emitter, and tests can substitute a
-/// capturing double. `the_graph_network` is the protocol network's numeric
-/// [`ChainId`]; implementors render it to its CAIP-2 form (`eip155:{id}`) on the wire.
-///
-/// # Two delivery tiers
-///
-/// - **Diagnostic** (`request.received`, `proposed`, `n_indexers_unavailable`):
-///   the `produce_*` methods enqueue onto a bounded in-memory channel and return
-///   immediately. Best-effort; dropped on a full/closed queue.
-/// - **Durable** (`terminated`, and later `accepted` / `expired`): the `emit_*`
-///   methods send synchronously and report success, so the caller persists a DB
-///   emission marker only after the broker confirms the send. A failure leaves
-///   the marker unset and the event is re-derived and retried on the next sweep.
+/// Produces Subgraph Indexing Agreement events, rendering `the_graph_network` as `eip155:{id}`.
+/// Diagnostic `produce_*` events wait in a bounded queue and are dropped when it is full or closed.
+/// Durable `emit_*` events send at once: the caller stamps its DB marker only on `Ok`.
 #[async_trait]
 pub trait SubgraphIndexingAgreementEventsProducer: Send + Sync {
     /// Produces a subgraph.indexing.agreement.request.received event
@@ -87,13 +68,9 @@ pub trait SubgraphIndexingAgreementEventsProducer: Send + Sync {
         event: proto::SubgraphIndexingAgreementProposed,
     );
 
-    /// Emits a subgraph.indexing.agreement.accepted event durably.
-    ///
-    /// Same durability contract as
-    /// [`emit_subgraph_indexing_agreement_terminated`](Self::emit_subgraph_indexing_agreement_terminated):
-    /// synchronous send, `Ok(())` lets the caller stamp its
-    /// `accepted_event_emitted_at` marker, `Err(_)` leaves it unset for the next
-    /// sweep. At-least-once; consumers dedup on `event.agreement_id`.
+    /// Emits a subgraph.indexing.agreement.accepted event durably, under the contract of
+    /// [`emit_subgraph_indexing_agreement_terminated`](Self::emit_subgraph_indexing_agreement_terminated),
+    /// with `accepted_event_emitted_at` as the marker.
     async fn emit_subgraph_indexing_agreement_accepted(
         &self,
         subgraph_deployment_qm_hash: DeploymentId,
@@ -101,12 +78,9 @@ pub trait SubgraphIndexingAgreementEventsProducer: Send + Sync {
         event: proto::SubgraphIndexingAgreementAccepted,
     ) -> Result<(), EmitError>;
 
-    /// Emits a subgraph.indexing.agreement.request.expired event durably.
-    ///
-    /// Same durability contract as the other `emit_*` methods: synchronous send,
-    /// `Ok(())` lets the caller stamp its `expired_event_emitted_at` marker,
-    /// `Err(_)` leaves it unset for the next sweep. At-least-once; consumers dedup
-    /// on `event.agreement_id`.
+    /// Emits a subgraph.indexing.agreement.request.expired event durably: `Ok(())` lets the caller
+    /// stamp `expired_event_emitted_at`, `Err(_)` leaves it for the next sweep. At-least-once;
+    /// consumers dedup on `event.agreement_id`.
     async fn emit_subgraph_indexing_agreement_request_expired(
         &self,
         subgraph_deployment_qm_hash: DeploymentId,
@@ -122,14 +96,9 @@ pub trait SubgraphIndexingAgreementEventsProducer: Send + Sync {
         event: proto::SubgraphIndexingAgreementNIndexersUnavailable,
     );
 
-    /// Emits a subgraph.indexing.agreement.terminated event durably.
-    ///
-    /// Sends synchronously and reports the outcome. `Ok(())` means the broker
-    /// accepted the event (or emission is disabled, a no-op the caller can treat
-    /// as success); the caller may then stamp its `terminated_event_emitted_at`
-    /// marker. `Err(_)` means the send failed and the marker must stay unset so
-    /// the next sweep re-derives and retries. Delivery is at-least-once;
-    /// consumers dedup on `event.agreement_id`.
+    /// Emits a subgraph.indexing.agreement.terminated event durably. `Ok(())` means the broker took
+    /// it (or emission is off), so the caller may stamp `terminated_event_emitted_at`; `Err(_)`
+    /// leaves it for the next sweep. At-least-once; consumers dedup on `event.agreement_id`.
     async fn emit_subgraph_indexing_agreement_terminated(
         &self,
         subgraph_deployment_qm_hash: DeploymentId,
@@ -142,14 +111,9 @@ pub trait SubgraphIndexingAgreementEventsProducer: Send + Sync {
     async fn flush(&self) {}
 }
 
-/// Kafka producer wrapper for Subgraph Indexing agreements lifecycle events.
-///
-/// `streaming == None` means emission is disabled by configuration -- durable
-/// `emit_*` calls are a successful no-op so the caller stamps its marker, and
-/// diagnostic `produce_*` calls are dropped. `streaming == Some` means emission
-/// is on; the inner producer may still be `None` while the broker is being
-/// (re)connected, in which case durable emits return `Err` (so markers are not
-/// stamped) and diagnostic events wait in the bounded queue until it connects.
+/// Kafka producer for Subgraph Indexing Agreement events. With `streaming == None` emission is
+/// off: durable emits succeed as no-ops and diagnostic events are dropped. While the broker
+/// (re)connects, durable emits return `Err` and diagnostic events wait in the bounded queue.
 pub struct SubgraphIndexingAgreementsEventsEmitter {
     streaming: Option<Streaming>,
 }
@@ -160,9 +124,8 @@ struct Streaming {
     producer: Reconnecting<KafkaProducer>,
     /// Bounded channel for the best-effort diagnostic tier.
     queue: mpsc::Sender<QueuedSubgraphIndexingAgreementEvent>,
-    /// Cumulative diagnostic events dropped (queue full, or the broker was
-    /// disconnected). Surfaced in the warn logs since there is no metrics stack.
-    dropped: Arc<AtomicU64>,
+    /// Diagnostic events dropped so far, shown in the warn logs and counted in the metric.
+    dropped: Dropped,
     /// Signals the drain task to flush what is buffered and exit (used by `flush`
     /// on shutdown). `notify_one` stores a permit, so the signal is not lost if
     /// the drain task is mid-send when it fires.
@@ -181,7 +144,7 @@ impl SubgraphIndexingAgreementsEventsEmitter {
     /// unreachable and connecting again when sends keep failing, so this never blocks and never
     /// stays disabled after a broker outage or a change of brokers.
     pub fn enabled(config: KafkaConfig, capacity: usize) -> Self {
-        let dropped = Arc::new(AtomicU64::new(0));
+        let dropped = Dropped::default();
         let shutdown = Arc::new(Notify::new());
         let (tx, mut rx) = mpsc::channel::<QueuedSubgraphIndexingAgreementEvent>(capacity);
 
@@ -223,8 +186,7 @@ impl SubgraphIndexingAgreementsEventsEmitter {
                                             dropped_now += 1;
                                         }
                                         let total =
-                                            dropped.fetch_add(dropped_now, Ordering::Relaxed)
-                                                + dropped_now;
+                                            dropped.add(dropped_now, DropReason::Shutdown);
                                         tracing::warn!(
                                             dropped_now,
                                             dropped_total = total,
@@ -263,11 +225,11 @@ impl SubgraphIndexingAgreementsEventsEmitter {
     /// which must not wait for a connect.
     async fn drain_one(
         producer: &Reconnecting<KafkaProducer>,
-        dropped: &AtomicU64,
+        dropped: &Dropped,
         event: QueuedSubgraphIndexingAgreementEvent,
     ) {
         let Some(handle) = producer.current() else {
-            let total = dropped.fetch_add(1, Ordering::Relaxed) + 1;
+            let total = dropped.add(1, DropReason::Shutdown);
             tracing::warn!(
                 dropped_total = total,
                 "event broker not connected; dropping diagnostic event"
@@ -373,13 +335,9 @@ impl SubgraphIndexingAgreementEventsProducer for SubgraphIndexingAgreementsEvent
 }
 
 impl SubgraphIndexingAgreementsEventsEmitter {
-    /// Send a durable-tier event synchronously and report the outcome. Shared by
-    /// the `emit_*` methods.
-    ///
-    /// - Disabled by config: a successful no-op so the caller stamps its marker.
-    /// - Streaming but not yet connected: `Err`, so the caller does NOT stamp its
-    ///   marker and the event is retried on the next sweep once the broker is up.
-    /// - Connected: send synchronously and report the broker's outcome.
+    /// Sends a durable-tier event: `Ok` as a no-op when emission is off, `Err` while the broker is
+    /// not yet connected (so the caller leaves its marker for the next sweep), and otherwise the
+    /// broker's own outcome.
     async fn send_durable(
         &self,
         subgraph_deployment_qm_hash: DeploymentId,
@@ -433,12 +391,13 @@ impl SubgraphIndexingAgreementsEventsEmitter {
 
         let event_type = event.payload.event_type();
         if let Err(err) = streaming.queue.try_send(event) {
-            let total = streaming.dropped.fetch_add(1, Ordering::Relaxed) + 1;
-            let (reason, label) = match err {
-                mpsc::error::TrySendError::Full(_) => ("event queue full", "queue_full"),
-                mpsc::error::TrySendError::Closed(_) => ("event queue closed", "queue_closed"),
+            let (reason, drop_reason) = match err {
+                mpsc::error::TrySendError::Full(_) => ("event queue full", DropReason::QueueFull),
+                mpsc::error::TrySendError::Closed(_) => {
+                    ("event queue closed", DropReason::QueueClosed)
+                }
             };
-            metrics::counter!(crate::METRIC_KAFKA_EVENTS_DROPPED, "reason" => label).increment(1);
+            let total = streaming.dropped.add(1, drop_reason);
             tracing::warn!(
                 event_type = %event_type,
                 dropped_total = total,
@@ -447,10 +406,8 @@ impl SubgraphIndexingAgreementsEventsEmitter {
         }
     }
 
-    /// Flush buffered diagnostic events and stop the drain task. Called once on
-    /// shutdown. Bounded by a timeout so a slow/unreachable broker can't hang
-    /// shutdown. Idempotent: the drain handle is taken, so a second call is a
-    /// no-op.
+    /// Flushes buffered diagnostic events and stops the drain task on shutdown. A timeout keeps a
+    /// slow or unreachable broker from holding up shutdown; a second call is a no-op.
     async fn flush_diagnostics(&self) {
         let Some(streaming) = &self.streaming else {
             return;
@@ -462,10 +419,20 @@ impl SubgraphIndexingAgreementsEventsEmitter {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .take();
-        if let Some(handle) = handle {
+        if let Some(mut handle) = handle {
             const FLUSH_TIMEOUT: Duration = Duration::from_secs(5);
-            if tokio::time::timeout(FLUSH_TIMEOUT, handle).await.is_err() {
-                tracing::warn!("timed out flushing buffered lifecycle events on shutdown");
+            if tokio::time::timeout(FLUSH_TIMEOUT, &mut handle)
+                .await
+                .is_err()
+            {
+                let (dropped_now, total) = drop_unflushed(&streaming.queue, &streaming.dropped);
+                handle.abort();
+                tracing::warn!(
+                    dropped_now,
+                    dropped_total = total,
+                    "timed out flushing buffered lifecycle events on shutdown; dropping the events \
+                     still queued"
+                );
             }
         }
     }
@@ -545,6 +512,52 @@ impl SubgraphIndexingAgreementsEventsEmitter {
             payload: Some(payload),
         }
     }
+}
+
+/// Why a diagnostic event was dropped before it was sent, the `reason` label of
+/// [`crate::METRIC_KAFKA_EVENTS_DROPPED`].
+#[derive(Debug, Clone, Copy)]
+enum DropReason {
+    QueueFull,
+    QueueClosed,
+    /// Dipper shut down while the brokers could not be reached.
+    Shutdown,
+}
+
+impl DropReason {
+    fn label(self) -> &'static str {
+        match self {
+            Self::QueueFull => "queue_full",
+            Self::QueueClosed => "queue_closed",
+            Self::Shutdown => "shutdown",
+        }
+    }
+}
+
+/// Diagnostic events dropped without a send that failed, which shows in the sends metric instead.
+/// [`Self::add`] is the only way to count one, and it records the metric too, so the total in the
+/// logs and the metric can't disagree.
+#[derive(Clone, Default)]
+struct Dropped(Arc<AtomicU64>);
+
+impl Dropped {
+    /// Counts `count` more dropped events and returns the total so far.
+    fn add(&self, count: u64, reason: DropReason) -> u64 {
+        metrics::counter!(crate::METRIC_KAFKA_EVENTS_DROPPED, "reason" => reason.label())
+            .increment(count);
+        self.0.fetch_add(count, Ordering::Relaxed) + count
+    }
+}
+
+/// Counts the diagnostic events still queued when the shutdown flush runs out of time as dropped,
+/// returning how many there were and the total so far. An event already being sent isn't counted.
+fn drop_unflushed(
+    queue: &mpsc::Sender<QueuedSubgraphIndexingAgreementEvent>,
+    dropped: &Dropped,
+) -> (u64, u64) {
+    let queued = queue.max_capacity().saturating_sub(queue.capacity());
+    let queued = u64::try_from(queued).unwrap_or(u64::MAX);
+    (queued, dropped.add(queued, DropReason::Shutdown))
 }
 
 /// What became of a diagnostic event handed to [`deliver`].
@@ -644,10 +657,8 @@ struct EventMetadata {
 }
 
 impl EventMetadata {
-    /// Creates the partition key for the Subgraph Indexing Agreement events
-    ///
-    /// Format: `{the_graph_network}/{subgraph_deployment_qm_hash}`
-    /// e.g. `eip155:42161/QmTXzATwNfgGVukV1fX2T6xw9f6LAYRVWpsdXyRWzUR2H9`
+    /// The partition key for these events, `{the_graph_network}/{subgraph_deployment_qm_hash}`,
+    /// e.g. `eip155:42161/QmTXzATwNfgGVukV1fX2T6xw9f6LAYRVWpsdXyRWzUR2H9`.
     fn partition_key(&self) -> String {
         format!(
             "{}/{}",
@@ -779,10 +790,8 @@ mod tests {
 
     #[tokio::test]
     async fn streaming_but_disconnected_durable_emit_errors() {
-        // Enabled but the broker never connects: durable emit must return Err so
-        // the caller does NOT stamp its marker and the event is retried on the next
-        // sweep. This is what prevents a broker-down-at-startup from silently
-        // losing durable events.
+        // The broker never connects, so the durable emit must return Err: the caller then leaves
+        // its marker unset and the next sweep retries, instead of losing the event.
         let emitter = SubgraphIndexingAgreementsEventsEmitter::enabled(never_connects_config(), 8);
 
         let res = emitter
@@ -822,6 +831,131 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(2), emitter.flush())
             .await
             .expect("flush must not wait for a broker that never connects");
+    }
+
+    /// A local metrics recorder for 1 test, and the handle that renders what it recorded. The
+    /// emitter's tasks run on the test's thread, so they record into it too.
+    fn local_metrics() -> (
+        metrics_exporter_prometheus::PrometheusRecorder,
+        metrics_exporter_prometheus::PrometheusHandle,
+    ) {
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let handle = recorder.handle();
+        (recorder, handle)
+    }
+
+    #[tokio::test]
+    async fn events_dropped_at_shutdown_are_counted_in_the_metric() {
+        let (recorder, handle) = local_metrics();
+        let _local = metrics::set_default_local_recorder(&recorder);
+        let emitter = SubgraphIndexingAgreementsEventsEmitter::enabled(never_connects_config(), 8);
+
+        for _ in 0..3 {
+            emitter.produce_subgraph_indexing_agreement_request_received(
+                deployment_id(),
+                CHAIN_ID,
+                proto::SubgraphIndexingAgreementRequestReceived::default(),
+            );
+        }
+        emitter.flush().await;
+
+        let rendered = handle.render();
+        assert!(
+            rendered.contains(r#"dipper_kafka_events_dropped_total{reason="shutdown"} 3"#),
+            "{rendered}"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_event_flushed_with_no_broker_connected_is_counted_in_the_metric() {
+        let (recorder, handle) = local_metrics();
+        let _local = metrics::set_default_local_recorder(&recorder);
+        let producer = Reconnecting::spawn("test", Duration::from_secs(30), || async {
+            KafkaProducer::new(&never_connects_config()).await
+        });
+        let dropped = Dropped::default();
+        let event = QueuedSubgraphIndexingAgreementEvent {
+            metadata: metadata(),
+            payload: EventPayload::RequestReceived(
+                proto::SubgraphIndexingAgreementRequestReceived::default(),
+            ),
+        };
+
+        SubgraphIndexingAgreementsEventsEmitter::drain_one(&producer, &dropped, event).await;
+
+        let rendered = handle.render();
+        assert!(
+            rendered.contains(r#"dipper_kafka_events_dropped_total{reason="shutdown"} 1"#),
+            "{rendered}"
+        );
+    }
+
+    #[test]
+    fn events_left_queued_by_a_timed_out_flush_are_counted() {
+        let (recorder, handle) = local_metrics();
+        let _local = metrics::set_default_local_recorder(&recorder);
+        let (queue, _drain) = mpsc::channel(8);
+        for _ in 0..3 {
+            queue
+                .try_send(QueuedSubgraphIndexingAgreementEvent {
+                    metadata: metadata(),
+                    payload: EventPayload::RequestReceived(
+                        proto::SubgraphIndexingAgreementRequestReceived::default(),
+                    ),
+                })
+                .unwrap();
+        }
+        let dropped = Dropped::default();
+
+        assert_eq!(drop_unflushed(&queue, &dropped), (3, 3));
+        let rendered = handle.render();
+        assert!(
+            rendered.contains(r#"dipper_kafka_events_dropped_total{reason="shutdown"} 3"#),
+            "{rendered}"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_flush_that_runs_out_of_time_counts_and_stops_what_is_left_queued() {
+        let (recorder, handle) = local_metrics();
+        let _local = metrics::set_default_local_recorder(&recorder);
+        let (queue, drain) = mpsc::channel(8);
+        let probe = queue.clone();
+        // Holds the queue and never reads it, as a drain task stuck in a send would.
+        let stuck = tokio::spawn(async move {
+            let _drain = drain;
+            std::future::pending::<()>().await;
+        });
+        let emitter = SubgraphIndexingAgreementsEventsEmitter {
+            streaming: Some(Streaming {
+                producer: Reconnecting::spawn("test", Duration::from_secs(30), || async {
+                    KafkaProducer::new(&never_connects_config()).await
+                }),
+                queue,
+                dropped: Dropped::default(),
+                shutdown: Arc::new(Notify::new()),
+                drain_handle: Mutex::new(Some(stuck)),
+            }),
+        };
+        for _ in 0..3 {
+            emitter.produce_subgraph_indexing_agreement_request_received(
+                deployment_id(),
+                CHAIN_ID,
+                proto::SubgraphIndexingAgreementRequestReceived::default(),
+            );
+        }
+
+        emitter.flush().await;
+        for _ in 0..10 {
+            tokio::task::yield_now().await;
+        }
+
+        let rendered = handle.render();
+        assert!(
+            rendered.contains(r#"dipper_kafka_events_dropped_total{reason="shutdown"} 3"#),
+            "{rendered}"
+        );
+        assert!(probe.is_closed(), "the stuck drain task must be stopped");
     }
 
     /// Stands in for the producer, numbered by the connect attempt that made it.
@@ -1055,10 +1189,8 @@ mod tests {
 
     #[test]
     fn deployment_id_renders_to_qm_hash_in_envelope_and_partition_key() {
-        // The emitter takes a strongly-typed DeploymentId and is responsible for
-        // rendering it to its Qm-hash string on the wire. Assert that rendering is
-        // the canonical Qm hash (round-trips back to the same DeploymentId) and that
-        // the partition key uses the same rendering.
+        // The emitter renders the DeploymentId as its Qm hash on the wire; check that rendering
+        // round-trips to the same id and that the partition key uses it too.
         let dep = deployment_id();
         let envelope = SubgraphIndexingAgreementsEventsEmitter::create_event_envelope(
             SubgraphIndexingAgreementEventType::RequestReceived,

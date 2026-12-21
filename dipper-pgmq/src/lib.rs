@@ -11,4 +11,4 @@ pub use job::JobGuard;
 pub use postgres::{
     JobPriority, QueueDepth, RetryOutcome, depth as queue_depth, run_db_migrations,
 };
-pub use queue::{JobBuilder, PgQueue, PgQueueListener};
+pub use queue::{JobBuilder, PgQueue, PgQueueListener, PushOnce};

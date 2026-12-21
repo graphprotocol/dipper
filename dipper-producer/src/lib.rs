@@ -10,5 +10,6 @@ pub use prost;
 pub const METRIC_KAFKA_SENDS: &str = "dipper_kafka_sends_total";
 
 /// The counter of diagnostic agreement events dropped before sending, by `reason` (queue_full,
-/// queue_closed).
+/// queue_closed, or shutdown). Shutdown drops happen after /metrics stops serving, so the warning
+/// logs are their record.
 pub const METRIC_KAFKA_EVENTS_DROPPED: &str = "dipper_kafka_events_dropped_total";
