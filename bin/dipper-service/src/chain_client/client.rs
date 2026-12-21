@@ -436,12 +436,9 @@ fn derive_submit_deadline(pool: &RpcProviderPool) -> Duration {
 
 /// Run a submission under `deadline`, reporting a failed submission if it runs over.
 /// Giving up releases the lock, and the caller re-runs the job rather than losing the work.
-async fn under_submit_deadline<F>(
-    deadline: Duration,
-    work: F,
-) -> Result<SubmittedTx, ChainClientError>
+async fn under_submit_deadline<T, F>(deadline: Duration, work: F) -> Result<T, ChainClientError>
 where
-    F: Future<Output = Result<SubmittedTx, ChainClientError>>,
+    F: Future<Output = Result<T, ChainClientError>>,
 {
     tokio::time::timeout(deadline, work)
         .await
@@ -845,7 +842,13 @@ impl AlloyChainClient {
     /// Best-effort: an `is_nonce_error` rejection means the slot is spoken for, so success.
     async fn fill_nonce_gap(&self, nonce: u64) -> Result<(), ChainClientError> {
         let _submit_guard = self.inner.submit_lock.lock().await;
+        let submission =
+            under_submit_deadline(self.inner.submit_deadline, self.send_gap_fill(nonce)).await;
+        classify_fill_nonce_gap_outcome(nonce, submission)
+    }
 
+    /// The work `fill_nonce_gap` does while holding `submit_lock`.
+    async fn send_gap_fill(&self, nonce: u64) -> Result<B256, ChainClientError> {
         let signer_addr = self.inner.signer.address();
         let (base_fee, priority_fee) = self
             .inner
@@ -871,7 +874,7 @@ impl AlloyChainClient {
             .with_chain_id(self.inner.chain_id)
             .with_nonce(nonce);
 
-        classify_fill_nonce_gap_outcome(nonce, self.send_transaction(&tx).await)
+        self.send_transaction(&tx).await
     }
 
     /// Broadcast a transaction, retrying and rotating endpoints the way every read call
@@ -2286,7 +2289,7 @@ mod tests {
     /// is reached without the test spending it.
     #[tokio::test(start_paused = true)]
     async fn a_submission_that_never_finishes_is_given_up_on() {
-        let err = under_submit_deadline(Duration::from_secs(60), std::future::pending())
+        let err = under_submit_deadline::<(), _>(Duration::from_secs(60), std::future::pending())
             .await
             .expect_err("a submission that never finishes must not be waited out");
 
@@ -2298,6 +2301,45 @@ mod tests {
             err.to_string().contains("60"),
             "the failure should say how long it waited, got: {err}"
         );
+    }
+
+    /// Every other transaction waits behind a gap fill too, so one that hangs, here on the check
+    /// that this process is the writer, is given up on, and the operators are told.
+    #[tokio::test]
+    async fn a_gap_fill_that_never_finishes_is_given_up_on() {
+        struct StuckGate;
+        #[async_trait]
+        impl BroadcastGate for StuckGate {
+            async fn open(&self) -> anyhow::Result<Box<dyn BroadcastTurn>> {
+                std::future::pending().await
+            }
+        }
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(NeverMinedResponder {
+                broadcasts: Arc::default(),
+            })
+            .mount(&server)
+            .await;
+        let provider = server.uri().parse().expect("provider URL");
+        let mut client = client_gated(vec![provider], 0, Arc::new(StuckGate));
+        let inner = Arc::get_mut(&mut client.inner).expect("the only handle");
+        inner.submit_deadline = Duration::from_millis(500);
+
+        let mut filled = None;
+        let logs = crate::test_support::logged(async {
+            let fill = client.fill_nonce_gap(7);
+            filled = Some(tokio::time::timeout(Duration::from_secs(10), fill).await);
+        })
+        .await;
+
+        let filled = filled.expect("ran").expect("the fill gives up");
+        assert!(
+            matches!(filled, Err(ChainClientError::SubmitFailed(_))),
+            "got {filled:?}"
+        );
+        assert!(logs.contains(r#"event="nonce_gap_fill_failed""#), "{logs}");
+        assert!(client.inner.submit_lock.try_lock().is_ok());
     }
 
     /// A submission that finishes inside the deadline is left alone, so the cap only ever
