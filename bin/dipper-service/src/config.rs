@@ -3767,6 +3767,29 @@ mod tests {
         assert!(config(false, true).validate().is_ok());
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn an_allowed_login_without_tls_is_logged() {
+        let kafka: dipper_producer::kafka::KafkaConsumerConfig =
+            serde_json::from_value(serde_json::json!({
+                "brokers": ["127.0.0.1:1"],
+                "topic": "t",
+                "sasl_mechanism": "PLAIN",
+                "sasl_username": "dipper",
+                "sasl_password": "secret",
+                "allow_unencrypted_login": true,
+            }))
+            .unwrap();
+
+        let logs = crate::test_support::logged(async {
+            let connected = dipper_producer::kafka::KafkaConsumer::connect(&kafka).await;
+            assert!(connected.is_err());
+        })
+        .await;
+
+        assert!(logs.contains("allow_unencrypted_login"), "{logs}");
+        assert!(!logs.contains("secret"), "{logs}");
+    }
+
     /// A fully specified section round-trips every field, including the nested Kafka block.
     #[test]
     fn event_streaming_config_parses_full() {

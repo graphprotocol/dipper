@@ -30,6 +30,13 @@ pub(crate) async fn connect(opts: ConnectOptions<'_>) -> Result<Client, Connecti
 
     let mut builder = ClientBuilder::new(opts.brokers.to_vec());
     let (sasl_config, tls_config) = security(&opts)?;
+    if sasl_config.is_some() && tls_config.is_none() {
+        tracing::warn!(
+            brokers = ?opts.brokers,
+            "logging in to Kafka without TLS, which allow_unencrypted_login lets through: anyone on \
+             the network between could take over the login"
+        );
+    }
     if let Some(sasl_config) = sasl_config {
         builder = builder.sasl_config(sasl_config);
     }
