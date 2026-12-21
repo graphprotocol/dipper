@@ -1,8 +1,6 @@
-//! Implementation of the `agreements` command and its subcommands.
-//!
-//! Currently read-only — cancellation goes through `indexings
-//! set-target-candidates --num-candidates 0`, which terminates the parent
-//! request and fires the on-chain cancel for every agreement under it.
+//! The `agreements` command and its subcommands, which only read. To cancel agreements, use
+//! `indexings set-target-candidates --num-candidates 0`: it ends the request they belong to and
+//! cancels each of them on-chain.
 
 use std::str::FromStr;
 
@@ -25,11 +23,7 @@ pub(super) async fn run(matches: &clap::ArgMatches) -> Result<()> {
     }
 }
 
-/// The `agreements list` command
-///
-/// This function lists all registered agreements for a given indexing request ID.
-///
-/// This function calls the `get_agreements_by_indexing_request_id` RPC method on the DIPs gateway server.
+/// The `agreements list` command: lists the agreements of an indexing request.
 // TODO(post-mvp): Add support for pagination
 async fn list(conf: Config, matches: &clap::ArgMatches) -> Result<()> {
     let rpc_client = client::new(&conf.server_url);
@@ -61,7 +55,6 @@ pub(super) fn cmd() -> Command {
             [
                 common::env_file_arg().global(true),
                 common::server_url_arg().global(true),
-                common::signing_key_arg().global(true),
             ],
         )
         .subcommands(&[command!("list")

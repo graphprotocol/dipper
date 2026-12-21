@@ -12,9 +12,11 @@ pub struct Config {
     #[serde_as(as = "DisplayFromStr")]
     pub server_url: Url,
 
-    /// The signing key to use for authentication
-    #[serde_as(as = "HiddenSecretKeyAsHexStr")]
-    pub signing_key: Hidden<SecretKey>,
+    /// The key requests are signed with. Only a command that signs a request needs it, so it is not
+    /// required to load the configuration.
+    #[serde_as(as = "Option<HiddenSecretKeyAsHexStr>")]
+    #[serde(default)]
+    pub signing_key: Option<Hidden<SecretKey>>,
     /// The IPFS API subgraph manifests are read from
     #[debug(with = std::fmt::Display::fmt)]
     #[serde_as(as = "DisplayFromStr")]

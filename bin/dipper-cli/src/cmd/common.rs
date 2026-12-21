@@ -39,11 +39,12 @@ pub(super) fn server_url_arg() -> Arg {
         .value_parser(value_parser!(Url))
 }
 
-/// Create the `--signing-key` CLI argument: the secret key to sign requests with. It is checked
-/// when the settings load, not by clap, whose error for a value it can't parse quotes the value.
-/// For the same reason clap does not read the variable; the settings loader does.
-pub(super) fn signing_key_arg() -> Arg {
-    arg!(--"signing-key" <KEY> "The secret key to sign requests with (hex) [env: DIPS_SIGNING_KEY]")
+/// Create the `--key-file` CLI argument: a file holding the secret key to sign requests with. No
+/// flag takes the key itself, since other users can list a running command's arguments. The CLI
+/// accepts a flag cut short, so this name must not start with `--signing-key`, which took the key.
+pub(super) fn key_file_arg() -> Arg {
+    arg!(--"key-file" <FILE> "A file holding only the secret key to sign requests with (hex), such as /dev/stdin; DIPS_SIGNING_KEY sets the key itself")
+        .value_parser(value_parser!(PathBuf))
 }
 
 /// Load the configuration from the command line, the shell and a file, printing a warning on
@@ -68,7 +69,10 @@ struct Loaded {
 }
 
 /// The flags that set a setting each: `--server-url` sets `server_url`.
-const SETTING_FLAGS: [&str; 4] = ["server-url", "signing-key", "ipfs-url", "protocol-chain-id"];
+const SETTING_FLAGS: [&str; 3] = ["server-url", "ipfs-url", "protocol-chain-id"];
+
+/// The flag naming the file the signing key is read from.
+const KEY_FILE_FLAG: &str = "key-file";
 
 /// Where a setting's value came from.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -119,6 +123,19 @@ fn load_conf_from(
         if let Some(value) = typed_value(args, flag) {
             chosen.insert(flag.replace('-', "_"), (value, Source::Flag(flag)));
         }
+    }
+    // A command that signs nothing has no such flag.
+    if let Ok(Some(path)) = args.try_get_one::<PathBuf>(KEY_FILE_FLAG) {
+        let key = std::fs::read_to_string(path).map_err(|err| {
+            anyhow::anyhow!(
+                "Failed to read the signing key from '{}': {err}",
+                path.display()
+            )
+        })?;
+        chosen.insert(
+            "signing_key".to_owned(),
+            (key.trim().to_owned(), Source::Flag(KEY_FILE_FLAG)),
+        );
     }
     for (setting, value) in settings(shell) {
         chosen.entry(setting).or_insert((value, Source::Shell));
@@ -521,6 +538,7 @@ mod tests {
             "staging",
             &format!("DIPS_SERVER_URL=https://staging.example\nDIPS_SIGNING_KEY={KEY}\n"),
         );
+        let other_key = folder.file("other-key", &format!("{OTHER_KEY}\n"));
 
         let loaded = load(
             &[
@@ -528,8 +546,8 @@ mod tests {
                 path(&staging),
                 "--server-url",
                 "https://production.example",
-                "--signing-key",
-                OTHER_KEY,
+                "--key-file",
+                path(&other_key),
             ],
             &[("DIPS_SERVER_URL", "https://shell.example")],
             &folder.0,
@@ -547,7 +565,7 @@ mod tests {
                     staging.display()
                 ),
                 format!(
-                    "warning: ignoring DIPS_SIGNING_KEY from {}: the --signing-key flag sets it",
+                    "warning: ignoring DIPS_SIGNING_KEY from {}: the --key-file flag sets it",
                     staging.display()
                 ),
             ]
@@ -566,7 +584,8 @@ mod tests {
                  DIPS_IPFS_URL=http://ipfs.staging.example\n"
             ),
         );
-        let key_written_differently = KEY[2..].to_ascii_uppercase();
+        let key_written_differently =
+            folder.file("same-key", &format!("{}\n", KEY[2..].to_ascii_uppercase()));
 
         let loaded = load(
             &[
@@ -574,8 +593,8 @@ mod tests {
                 path(&staging),
                 "--server-url",
                 "https://staging.example/",
-                "--signing-key",
-                &key_written_differently,
+                "--key-file",
+                path(&key_written_differently),
             ],
             &[("DIPS_IPFS_URL", "http://ipfs.staging.example/")],
             &folder.0,
@@ -639,8 +658,9 @@ mod tests {
             }
         };
 
+        let bad_key = folder.file("only-a-bad-key", &malformed);
         let by_flag = error(
-            &["--env-file", path(&url_only), "--signing-key", &malformed],
+            &["--env-file", path(&url_only), "--key-file", path(&bad_key)],
             &[],
         );
         let by_shell = error(
@@ -650,7 +670,7 @@ mod tests {
         let by_file = error(&["--env-file", path(&bad_key_file)], &[]);
 
         for (message, source) in [
-            (&by_flag, "the --signing-key flag".to_owned()),
+            (&by_flag, "the --key-file flag".to_owned()),
             (&by_shell, "the shell environment".to_owned()),
             (&by_file, bad_key_file.display().to_string()),
         ] {
@@ -665,15 +685,38 @@ mod tests {
         }
     }
 
-    /// clap would quote a value from the environment that it fails to parse, so it reads no
-    /// signing key from there; the settings loader reads the variable instead, and the help still
-    /// names it.
+    /// The settings loader reads the variable, so clap names it only in the help.
     #[test]
-    fn clap_reads_no_signing_key_from_the_environment_but_the_help_names_the_variable() {
+    fn the_help_names_the_signing_key_variable() {
         let help = crate::cmd::indexings::cmd().render_long_help().to_string();
 
-        assert_eq!(signing_key_arg().get_env(), None);
-        assert!(help.contains("[env: DIPS_SIGNING_KEY]"), "{help}");
+        assert_eq!(key_file_arg().get_env(), None);
+        assert!(help.contains("DIPS_SIGNING_KEY"), "{help}");
+    }
+
+    /// Any user on the machine can list a running command's arguments, so no command takes the key
+    /// as one, and the refusal does not repeat it.
+    #[test]
+    fn a_signing_key_on_the_command_line_is_refused_without_showing_it() {
+        for command in ["indexings", "agreements"] {
+            let refused = crate::cmd::command()
+                .try_get_matches_from(["dipper-cli", command, "--signing-key", KEY, "list"])
+                .unwrap_err()
+                .to_string();
+
+            assert!(refused.contains("'--signing-key'"), "{refused}");
+            assert!(!refused.contains(&KEY[2..]), "{refused}");
+        }
+    }
+
+    /// Reads need no signature, so they run without a key.
+    #[test]
+    fn a_command_that_signs_nothing_loads_without_a_signing_key() {
+        let folder = Folder::new("no-key");
+
+        let loaded = load(&["--server-url", "https://dips.example"], &[], &folder.0);
+
+        assert!(loaded.conf.signing_key.is_none());
     }
 
     /// A value clap took from the environment for a flag is left out, since the shell's variables
