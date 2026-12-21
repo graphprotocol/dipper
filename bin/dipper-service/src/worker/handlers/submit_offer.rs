@@ -233,14 +233,6 @@ async fn withdraw_offer_if_stored<R, T: ChainClient>(
             );
             Ok(())
         }
-        LiveCancel::CancelFailed(err @ ChainClientError::MissingTermsVersionHash { .. }) => {
-            tracing::error!(
-                agreement_id = %agreement.id,
-                error = %err,
-                "Cannot withdraw the offer of a cancelled agreement; it stays open until its deadline"
-            );
-            Err(JobError::Fatal(err.into()))
-        }
         LiveCancel::Unconfirmed { tx_hash, err } => {
             log_unconfirmed(agreement, tx_hash, &err);
             Err(retry_withdraw(agreement, err))

@@ -43,14 +43,9 @@
 //! Indexer URLs are looked up fresh from the network topology on each cycle,
 //! not read from the stored agreement. This ensures URL changes are detected.
 
-use std::{
-    collections::{HashMap, HashSet},
-    future::Future,
-    sync::Arc,
-    time::Duration,
-};
+use std::{collections::HashMap, future::Future, sync::Arc, time::Duration};
 
-use dipper_core::{http_body::read_body, ids::IndexingAgreementId};
+use dipper_core::http_body::read_body;
 use thegraph_core::{DeploymentId, IndexerId};
 use time::OffsetDateTime;
 use tokio::time::MissedTickBehavior;
@@ -131,7 +126,6 @@ where
         const QUEUE_PUSH_TIMEOUT: Duration = Duration::from_secs(10);
 
         let http_client = http_client(&config, addresses)?;
-        let mut uncancellable = Uncancellable::default();
         let mut breaker = UnreachableBreaker::default();
 
         loop {
@@ -229,7 +223,7 @@ where
                     return Ok(());
                 }
                 checker
-                    .check_indexer(&mut uncancellable, group_agreements, &probe, &policy)
+                    .check_indexer(group_agreements, &probe, &policy)
                     .await;
             }
 
@@ -582,7 +576,6 @@ where
     /// it couldn't be reached.
     async fn check_indexer(
         &self,
-        uncancellable: &mut Uncancellable,
         agreements: Vec<IndexingAgreement>,
         probe: &Probe,
         policy: &UnreachablePolicy,
@@ -590,7 +583,7 @@ where
         let unreachable = matches!(probe, Probe::Unreachable).then_some(policy);
         for agreement in agreements {
             let current_block = probe.block(&agreement);
-            self.check_agreement(uncancellable, &agreement, current_block, unreachable)
+            self.check_agreement(&agreement, current_block, unreachable)
                 .await;
         }
     }
@@ -599,7 +592,6 @@ where
     /// indexer couldn't be reached, how this cycle treats that.
     async fn check_agreement(
         &self,
-        uncancellable: &mut Uncancellable,
         agreement: &IndexingAgreement,
         current_block: Option<u64>,
         unreachable: Option<&UnreachablePolicy>,
@@ -647,7 +639,6 @@ where
             }
             LivenessAction::CancelAndReassess => {
                 self.abandon(
-                    uncancellable,
                     agreement,
                     unreachable.is_some(),
                     elapsed_hours,
@@ -661,7 +652,6 @@ where
     /// End an agreement whose indexer has gone too long without progress, and replace it.
     async fn abandon(
         &self,
-        uncancellable: &mut Uncancellable,
         agreement: &IndexingAgreement,
         unreachable: bool,
         elapsed_hours: i64,
@@ -683,7 +673,6 @@ where
             self.worker_queue,
             self.chain_client,
             self.agreement_conf,
-            uncancellable,
             self.db_timeout,
             self.queue_timeout,
         )
@@ -740,7 +729,6 @@ async fn cancel_and_reassess<R, W, C>(
     worker_queue: &W,
     chain_client: &C,
     agreement_conf: &crate::config::IndexingAgreementConfig,
-    uncancellable: &mut Uncancellable,
     db_timeout: Duration,
     queue_timeout: Duration,
 ) where
@@ -748,12 +736,6 @@ async fn cancel_and_reassess<R, W, C>(
     W: WorkerQueue + Send + Sync,
     C: ChainClient + Send + Sync,
 {
-    // Without a cancel that can ever be sent, replacing it would pay 2 indexers until an
-    // operator ends it, so it stays as it is, active, for one to deal with.
-    if crate::cancel_dispatch::cancel_hash(agreement).is_none() {
-        uncancellable.report(agreement);
-        return;
-    }
     let Some(started) = start_abandoned_cancel(
         agreement,
         registry,
@@ -784,33 +766,6 @@ async fn cancel_and_reassess<R, W, C>(
         }
     }
     replace_abandoned(agreement, registry, worker_queue, db_timeout, queue_timeout).await;
-}
-
-/// Stale agreements already reported as impossible to cancel. The check repeats every cycle
-/// for as long as one stays live, so this lets an operator hear of each once. Only agreements
-/// stored without a terms hash land here, so it stays small without pruning.
-#[derive(Default)]
-struct Uncancellable(HashSet<IndexingAgreementId>);
-
-impl Uncancellable {
-    /// Log a stale agreement no cancel can be sent for: an ERROR the first time, for an operator
-    /// to act on, and a WARN on every later cycle.
-    fn report(&mut self, agreement: &IndexingAgreement) {
-        if self.0.insert(agreement.id) {
-            tracing::error!(
-                event = "stale_agreement_uncancellable",
-                agreement_id = %agreement.id,
-                indexer_id = %agreement.indexer.id,
-                indexing_request_id = %agreement.indexing_request_id,
-                "cannot cancel stale agreement: missing terms_version_hash; leaving active for operator action"
-            );
-        } else {
-            tracing::warn!(
-                agreement_id = %agreement.id,
-                "stale agreement still cannot be cancelled: missing terms_version_hash"
-            );
-        }
-    }
 }
 
 /// Note that the chain shows a stale agreement still cancelling has ended, so it no longer
@@ -1244,10 +1199,10 @@ mod tests {
     use url::Url;
 
     use super::{
-        Checker, HeldSpan, LivenessAction, Probe, Uncancellable, UnreachableBreaker,
-        UnreachablePolicy, cancel_and_reassess, decide_liveness_action, group_by_indexer_id,
-        probe_indexer, query_indexer_status, record_progress, replace_abandoned,
-        status_reply_limit_bytes, tolerance_duration, unreachable_trips,
+        Checker, HeldSpan, LivenessAction, Probe, UnreachableBreaker, UnreachablePolicy,
+        cancel_and_reassess, decide_liveness_action, group_by_indexer_id, probe_indexer,
+        query_indexer_status, record_progress, replace_abandoned, status_reply_limit_bytes,
+        tolerance_duration, unreachable_trips,
     };
     use crate::{
         chain_client::{AgreementOnChain, ChainClientError, StubChainClient},
@@ -1949,15 +1904,6 @@ mod tests {
         registry: &MockRegistry,
         chain: &MockChainClient,
     ) {
-        end_stale_reporting(agreement, registry, chain, &mut Uncancellable::default()).await;
-    }
-
-    async fn end_stale_reporting(
-        agreement: &IndexingAgreement,
-        registry: &MockRegistry,
-        chain: &MockChainClient,
-        uncancellable: &mut Uncancellable,
-    ) {
         let queue = MockWorkerQueue {
             calls: registry.calls.clone(),
         };
@@ -1967,7 +1913,6 @@ mod tests {
             &queue,
             chain,
             &test_agreement_conf(),
-            uncancellable,
             DB_TIMEOUT,
             QUEUE_TIMEOUT,
         )
@@ -2071,57 +2016,6 @@ mod tests {
         assert_eq!(
             calls.replacements_noted.lock().unwrap().as_slice(),
             &[agreement.id]
-        );
-    }
-
-    #[tokio::test]
-    async fn leaves_a_stale_agreement_it_can_never_cancel_for_an_operator() {
-        // Replacing it would pay both indexers, since its cancel can never be sent.
-        let mut agreement = stale_agreement();
-        agreement.terms_version_hash = None;
-        let calls = MockCalls::default();
-        let registry = MockRegistry::new(calls.clone(), agreement.clone());
-        let chain = MockChainClient::success(calls.clone());
-
-        end_stale(&agreement, &registry, &chain).await;
-
-        assert!(calls.abandoning.lock().unwrap().is_empty());
-        assert!(calls.chain_cancels.lock().unwrap().is_empty());
-        assert!(calls.reassessments.lock().unwrap().is_empty());
-    }
-
-    #[tokio::test]
-    async fn alerts_once_on_a_stale_agreement_it_can_never_cancel() {
-        // The check repeats every cycle while the agreement stays live; only the first goes to
-        // Slack, through its event tag.
-        let mut agreement = stale_agreement();
-        agreement.terms_version_hash = None;
-        let calls = MockCalls::default();
-        let registry = MockRegistry::new(calls.clone(), agreement.clone());
-        let chain = MockChainClient::success(calls.clone());
-        let mut uncancellable = Uncancellable::default();
-
-        let first = logged(end_stale_reporting(
-            &agreement,
-            &registry,
-            &chain,
-            &mut uncancellable,
-        ))
-        .await;
-        let second = logged(end_stale_reporting(
-            &agreement,
-            &registry,
-            &chain,
-            &mut uncancellable,
-        ))
-        .await;
-
-        assert!(first.contains(" ERROR "), "{first}");
-        assert!(first.contains("stale_agreement_uncancellable"), "{first}");
-        assert!(second.contains(" WARN "), "{second}");
-        assert!(
-            !second.contains("stale_agreement_uncancellable"),
-            "{second}"
         );
     }
 
@@ -2435,12 +2329,7 @@ mod tests {
             queue_timeout: QUEUE_TIMEOUT,
         };
         checker
-            .check_indexer(
-                &mut Uncancellable::default(),
-                vec![agreement.clone()],
-                probe,
-                &policy,
-            )
+            .check_indexer(vec![agreement.clone()], probe, &policy)
             .await;
     }
 

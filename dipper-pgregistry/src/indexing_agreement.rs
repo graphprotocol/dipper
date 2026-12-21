@@ -143,8 +143,8 @@ pub struct IndexingAgreement {
     /// Values from the `rejection_reason` module constants, or None.
     pub rejection_reason: Option<String>,
 
-    /// EIP-712 terms hash stored for the offer (RecurringAgreementManager
-    /// cancel path). `None` only for pre-migration rows.
+    /// EIP-712 terms hash dipper computed when it stored the agreement, for reference: a cancel
+    /// names the hash the chain shows. `None` only for pre-migration rows.
     pub terms_version_hash: Option<Vec<u8>>,
 }
 

@@ -594,8 +594,8 @@ pub struct IndexingAgreement {
     /// Reason the agreement was rejected (only set when status is Rejected).
     pub rejection_reason: Option<String>,
 
-    /// EIP-712 terms hash stored at offer time, used by the protocol-managed
-    /// cancel path. `None` only for pre-migration rows.
+    /// EIP-712 terms hash dipper computed when it stored the agreement, for reference: a cancel
+    /// names the hash the chain shows. `None` only for pre-migration rows.
     pub terms_version_hash: Option<Vec<u8>>,
 }
 

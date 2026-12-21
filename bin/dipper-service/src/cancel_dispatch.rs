@@ -21,24 +21,20 @@ const SCOPE_ACTIVE: u16 = 1;
 const SCOPE_PENDING: u16 = 2;
 const SCOPE_BOTH: u16 = SCOPE_ACTIVE | SCOPE_PENDING;
 
-/// Cancel an agreement on-chain through the RecurringAgreementManager. Passes
-/// both scope bits so the collector cancels whichever scope the agreement is in,
-/// and treats a missing or short stored hash as `MissingTermsVersionHash`.
+/// Cancel an agreement on-chain through the RecurringAgreementManager, in both scopes so the
+/// collector cancels whichever it is in. `terms_hash` is the hash the chain shows for its terms:
+/// dipper's stored one goes stale if the collector is upgraded, and the cancel then does nothing.
 async fn cancel_agreement_on_chain<T: ChainClient>(
     chain_client: &T,
     agreement: &IndexingAgreement,
+    terms_hash: B256,
     config: &IndexingAgreementConfig,
 ) -> LiveCancel {
-    let Some(version_hash) = cancel_hash(agreement) else {
-        return LiveCancel::CancelFailed(ChainClientError::MissingTermsVersionHash {
-            agreement_id: agreement.id.to_string(),
-        });
-    };
     let tx_hash = match chain_client
         .cancel_via_manager(
             config.recurring_collector,
             agreement.id.as_bytes(),
-            version_hash,
+            terms_hash,
             SCOPE_BOTH,
         )
         .await
@@ -55,23 +51,13 @@ async fn cancel_agreement_on_chain<T: ChainClient>(
     {
         Ok(AgreementOnChain::NotLive) => LiveCancel::Ended(tx_hash),
         Ok(AgreementOnChain::EndedByIndexer) => LiveCancel::NotLive { by_indexer: true },
-        Ok(AgreementOnChain::Live) => {
+        Ok(AgreementOnChain::Live { .. }) => {
             LiveCancel::CancelFailed(ChainClientError::CancelNotConfirmed {
                 agreement_id: agreement.id.to_string(),
             })
         }
         Err(err) => LiveCancel::Unconfirmed { tx_hash, err },
     }
-}
-
-/// The stored terms hash an on-chain cancel needs, or `None` when the agreement has no 32-byte
-/// one, so no cancel can ever be sent for it.
-pub fn cancel_hash(agreement: &IndexingAgreement) -> Option<B256> {
-    agreement
-        .terms_version_hash
-        .as_deref()
-        .filter(|h| h.len() == 32)
-        .map(B256::from_slice)
 }
 
 /// Why dipper is ending an agreement, which decides the status it ends in once the chain
@@ -124,12 +110,13 @@ where
     Ok(send_marked_cancel(registry, chain_client, agreement, reason, config).await)
 }
 
-/// [`start_cancel`] for an agreement the caller has just read live on-chain, so the chain
-/// isn't read again before the cancel goes out.
+/// [`start_cancel`] for an agreement the caller has just read live on-chain, with the
+/// `terms_hash` it read, so the chain isn't read again before the cancel goes out.
 pub async fn start_cancel_seen_live<R, T>(
     registry: &R,
     chain_client: &T,
     agreement: &IndexingAgreement,
+    terms_hash: B256,
     reason: CancelReason,
     config: &IndexingAgreementConfig,
 ) -> RegistryResult<CancelStarted>
@@ -138,7 +125,7 @@ where
     T: ChainClient,
 {
     mark_cancelling(registry, agreement, reason).await?;
-    let cancel = cancel_agreement_on_chain(chain_client, agreement, config).await;
+    let cancel = cancel_agreement_on_chain(chain_client, agreement, terms_hash, config).await;
     Ok(finish_marked_cancel(registry, agreement, reason, config, cancel).await)
 }
 
@@ -332,7 +319,7 @@ where
         .agreement_on_chain(agreement.id.as_bytes())
         .await
     {
-        Ok(AgreementOnChain::Live) => true,
+        Ok(AgreementOnChain::Live { .. }) => true,
         Ok(_) => return Ok(Reopen::Left),
         Err(err) if agreement.status != IndexingAgreementStatus::Rejected => {
             return Ok(Reopen::Unread(err));
@@ -414,8 +401,8 @@ pub async fn cancel_if_live<T: ChainClient>(
         .await
     {
         Err(err) => LiveCancel::ReadFailed(err),
-        Ok(AgreementOnChain::Live) => {
-            cancel_agreement_on_chain(chain_client, agreement, config).await
+        Ok(AgreementOnChain::Live { terms_hash }) => {
+            cancel_agreement_on_chain(chain_client, agreement, terms_hash, config).await
         }
         Ok(ended) => LiveCancel::NotLive {
             by_indexer: ended == AgreementOnChain::EndedByIndexer,
@@ -436,7 +423,7 @@ pub(crate) mod tests {
     use time::OffsetDateTime;
     use url::Url;
 
-    use super::{CancelReason, LiveCancel, SCOPE_BOTH, cancel_agreement_on_chain};
+    use super::{CancelReason, LiveCancel, SCOPE_BOTH, cancel_agreement_on_chain, cancel_if_live};
     use crate::{
         chain_client::{AgreementOnChain, ChainClientError, StubChainClient},
         config::IndexingAgreementConfig,
@@ -445,6 +432,9 @@ pub(crate) mod tests {
             IndexingAgreementTermsMetadata,
         },
     };
+
+    /// The hash of an agreement's terms on-chain, where a test doesn't read it.
+    const TERMS: B256 = B256::repeat_byte(5);
 
     /// (collector, agreement_id, version_hash, options) per manager cancel.
     type ManagerCancelArgs = (Address, [u8; 16], B256, u16);
@@ -579,14 +569,14 @@ pub(crate) mod tests {
             Some(vec![7u8; 32]),
         );
 
-        cancel_agreement_on_chain(&client, &ag, &manager_conf(collector)).await;
+        cancel_agreement_on_chain(&client, &ag, TERMS, &manager_conf(collector)).await;
 
         let calls = client.manager_cancels.lock().unwrap();
         assert_eq!(calls.len(), 1);
         let (got_collector, got_id, got_hash, got_options) = calls[0];
         assert_eq!(got_collector, collector);
         assert_eq!(&got_id, ag.id.as_bytes());
-        assert_eq!(got_hash, B256::from_slice(&[7u8; 32]));
+        assert_eq!(got_hash, TERMS);
         assert_eq!(got_options, SCOPE_BOTH);
         assert_eq!(got_options, 3, "both scope bits set");
     }
@@ -599,45 +589,36 @@ pub(crate) mod tests {
         let client = RecordingChainClient::default();
         let ag = agreement(IndexingAgreementStatus::Rejected, Some(vec![9u8; 32]));
 
-        cancel_agreement_on_chain(&client, &ag, &manager_conf(Address::ZERO)).await;
+        cancel_agreement_on_chain(&client, &ag, TERMS, &manager_conf(Address::ZERO)).await;
 
         let calls = client.manager_cancels.lock().unwrap();
         assert_eq!(calls.len(), 1);
         assert_eq!(calls[0].3, SCOPE_BOTH);
     }
 
+    /// The collector computes the hash under its own domain, which an upgrade changes, so the hash
+    /// dipper stored may no longer be the agreement's, or may never have been stored.
     #[tokio::test]
-    async fn manager_cancel_missing_hash_is_distinct_error_and_sends_nothing() {
-        // A missing hash must be the distinct MissingTermsVersionHash: no cancel can be sent
-        // without it, so the cancel retry spends every attempt at once and raises the alert.
-        let client = RecordingChainClient::default();
-        let ag = agreement(IndexingAgreementStatus::AcceptedOnChain, None);
+    async fn a_cancel_names_the_terms_the_chain_shows_not_those_stored() {
+        for stored in [Some(vec![7u8; 32]), None] {
+            let client = RecordingChainClient {
+                still_active_after_cancel: true,
+                ..Default::default()
+            };
+            let ag = agreement(IndexingAgreementStatus::AcceptedOnChain, stored);
 
-        let out = cancel_agreement_on_chain(&client, &ag, &manager_conf(Address::ZERO)).await;
+            cancel_if_live(&client, &ag, &manager_conf(Address::ZERO)).await;
 
-        assert!(matches!(
-            out,
-            LiveCancel::CancelFailed(ChainClientError::MissingTermsVersionHash { .. })
-        ));
-        assert!(client.manager_cancels.lock().unwrap().is_empty());
-    }
-
-    #[tokio::test]
-    async fn manager_cancel_wrong_length_hash_is_missing_hash_error() {
-        // A present-but-not-32-byte hash is as unusable as a missing one.
-        let client = RecordingChainClient::default();
-        let ag = agreement(
-            IndexingAgreementStatus::AcceptedOnChain,
-            Some(vec![1u8; 16]),
-        );
-
-        let out = cancel_agreement_on_chain(&client, &ag, &manager_conf(Address::ZERO)).await;
-
-        assert!(matches!(
-            out,
-            LiveCancel::CancelFailed(ChainClientError::MissingTermsVersionHash { .. })
-        ));
-        assert!(client.manager_cancels.lock().unwrap().is_empty());
+            let shown = client.agreement_on_chain(ag.id.as_bytes()).await.unwrap();
+            let calls = client.manager_cancels.lock().unwrap();
+            assert_eq!(calls.len(), 1);
+            assert_eq!(
+                shown,
+                AgreementOnChain::Live {
+                    terms_hash: calls[0].2
+                }
+            );
+        }
     }
 
     #[tokio::test]
@@ -654,7 +635,8 @@ pub(crate) mod tests {
             Some(vec![7u8; 32]),
         );
 
-        let out = cancel_agreement_on_chain(&client, &ag, &manager_conf(Address::ZERO)).await;
+        let out =
+            cancel_agreement_on_chain(&client, &ag, TERMS, &manager_conf(Address::ZERO)).await;
 
         assert!(matches!(
             out,
@@ -677,7 +659,8 @@ pub(crate) mod tests {
             Some(vec![7u8; 32]),
         );
 
-        let out = cancel_agreement_on_chain(&client, &ag, &manager_conf(Address::ZERO)).await;
+        let out =
+            cancel_agreement_on_chain(&client, &ag, TERMS, &manager_conf(Address::ZERO)).await;
 
         assert!(matches!(out, LiveCancel::Ended(Some(_))));
         assert_eq!(client.manager_cancels.lock().unwrap().len(), 1);
@@ -697,7 +680,8 @@ pub(crate) mod tests {
             Some(vec![7u8; 32]),
         );
 
-        let out = cancel_agreement_on_chain(&client, &ag, &manager_conf(Address::ZERO)).await;
+        let out =
+            cancel_agreement_on_chain(&client, &ag, TERMS, &manager_conf(Address::ZERO)).await;
 
         assert!(matches!(out, LiveCancel::NotLive { by_indexer: true }));
     }
@@ -713,7 +697,8 @@ pub(crate) mod tests {
             Some(vec![7u8; 32]),
         );
 
-        let out = cancel_agreement_on_chain(&client, &ag, &manager_conf(Address::ZERO)).await;
+        let out =
+            cancel_agreement_on_chain(&client, &ag, TERMS, &manager_conf(Address::ZERO)).await;
 
         assert!(matches!(
             out,

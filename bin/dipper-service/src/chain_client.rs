@@ -66,12 +66,6 @@ pub enum ChainClientError {
     #[error("configuration error: {0}")]
     ConfigError(String),
 
-    /// The agreement has no 32-byte `terms_version_hash`, so it cannot be
-    /// canceled via the RecurringAgreementManager. Permanent and per-agreement
-    /// — distinct from a globally-disabled chain client; never retry or abandon.
-    #[error("agreement {agreement_id} has no 32-byte terms_version_hash for manager cancel")]
-    MissingTermsVersionHash { agreement_id: String },
-
     /// A manager-routed cancel tx mined, but a follow-up read shows the
     /// agreement is still active on-chain (stale/wrong hash, unknown id, or
     /// already-terminal made the cancel a silent no-op). Callers retry.
@@ -113,7 +107,8 @@ pub enum ChainClientError {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AgreementOnChain {
     /// Accepted with no cancellation notice, or an offer still waiting to be accepted.
-    Live,
+    /// `terms_hash` is the hash of its terms as the collector stored it, which a cancel names.
+    Live { terms_hash: B256 },
     /// The indexer ended it.
     EndedByIndexer,
     /// Neither: never offered, withdrawn, past its offer deadline, or ended by dipper.
@@ -121,13 +116,20 @@ pub enum AgreementOnChain {
 }
 
 impl AgreementOnChain {
+    #[cfg(test)]
     pub fn is_live(self) -> bool {
-        self == Self::Live
+        matches!(self, Self::Live { .. })
     }
 
     #[cfg(test)]
     pub fn live_if(live: bool) -> Self {
-        if live { Self::Live } else { Self::NotLive }
+        if live {
+            Self::Live {
+                terms_hash: B256::repeat_byte(0x7e),
+            }
+        } else {
+            Self::NotLive
+        }
     }
 }
 
