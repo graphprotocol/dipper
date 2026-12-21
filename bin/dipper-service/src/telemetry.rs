@@ -55,8 +55,8 @@ pub const NONCE_RESYNCS: &str = "dipper_nonce_resyncs_total";
 /// among them.
 pub const LOG_EVENTS: &str = "dipper_log_events_total";
 
-/// Connections dipper's own HTTP servers closed to make room for a new one, by `server` (health,
-/// admin_rpc).
+/// Connections dipper's own HTTP servers closed because too many were open, by `server` (health,
+/// admin_rpc): the oldest idle 1, or the new 1 when none is idle.
 pub const CONNECTIONS_CLOSED: &str = "dipper_http_connections_closed_total";
 
 /// How often the sampler reads the database.
@@ -143,7 +143,7 @@ pub fn describe() {
     );
     describe_counter!(
         CONNECTIONS_CLOSED,
-        "HTTP connections closed to make room for a new one, by server"
+        "HTTP connections closed because too many were open, by server"
     );
     describe_counter!(
         LOG_EVENTS,

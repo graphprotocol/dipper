@@ -136,7 +136,8 @@ fn load_conf_from(
             } else {
                 anyhow::anyhow!(
                     "Failed to read the signing key: --{KEY_FILE_FLAG} takes the path of a file \
-                     holding the key, not the key itself, and what it was given names no file"
+                     holding the key, not the key itself, and what it was given can't be opened: \
+                     {err}"
                 )
             }
         })?;
@@ -650,6 +651,9 @@ mod tests {
         };
         assert!(!err.to_string().contains(KEY), "{err}");
         assert!(err.to_string().contains("--key-file"), "{err}");
+        // A real path may only be in a folder this user can't open, so the reason is shown too.
+        let reason = std::fs::read_to_string(KEY).unwrap_err().to_string();
+        assert!(err.to_string().contains(&reason), "{err}");
     }
 
     /// A signing key that is not valid hex is reported with where it came from but not what it
