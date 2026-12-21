@@ -32,9 +32,10 @@ const MAX_OPEN: usize = 100;
 /// the answer before.
 const HEADERS_WITHIN: Duration = Duration::from_secs(10);
 
-/// How far apart a server starts on requests, so that clients asking nonstop can't take the CPU
-/// time the workers need. The probes, a scraper and a few operators ask far less often.
-const REQUESTS_APART: Duration = Duration::from_millis(2);
+/// How far apart a server starts on the requests of 1 connection, so that clients asking nonstop
+/// can't take the CPU time the workers need: with [`MAX_OPEN`] of them that is 500 a second. No
+/// connection waits for another, so a probe isn't pushed out while it queues behind a flood.
+const REQUESTS_APART: Duration = Duration::from_millis(200);
 
 /// How long a stopping server gives its clients to send the rest of a request or read an answer.
 const STALLED_AT_STOP: Duration = Duration::from_secs(1);
@@ -72,7 +73,7 @@ impl Connection {
 /// What a connection's requests wait for before they are worked on.
 #[derive(Clone)]
 struct Turn {
-    /// When the server may start on the next request, whichever connection it is on.
+    /// When the server may start on the connection's next request.
     next_start: Arc<Mutex<Instant>>,
     /// The connection's own lock, as in [`Connection`].
     working: Arc<Mutex<()>>,
@@ -103,7 +104,6 @@ pub async fn serve(
 ) {
     let http = http1();
     let graceful = GracefulShutdown::new();
-    let next_start = Arc::new(Mutex::new(Instant::now()));
     let mut open: VecDeque<Connection> = VecDeque::new();
     loop {
         // This `accept` handles errors itself, pausing for 1 second when no descriptor is free.
@@ -125,7 +125,7 @@ pub async fn serve(
         let _ = stream.set_nodelay(true);
         let working = Arc::default();
         let turn = Turn {
-            next_start: Arc::clone(&next_start),
+            next_start: Arc::new(Mutex::new(Instant::now())),
             working: Arc::clone(&working),
         };
         let app = app
@@ -191,20 +191,20 @@ pub mod tests {
         (stop, addr)
     }
 
-    #[tokio::test(start_paused = true)]
-    async fn requests_are_started_on_a_little_apart_however_many_arrive_at_once() {
-        const REQUESTS: u32 = 50;
+    /// Runs on the real clock: a paused one skips ahead whenever the test waits for the socket.
+    #[tokio::test]
+    async fn requests_on_1_connection_are_started_on_a_little_apart() {
+        const REQUESTS: u32 = 4;
         let (_stop, addr) = serving(Router::new().route("/", get(async || "ok"))).await;
         let asked = Instant::now();
 
-        // Half on 1 connection and half on another, all sent before any is answered.
-        let request = "GET / HTTP/1.1\r\nHost: x\r\n\r\n".repeat(REQUESTS as usize / 2 - 1)
+        // All sent before any is answered.
+        let requests = "GET / HTTP/1.1\r\nHost: x\r\n\r\n".repeat(REQUESTS as usize - 1)
             + "GET / HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n";
-        let (mut a, mut b) = (send(addr, &request).await, send(addr, &request).await);
-        let (mut answers, mut more) = (String::new(), String::new());
-        tokio::try_join!(a.read_to_string(&mut answers), b.read_to_string(&mut more)).unwrap();
+        let mut answers = String::new();
+        let mut connection = send(addr, &requests).await;
+        connection.read_to_string(&mut answers).await.unwrap();
 
-        answers.push_str(&more);
         assert_eq!(
             answers.matches("HTTP/1.1 200 OK").count(),
             REQUESTS as usize
@@ -264,15 +264,18 @@ pub mod tests {
     }
 
     /// Checks that the server at `addr` answers a GET of `path` that arrives in the middle of a
-    /// burst of connections, all of them waiting when the server first runs. The operating system
-    /// keeps no more than 128 waiting.
+    /// burst of connections, all of them asking for the same and waiting when the server first runs.
+    /// The operating system keeps no more than 128 waiting.
     pub async fn assert_answers_during_a_burst(addr: SocketAddr, path: &str) {
-        let connect = || std::net::TcpStream::connect(addr).unwrap();
-        let _before: Vec<_> = (0..10).map(|_| connect()).collect();
-        let mut probe = connect();
         let request = format!("GET {path} HTTP/1.1\r\nHost: x\r\n\r\n");
-        std::io::Write::write_all(&mut probe, request.as_bytes()).unwrap();
-        let _after: Vec<_> = (0..MAX_OPEN + 5).map(|_| connect()).collect();
+        let ask = || {
+            let mut connection = std::net::TcpStream::connect(addr).unwrap();
+            std::io::Write::write_all(&mut connection, request.as_bytes()).unwrap();
+            connection
+        };
+        let _before: Vec<_> = (0..10).map(|_| ask()).collect();
+        let probe = ask();
+        let _after: Vec<_> = (0..MAX_OPEN + 5).map(|_| ask()).collect();
 
         probe.set_nonblocking(true).unwrap();
         let mut probe = TcpStream::from_std(probe).unwrap();
