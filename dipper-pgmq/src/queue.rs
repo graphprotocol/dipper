@@ -1,5 +1,5 @@
 use sqlx::{Pool, Postgres};
-use time::OffsetDateTime;
+use time::{Duration, OffsetDateTime};
 
 use super::{
     id::JobId,
@@ -10,6 +10,14 @@ pub use super::{listener::PgQueueListener, postgres::JobPriority};
 
 /// The default maximum number of attempts before a job is considered as failed.
 const DEFAULT_MAX_ATTEMPTS: i32 = 3;
+
+/// How long a job this release can't read waits before it is tried again. It stays queued, since
+/// it may come from a newer release that was rolled back and will be back.
+const UNREADABLE_JOB_WAIT: Duration = Duration::minutes(15);
+
+/// The `event` tag on the error logged for such a job, which dipper alerts on: the same as for any
+/// other stored row a release can't read.
+const UNREADABLE_JOB_EVENT: &str = "stored_row_unreadable";
 
 /// What [`PgQueue::push_once`] did.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -122,7 +130,8 @@ impl PgQueue {
         Ok(PushOnce::Pushed(id))
     }
 
-    /// Pulls a job from the queue
+    /// Pulls a job from the queue. A job this release can't read is put off, with an alert, and
+    /// the next is pulled instead, so it never holds up the jobs behind it.
     #[expect(
         clippy::cast_sign_loss,
         reason = "predates this lint; fix when next touched"
@@ -131,20 +140,38 @@ impl PgQueue {
     where
         T: for<'de> serde::Deserialize<'de> + Send + Unpin + 'static,
     {
-        let mut tx = self.pool.begin().await?;
-
-        let res = postgres::pop(tx.as_mut()).await?.map(|job| {
+        loop {
+            let mut tx = self.pool.begin().await?;
+            let Some(job) = postgres::pop(tx.as_mut()).await? else {
+                return Ok(None);
+            };
+            let desc = match serde_json::from_str(&job.descriptor) {
+                Ok(desc) => desc,
+                Err(err) => {
+                    let retry_at = OffsetDateTime::now_utc() + UNREADABLE_JOB_WAIT;
+                    postgres::reschedule(tx.as_mut(), &job.id, retry_at).await?;
+                    tx.commit().await?;
+                    tracing::error!(
+                        event = UNREADABLE_JOB_EVENT,
+                        job = %job.id,
+                        error = %err,
+                        %retry_at,
+                        "this release can't read a queued job, so the job waits; run a release \
+                         that can read it, or delete it from pgmq_queue"
+                    );
+                    continue;
+                }
+            };
             let job = JobInner {
                 id: job.id,
                 created_at: job.created_at,
                 updated_at: job.updated_at,
-                desc: job.descriptor.0,
+                desc,
                 max_attempts: job.max_attempts as u32,
                 failed_attempts: job.attempt_count as u32,
             };
-            JobGuard::new(tx, job)
-        });
-        Ok(res)
+            return Ok(Some(JobGuard::new(tx, job)));
+        }
     }
 
     /// Subscribes to the `pgmq_jobs_available` channel

@@ -115,6 +115,50 @@ async fn push_and_pop_job() {
     assert_eq!(job.desc().data, msg.data);
 }
 
+/// A job this release can't read, such as 1 a newer release queued before a rollback, lets the
+/// jobs behind it run, and is still there for a release that can read it.
+#[tokio::test]
+async fn an_unreadable_job_waits_without_holding_up_the_next() {
+    //* Given
+    let (db, _temp_db) = temp_pgmq_db().await;
+    let queue = PgQueue::new(db.clone());
+    let unreadable = serde_json::json!({ "from_a_newer_release": true });
+    let unreadable_id = queue
+        .push(unreadable.clone())
+        .await
+        .expect("Failed to push message to queue");
+    let readable_id = queue
+        .push(Faker.fake::<TestMsg>())
+        .await
+        .expect("Failed to push message to queue");
+
+    //* When
+    let popped: JobGuard<TestMsg> = queue
+        .pop()
+        .await
+        .expect("an unreadable job must not fail the pull")
+        .expect("the readable job is there");
+
+    //* Then
+    assert_eq!(popped.id(), &readable_id);
+    popped.remove().await.expect("Failed to remove the job");
+    let none: Option<JobGuard<TestMsg>> = queue.pop().await.expect("Failed to pull");
+    assert!(none.is_none(), "the unreadable job is put off");
+
+    sqlx::query("UPDATE pgmq_queue SET scheduled_for = now()")
+        .execute(&db)
+        .await
+        .expect("Failed to make the job due");
+    let kept: JobGuard<serde_json::Value> = queue
+        .pop()
+        .await
+        .expect("Failed to pull")
+        .expect("the unreadable job is still queued");
+    assert_eq!(kept.id(), &unreadable_id);
+    assert_eq!(kept.desc(), &unreadable);
+    assert_eq!(kept.failed_attempts(), 0);
+}
+
 #[tokio::test]
 async fn job_pulled_only_once() {
     //* Given
