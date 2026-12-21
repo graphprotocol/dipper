@@ -2549,6 +2549,7 @@ dependencies = [
  "indoc",
  "jsonrpsee",
  "reqwest 0.12.28",
+ "rustix",
  "serde",
  "serde-envfile",
  "serde_json",
