@@ -38,7 +38,8 @@ data:
       "db": {
         "url": "postgres://localhost:5432/dipper",
         "username": "dipper",
-        "max_connections": 32
+        "max_connections": 32,
+        "allow_unverified_server": false
       },
       "indexer_urls": {
         "subgraph_endpoint": "https://api.studio.thegraph.com/query/REPLACE_ME_USER_ID/REPLACE_ME_INDEXING_PAYMENTS_SLUG/version/latest",
