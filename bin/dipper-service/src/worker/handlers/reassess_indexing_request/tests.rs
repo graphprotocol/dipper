@@ -2057,6 +2057,10 @@ mod lifecycle_event_tests {
         assert!(marked_cancelling.lock().unwrap().is_empty());
         assert!(marked_cancelled.lock().unwrap().is_empty());
         assert!(logs.contains("iisa_selection_empty"), "{logs}");
+        assert!(
+            logs.contains("wanted=2") && logs.contains("kept=2"),
+            "{logs}"
+        );
     }
 
     #[tokio::test]

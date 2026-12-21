@@ -637,6 +637,7 @@ fn log_diff(
             event = "iisa_selection_empty",
             indexing_request_id = %indexing_request_id,
             deployment_id = %deployment_id,
+            wanted = baseline.num_candidates,
             kept = changes.kept_for_want_of_picks,
             "IISA picked no indexers for a request that wants some, so its agreements stay. Check \
              that IISA is working and that the price ceilings leave it an indexer to pick"
