@@ -836,7 +836,7 @@ impl SuggestedMinimumsConfig {
 }
 
 /// Alerts for the log lines an operator has to act on, picked out by their `event` tag and
-/// posted to Slack, at most once per event in each throttle window.
+/// posted to Slack, at most 1 alert and 1 count per event in each throttle window.
 #[serde_as]
 #[derive(Debug, serde::Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -846,8 +846,8 @@ pub struct AlertsConfig {
     /// The `event` tags of the log lines to alert on. Leave it out to alert on the defaults,
     /// which grow as alerts are added; a list given here replaces them.
     pub events: Vec<String>,
-    /// Least time, in seconds, between 2 messages for the same event; alerts in between are
-    /// counted into the next one.
+    /// Least time, in seconds, between 2 alerts posted in full for the same event. Alerts in
+    /// between are counted, and a count goes out at most once in the same time.
     #[serde_as(as = "serde_with::DurationSeconds")]
     pub throttle: Duration,
 }
