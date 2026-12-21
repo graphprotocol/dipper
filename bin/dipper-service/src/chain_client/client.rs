@@ -2,7 +2,7 @@
 //! alloy for Ethereum interactions.
 
 use std::{
-    collections::HashSet,
+    collections::{BTreeSet, HashSet},
     future::Future,
     sync::{
         Arc,
@@ -420,7 +420,8 @@ const MAX_NONCE_RETRIES: u32 = 2;
 fn derive_submit_deadline(pool: &RpcProviderPool) -> Duration {
     let budget = pool.worst_case_walk() * 2;
     // The rest of the worker job's budget stays reserved for what follows the broadcast:
-    // the receipt poll and the nonce-gap fill.
+    // the receipt poll and the nonce-gap fill. A fill the job has no time left for is made by the
+    // next submission.
     let cap = PROCESS_JOB_TIMEOUT / 5 * 4;
     if budget > cap {
         tracing::warn!(
@@ -435,7 +436,8 @@ fn derive_submit_deadline(pool: &RpcProviderPool) -> Duration {
 }
 
 /// Run a submission under `deadline`, reporting a failed submission if it runs over.
-/// Giving up releases the lock, and the caller re-runs the job rather than losing the work.
+/// Giving up releases the lock and loses no work: a job is run again, and the next submission
+/// fills a gap left open.
 async fn under_submit_deadline<T, F>(deadline: Duration, work: F) -> Result<T, ChainClientError>
 where
     F: Future<Output = Result<T, ChainClientError>>,
@@ -576,6 +578,9 @@ struct AlloyChainClientInner {
     /// once a broadcast succeeds, so a failed submission cannot skip a slot the chain
     /// would then sit waiting on while later transactions queue behind the gap.
     nonce: AtomicU64,
+    /// Nonces whose transaction the chain dropped and nothing is known to have replaced. No later
+    /// transaction can mine before them, so each submission tries to fill them first.
+    gaps: std::sync::Mutex<BTreeSet<u64>>,
     /// Serializes reading the nonce counter through committing it after the mempool
     /// submission, so two submissions can never take the same slot. Released before
     /// receipt polling so multiple confirmations pipeline concurrently.
@@ -641,6 +646,7 @@ impl AlloyChainClient {
                 gas_price_multiplier: config.gas_price_multiplier,
                 max_gas_price_gwei: config.max_gas_price_gwei,
                 nonce: AtomicU64::new(NONCE_UNINITIALIZED),
+                gaps: std::sync::Mutex::default(),
                 submit_lock: Mutex::new(()),
                 submit_deadline,
                 seen_block: std::sync::Mutex::new(SeenBlock::new()),
@@ -793,6 +799,7 @@ impl AlloyChainClient {
         mut tx: TransactionRequest,
         agreement_id: &[u8; 16],
     ) -> Result<SubmittedTx, ChainClientError> {
+        self.fill_open_gaps().await;
         for attempt in 0..MAX_NONCE_RETRIES {
             if attempt > 0 {
                 self.resync_nonce().await?;
@@ -841,13 +848,51 @@ impl AlloyChainClient {
     /// slot left empty by an evicted tx, releasing higher-nonce txs stuck behind the gap.
     /// Best-effort: an `is_nonce_error` rejection means the slot is spoken for, so success.
     async fn fill_nonce_gap(&self, nonce: u64) -> Result<(), ChainClientError> {
+        // Noted before the first wait, so the gap is still known if the job is cut off here.
+        self.gaps().insert(nonce);
         let _submit_guard = self.inner.submit_lock.lock().await;
+        if !self.gaps().contains(&nonce) {
+            return Ok(()); // The submission that had the lock before filled it.
+        }
         let submission =
             under_submit_deadline(self.inner.submit_deadline, self.send_gap_fill(nonce)).await;
-        classify_fill_nonce_gap_outcome(nonce, submission)
+        self.settle_gap(nonce, submission)
     }
 
-    /// The work `fill_nonce_gap` does while holding `submit_lock`.
+    /// Tries to fill every gap left open, lowest first. Stops at the first that can't be filled,
+    /// whose failure is logged. Needs `submit_lock`.
+    async fn fill_open_gaps(&self) {
+        loop {
+            let Some(nonce) = self.gaps().first().copied() else {
+                return;
+            };
+            let submission = self.send_gap_fill(nonce).await;
+            if self.settle_gap(nonce, submission).is_err() {
+                return;
+            }
+        }
+    }
+
+    /// Logs how the fill of `nonce` ended, and forgets the gap unless it is still open.
+    fn settle_gap(
+        &self,
+        nonce: u64,
+        submission: Result<B256, ChainClientError>,
+    ) -> Result<(), ChainClientError> {
+        classify_fill_nonce_gap_outcome(nonce, submission)?;
+        self.gaps().remove(&nonce);
+        Ok(())
+    }
+
+    fn gaps(&self) -> std::sync::MutexGuard<'_, BTreeSet<u64>> {
+        // No panic can happen while the lock is held, so a poisoned one still holds true.
+        self.inner
+            .gaps
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// The work a gap's fill does while holding `submit_lock`.
     async fn send_gap_fill(&self, nonce: u64) -> Result<B256, ChainClientError> {
         let signer_addr = self.inner.signer.address();
         let (base_fee, priority_fee) = self
@@ -2340,6 +2385,42 @@ mod tests {
         );
         assert!(logs.contains(r#"event="nonce_gap_fill_failed""#), "{logs}");
         assert!(client.inner.submit_lock.try_lock().is_ok());
+    }
+
+    /// No later transaction can mine while the gap stays, and nothing else would fill it.
+    #[tokio::test]
+    async fn a_gap_that_could_not_be_filled_is_filled_by_the_next_submission() {
+        use thegraph_core::alloy::{
+            consensus::{Transaction as _, TxEnvelope},
+            eips::eip2718::Decodable2718 as _,
+        };
+
+        let broadcasts = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(NeverMinedResponder {
+                broadcasts: broadcasts.clone(),
+            })
+            .mount(&server)
+            .await;
+        let provider = server.uri().parse().expect("provider URL");
+        // Refuses the first fill, then lets 3 broadcasts through.
+        let gate = ScriptedGate::answering(&[false, true, true, true]);
+        let client = client_gated(vec![provider], 0, Arc::new(gate));
+        client.inner.nonce.store(9, Ordering::SeqCst);
+        let tx = ready_to_send_tx(client.inner.signer.address());
+
+        client.fill_nonce_gap(7).await.expect_err("refused");
+        client.sign_and_send(tx.clone(), &[0; 16]).await.unwrap();
+        client.sign_and_send(tx, &[0; 16]).await.unwrap();
+
+        let sent = broadcasts.lock().unwrap();
+        let nonces: Vec<_> = sent
+            .iter()
+            .map(|raw| TxEnvelope::decode_2718(&mut raw.as_slice()).unwrap())
+            .map(|tx| tx.nonce())
+            .collect();
+        assert_eq!(nonces, [7, 9, 10], "the gap is filled once, and first");
     }
 
     /// A submission that finishes inside the deadline is left alone, so the cap only ever
