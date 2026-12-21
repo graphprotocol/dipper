@@ -1,8 +1,11 @@
-use std::{future::Future, net::SocketAddr, pin::pin};
+use std::{future::Future, net::SocketAddr};
 
+use axum::{Router, error_handling::HandleError, http::StatusCode};
 use dipper_core::state::FromState;
-use hyper_util::service::TowerToHyperService;
-use jsonrpsee::server::{Methods, Server, ServerConfig, stop_channel};
+use jsonrpsee::{
+    core::BoxError,
+    server::{Methods, Server, ServerConfig, stop_channel},
+};
 use tokio::{net::TcpListener, sync::mpsc};
 
 use super::handlers::{IndexingAgreementsCtx, IndexingRequestsCtx, rpc_handlers};
@@ -49,31 +52,24 @@ where
     (stop_handle, fut)
 }
 
-/// Answers calls to `methods` until `rx_stop` fires. jsonrpsee's own server keeps silent
-/// connections open and spins when it can't accept, so [`connections::serve`] runs this one.
-async fn serve(listener: TcpListener, methods: Methods, mut rx_stop: mpsc::Receiver<()>) {
+/// Answers calls to `methods` until `stop` fires. jsonrpsee's own server keeps silent connections
+/// open and spins when it can't accept, so [`connections::serve`] runs this one.
+async fn serve(listener: TcpListener, methods: Methods, stop: mpsc::Receiver<()>) {
     let config = ServerConfig::builder()
         .http_only()
-        .max_request_body_size(1024 * 1024) // 1 MB
+        .max_request_body_size(connections::MAX_BODY_BYTES)
         .build();
-    let rpc = Server::builder().set_config(config).to_service_builder();
     // Only WebSocket sessions watch this channel, and the server takes none.
     let (rpc_stop, _rpc_handle) = stop_channel();
-    let http = connections::http1();
-    connections::serve(
-        "admin_rpc",
-        listener,
-        |io| {
-            let service = rpc.clone().build(methods.clone(), rpc_stop.clone());
-            http.serve_connection(io, TowerToHyperService::new(service))
-                .into_owned()
-        },
-        pin!(async move {
-            let _ = rx_stop.recv().await;
-            tracing::debug!("Stopping gateway operator API server");
-        }),
-    )
-    .await;
+    let rpc = Server::builder()
+        .set_config(config)
+        .to_service_builder()
+        .build(methods, rpc_stop);
+    let app = Router::new().fallback_service(HandleError::new(rpc, async |err: BoxError| {
+        tracing::warn!(error = %err, "could not answer a call to the operator API");
+        StatusCode::INTERNAL_SERVER_ERROR
+    }));
+    connections::serve("admin_rpc", listener, app, stop).await;
 }
 
 #[cfg(test)]
@@ -125,9 +121,13 @@ mod tests {
         let mut call = call_ping(addr).await;
         tokio::time::sleep(Duration::from_millis(50)).await;
 
+        let stopping = tokio::time::Instant::now();
         timeout(Duration::from_secs(2), stop.stop())
             .await
             .expect("a silent client held up the stop");
+        // The call had about 150 ms left to run.
+        let waited = stopping.elapsed();
+        assert!(waited > Duration::from_millis(100), "stopped in mid-call");
 
         let mut answer = String::new();
         call.read_to_string(&mut answer).await.unwrap();
