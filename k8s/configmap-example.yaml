@@ -74,6 +74,13 @@ data:
         "interval": 90,
         "batch_size": 100
       },
+      "escrow_reconciler": {
+        "enabled": true,
+        "interval": 600,
+        "batch_size": 500,
+        "rebalance_interval": 86400,
+        "agreements_per_sweep": 500
+      },
       "chain_listener": {
         "enabled": true,
         "subgraph_endpoint": "https://api.studio.thegraph.com/query/REPLACE_ME_USER_ID/REPLACE_ME_INDEXING_PAYMENTS_SLUG/version/latest",

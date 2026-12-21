@@ -317,7 +317,7 @@ pub struct Config {
     /// The DIPs info watcher configuration (alerts on agreement holders missing DIPs info)
     #[serde(default)]
     pub dips_info_watcher: Option<DipsInfoWatcherConfig>,
-    /// The escrow reconciler service configuration (runs only when this section is present)
+    /// The escrow reconciler service configuration
     #[serde(default)]
     pub escrow_reconciler: Option<EscrowReconcilerConfig>,
     /// Additional chain ID to network name mappings for dev/test chains.
@@ -417,14 +417,11 @@ fn default_ipfs_url() -> Url {
 /// How loudly startup reports a background service that will not run.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OffNoticeLevel {
-    /// An opt-in service that was left out, which is normal.
-    Debug,
     /// An opt-in service its own config section turns off.
     Info,
-    /// A service whose absence leaves dipper without a safeguard: an opt-in one left off with
-    /// nothing in the config to show that anyone chose that, or one dipper is meant to run with
-    /// (the chain listener, expiration, reassignment) turned off in its section. `event` tags
-    /// the line for the Slack alerts.
+    /// A service whose absence leaves dipper without a safeguard: an opt-in one that nobody chose
+    /// to leave off, or one dipper is meant to run with (the chain listener and
+    /// [`STATED_SECTIONS`]) turned off. `event` tags the line for the Slack alerts.
     Warn { event: &'static str },
 }
 
@@ -444,7 +441,6 @@ impl ServiceOff {
     pub fn log(&self) {
         let section = self.section;
         match self.level {
-            OffNoticeLevel::Debug => tracing::debug!(section, "{}", self.message),
             OffNoticeLevel::Info => tracing::info!(section, "{}", self.message),
             OffNoticeLevel::Warn { event } => tracing::warn!(event, section, "{}", self.message),
         }
@@ -493,7 +489,7 @@ impl Config {
             .map_err(|err| format!("invalid suggested minimums config: {err}"))?;
         self.validate_chain_listener()
             .map_err(|err| format!("invalid chain listener config: {err}"))?;
-        self.validate_expiration_and_reassignment()
+        self.validate_stated_sections()
             .map_err(|err| format!("invalid config: {err}"))?;
         // Before connecting, so a pool too small for the worker loops is refused at once rather
         // than after the RPC, database and indexer URL startup steps.
@@ -539,15 +535,13 @@ impl Config {
         }
     }
 
-    /// Refuses a config that leaves the expiration or the reassignment service out without
-    /// saying so. Without expiry an unanswered offer keeps its place for ever, and without
-    /// reassignment a request left short of indexers is never topped up, so each may only be off
+    /// Refuses a config that leaves out 1 of [`STATED_SECTIONS`]: each service may only be off
     /// when the config says so.
-    pub fn validate_expiration_and_reassignment(&self) -> Result<(), String> {
+    pub fn validate_stated_sections(&self) -> Result<(), String> {
         for (section, switch, _, consequence) in self.background_services() {
             if STATED_SECTIONS.contains(&section) && matches!(switch, Switch::Missing) {
                 return Err(format!(
-                    "the config has no {section} section, and without the {section} service \
+                    "the config has no {section} section, and without the {section} service, \
                      {consequence}. Add \"{section}\": {{}} to run it with its defaults, or \
                      \"{section}\": {{\"enabled\": false}} to run without it"
                 ));
@@ -628,11 +622,7 @@ impl Config {
             });
         }
         for (section, switch, event, consequence) in self.background_services() {
-            // A warning, alerted on under the service's own event, for a safety service that is
-            // off; the escrow reconciler has no event, so its notice stays in the debug logs.
-            let alerted = event.map_or(OffNoticeLevel::Debug, |event| OffNoticeLevel::Warn {
-                event,
-            });
+            let alerted = OffNoticeLevel::Warn { event };
             let (level, message) = match switch {
                 Switch::On => continue,
                 // Turning off a service dipper is meant to run with is the operator's to choose,
@@ -693,11 +683,8 @@ impl Config {
     }
 
     /// Each background service besides the listener: its section, what the config says about
-    /// it, the alert event for a safety service, and what being off means. The escrow
-    /// reconciler is documented as opt-in, so it has no event and is noted only in debug logs.
-    fn background_services(
-        &self,
-    ) -> [(&'static str, Switch, Option<&'static str>, &'static str); 5] {
+    /// it, the event it is alerted on under, and what being off means.
+    fn background_services(&self) -> [(&'static str, Switch, &'static str, &'static str); 5] {
         let on_unless_off = |enabled: Option<bool>| match enabled {
             None => Switch::Missing,
             Some(true) => Switch::On,
@@ -712,33 +699,34 @@ impl Config {
             (
                 "expiration",
                 on_unless_off(self.expiration.as_ref().map(|c| c.enabled)),
-                Some("expiration_off"),
+                "expiration_off",
                 EXPIRATION_OFF_MEANS,
             ),
             (
                 "reassignment",
                 on_unless_off(self.reassignment.as_ref().map(|c| c.enabled)),
-                Some("reassignment_off"),
+                "reassignment_off",
                 REASSIGNMENT_OFF_MEANS,
             ),
             (
                 "liveness_checker",
                 off_unless_on(self.liveness_checker.as_ref().map(|c| c.enabled)),
-                Some("liveness_checker_off"),
+                "liveness_checker_off",
                 "agreements whose indexer stops indexing are not cancelled or replaced",
             ),
             (
                 "dips_info_watcher",
                 off_unless_on(self.dips_info_watcher.as_ref().map(|c| c.enabled)),
-                Some("dips_info_watcher_off"),
+                "dips_info_watcher_off",
                 "indexers holding agreements whose DIPs info endpoint stops answering are neither \
                  alerted on nor blocked",
             ),
             (
                 "escrow_reconciler",
                 on_unless_off(self.escrow_reconciler.as_ref().map(|c| c.enabled)),
-                None,
-                "escrow the agreement manager holds for ended agreements is not reclaimed",
+                "escrow_reconciler_off",
+                "escrow the agreement manager holds for ended agreements and expired offers is \
+                 not reclaimed, which leaves less for new ones",
             ),
         ]
     }
@@ -759,7 +747,7 @@ enum Switch {
 /// The sections, besides the chain listener's, that a config must have: their services run by
 /// default, so startup refuses a config that leaves one out and alerts when one is turned off.
 /// Both rules read this list, so a section added here gets both.
-const STATED_SECTIONS: [&str; 2] = ["expiration", "reassignment"];
+const STATED_SECTIONS: [&str; 3] = ["expiration", "reassignment", "escrow_reconciler"];
 
 /// What running without the expiration service means.
 const EXPIRATION_OFF_MEANS: &str = "offers no indexer accepts by their deadline are never marked \
@@ -894,6 +882,7 @@ impl Default for AlertsConfig {
                 "reassignment_off",
                 "liveness_checker_off",
                 "dips_info_watcher_off",
+                "escrow_reconciler_off",
                 "price_ceilings_changed",
                 "suggested_minimums_refused",
                 "suggested_minimums_fetch_failed",
@@ -1274,8 +1263,8 @@ impl Default for ExpirationConfig {
 #[derive(Debug, Clone, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct EscrowReconcilerConfig {
-    /// Whether the escrow reconciler runs (default: true). This default only applies
-    /// once the section exists: without an `escrow_reconciler` section it does not run.
+    /// Whether the escrow reconciler runs (default: true). Startup refuses a config with no
+    /// `escrow_reconciler` section, so it is only off when the config says so.
     #[serde(default = "default_escrow_reconciler_enabled")]
     pub enabled: bool,
 
@@ -4334,7 +4323,7 @@ mod tests {
         let config = example_config_edited(|_| {});
 
         assert!(config.validate_chain_listener().is_ok());
-        assert!(config.validate_expiration_and_reassignment().is_ok());
+        assert!(config.validate_stated_sections().is_ok());
         let listener = config.chain_listener.as_ref().expect("the example has one");
         assert_eq!(
             listener.running_endpoint(),
@@ -4343,10 +4332,7 @@ mod tests {
         );
         assert_eq!(
             services_off(&config),
-            [
-                ("liveness_checker", OffNoticeLevel::Info),
-                ("escrow_reconciler", OffNoticeLevel::Debug),
-            ],
+            [("liveness_checker", OffNoticeLevel::Info),],
             "a deployment copied from the example starts with no warning about a service left off"
         );
     }
@@ -4512,16 +4498,16 @@ mod tests {
         assert!(err.contains("subgraph_endpoint"), "{err}");
     }
 
-    /// Without expiry an unanswered offer keeps its place for ever, and without reassignment a
-    /// request left short of indexers is never topped up, so leaving either section out must
-    /// stop startup rather than run with the service silently off.
+    /// Without expiry an unanswered offer keeps its place for ever, without reassignment a request
+    /// left short of indexers is never topped up, and without the escrow reconciler an expired
+    /// offer keeps its escrow, so none of them may be silently off.
     #[test]
-    fn a_config_without_an_expiration_or_reassignment_section_is_refused() {
-        for section in ["expiration", "reassignment"] {
+    fn a_config_that_leaves_out_a_section_it_must_state_is_refused() {
+        for section in ["expiration", "reassignment", "escrow_reconciler"] {
             let config = example_config_edited(|config| remove_sections(config, &[section]));
 
             let err = config
-                .validate_expiration_and_reassignment()
+                .validate_stated_sections()
                 .expect_err("a config that leaves the section out must be refused");
 
             assert!(err.contains(&format!("no {section} section")), "{err}");
@@ -4544,7 +4530,7 @@ mod tests {
             config["reassignment"] = serde_json::json!({});
         });
 
-        assert!(config.validate_expiration_and_reassignment().is_ok());
+        assert!(config.validate_stated_sections().is_ok());
         assert!(config.expiration.as_ref().is_some_and(|c| c.enabled));
         assert!(config.reassignment.as_ref().is_some_and(|c| c.enabled));
         assert!(
@@ -4564,7 +4550,7 @@ mod tests {
             config["reassignment"] = serde_json::json!({"enabled": false});
         });
 
-        assert!(config.validate_expiration_and_reassignment().is_ok());
+        assert!(config.validate_stated_sections().is_ok());
         let expiry_off = config
             .background_services_off()
             .into_iter()
@@ -4692,7 +4678,9 @@ mod tests {
     #[test]
     fn each_service_off_warning_carries_an_event_alerted_on_by_default() {
         let config = example_config_edited(|config| {
-            remove_sections(config, &["expiration", "reassignment", "escrow_reconciler"]);
+            for section in STATED_SECTIONS {
+                config[section] = serde_json::json!({"enabled": false});
+            }
             config["chain_listener"] = serde_json::json!({"enabled": false});
             config["liveness_checker"] = serde_json::json!({"interval": 300});
             config["dips_info_watcher"] = serde_json::json!({"enabled": false});
@@ -4711,7 +4699,7 @@ mod tests {
             .filter(|(level, _)| *level == tracing::Level::WARN)
             .map(|(_, event)| event.clone().expect("a warning carries an event tag"))
             .collect();
-        assert_eq!(warnings.len(), 4, "{lines:?}");
+        assert_eq!(warnings.len(), 5, "{lines:?}");
         for event in &warnings {
             assert!(
                 alerted.contains(event),
@@ -4775,7 +4763,12 @@ mod tests {
                         event: "dips_info_watcher_off"
                     }
                 ),
-                ("escrow_reconciler", OffNoticeLevel::Debug),
+                (
+                    "escrow_reconciler",
+                    OffNoticeLevel::Warn {
+                        event: "escrow_reconciler_off"
+                    }
+                ),
             ]
         );
         for off in missing.background_services_off() {
@@ -4802,7 +4795,12 @@ mod tests {
                 ),
                 ("liveness_checker", OffNoticeLevel::Info),
                 ("dips_info_watcher", OffNoticeLevel::Info),
-                ("escrow_reconciler", OffNoticeLevel::Info),
+                (
+                    "escrow_reconciler",
+                    OffNoticeLevel::Warn {
+                        event: "escrow_reconciler_off"
+                    }
+                ),
             ]
         );
     }
