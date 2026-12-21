@@ -648,7 +648,11 @@ mod tests {
         PgPool,
         postgres::{PgConnectOptions, PgPoolOptions},
     };
-    use tokio::{sync::Notify, task::JoinHandle};
+    use tokio::{
+        net::{TcpListener, UnixListener, UnixStream},
+        sync::{Notify, watch},
+        task::JoinHandle,
+    };
     use uuid::Uuid;
 
     use super::*;
@@ -862,7 +866,7 @@ mod tests {
     /// may hold each check up only for a while.
     #[tokio::test(start_paused = true)]
     async fn a_check_the_database_never_answers_is_given_up_on() {
-        let silent = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let silent = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("postgres://dipper@{}/dipper", silent.local_addr().unwrap());
         let gate = WriterGate::new(
             &PgPoolOptions::new().connect_lazy(&url).unwrap(),
@@ -876,6 +880,62 @@ mod tests {
         }
         let set = gate.options.get_options().unwrap_or_default();
         assert!(set.contains("statement_timeout=10000"), "{set}");
+    }
+
+    /// Passes connections on to the database until `silent` turns true. They then stay open but
+    /// carry nothing, as when the network to the database drops.
+    async fn over_a_network(
+        base: &PgConnectOptions,
+        silent: watch::Receiver<bool>,
+    ) -> PgConnectOptions {
+        let database = base.get_socket().expect("the tests use its socket");
+        let near = database.join("near");
+        std::fs::create_dir(&near).unwrap();
+        let file = format!(".s.PGSQL.{}", base.get_port());
+        let (listener, database) = (UnixListener::bind(near.join(&file)), database.join(&file));
+        let listener = listener.unwrap();
+        tokio::spawn(async move {
+            loop {
+                let (mut near, _) = listener.accept().await.unwrap();
+                let (database, mut silent) = (database.clone(), silent.clone());
+                tokio::spawn(async move {
+                    let mut far = UnixStream::connect(database).await.unwrap();
+                    let dropped = async { drop(silent.wait_for(|silent| *silent).await) };
+                    tokio::select! {
+                        _ = tokio::io::copy_bidirectional(&mut near, &mut far) => {}
+                        () = dropped => std::future::pending().await,
+                    }
+                });
+            }
+        });
+        base.clone().socket(near)
+    }
+
+    #[tokio::test]
+    async fn it_gives_up_on_a_broadcast_whose_database_goes_silent_partway() {
+        //* Given - a broadcast under way, checked over a network that then drops
+        let (_temp_db, base) = started_db().await;
+        let token = new_token();
+        let pool = pool_of(&base, token).await;
+        let (_handle, beating) = start(&pool, token, Arc::new(Notify::new())).await;
+        let (drop_network, silent) = watch::channel(false);
+        let far = over_a_network(&base, silent).await;
+        let gate = WriterGate::new(&PgPoolOptions::new().connect_lazy_with(far), token);
+        let turn = gate.open().await.expect("open a turn");
+        assert!(turn.still_writer().await.expect("ask"));
+        beating.abort();
+        drop_network.send(true).unwrap();
+        tokio::time::pause();
+
+        //* When
+        let asked = tokio::time::timeout(CHECK_TIMEOUT * 2, turn.still_writer()).await;
+
+        //* Then - and nothing waits on that connection a second time
+        assert!(matches!(asked, Ok(Err(_))), "{asked:?}");
+        let given_up = tokio::time::Instant::now();
+        assert!(turn.still_writer().await.is_err());
+        turn.end().await;
+        assert_eq!(given_up.elapsed(), Duration::ZERO);
     }
 
     #[tokio::test]
