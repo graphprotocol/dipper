@@ -597,6 +597,19 @@ struct AlloyChainClientInner {
     broadcast_gate: Arc<dyn BroadcastGate>,
 }
 
+/// The nonce of a transaction whose receipt is waited for. Dropped before it is cleared, as when the
+/// job's timeout cuts the wait off, it notes the nonce as a gap: the next submission then fills it,
+/// which does nothing if the transaction has mined.
+struct Unanswered<'a>(Option<(&'a AlloyChainClient, u64)>);
+
+impl Drop for Unanswered<'_> {
+    fn drop(&mut self) {
+        if let Some((client, nonce)) = self.0 {
+            client.gaps().insert(nonce);
+        }
+    }
+}
+
 impl AlloyChainClient {
     /// Create a new AlloyChainClient from configuration. Errors if no RPC providers are
     /// configured or the signer cannot be constructed. Every broadcast asks `broadcast_gate`
@@ -1033,7 +1046,10 @@ impl AlloyChainClient {
             .await
             .inspect_err(|err| record_submit_failure(call, err))?;
 
-        match self.wait_for_receipt(tx_hash, RECEIPT_POLL_TIMEOUT).await? {
+        let mut unanswered = Unanswered(Some((self, dropped_nonce)));
+        let seen = self.wait_for_receipt(tx_hash, RECEIPT_POLL_TIMEOUT).await;
+        unanswered.0 = None;
+        match seen? {
             ReceiptWait::Mined(true) => {
                 record_transaction(call, "mined");
                 Ok(Some(tx_hash))
@@ -2421,6 +2437,49 @@ mod tests {
             .map(|tx| tx.nonce())
             .collect();
         assert_eq!(nonces, [7, 9, 10], "the gap is filled once, and first");
+    }
+
+    /// The job's timeout can cut off the wait for a receipt, and nothing then says whether the
+    /// transaction was lost.
+    #[tokio::test]
+    async fn a_transaction_whose_job_was_cut_off_is_filled_by_the_next_submission() {
+        use thegraph_core::alloy::{
+            consensus::{Transaction as _, TxEnvelope},
+            eips::eip2718::Decodable2718 as _,
+        };
+
+        let broadcasts = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(NeverMinedResponder {
+                broadcasts: broadcasts.clone(),
+            })
+            .mount(&server)
+            .await;
+        let client = client_over(vec![server.uri().parse().expect("provider URL")]);
+        let sent = async {
+            while client.inner.nonce.load(Ordering::SeqCst) != 8 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        };
+
+        tokio::select! {
+            cancelled = client.cancel_via_manager(Address::ZERO, &[0; 16], B256::ZERO, 0) => {
+                panic!("not cut off: {cancelled:?}")
+            }
+            () = sent => {}
+        }
+        let tx = ready_to_send_tx(client.inner.signer.address());
+        client.sign_and_send(tx, &[0; 16]).await.unwrap();
+
+        let nonces: Vec<_> = broadcasts
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|raw| TxEnvelope::decode_2718(&mut raw.as_slice()).unwrap())
+            .map(|tx| tx.nonce())
+            .collect();
+        assert_eq!(nonces, [7, 7, 8], "the cancel, its fill, the next");
     }
 
     /// A submission that finishes inside the deadline is left alone, so the cap only ever
