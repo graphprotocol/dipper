@@ -1051,7 +1051,8 @@ fn default_max_retries() -> u32 {
     3
 }
 
-/// Indexer gRPC client configuration (for sending RCA proposals to indexers)
+/// Indexer gRPC client configuration (for sending RCA proposals to indexers). Whatever is set
+/// here, all attempts at 1 proposal together end within 270s, to leave time for what follows.
 #[serde_as]
 #[derive(Debug, Clone, serde::Deserialize)]
 #[serde(deny_unknown_fields)]

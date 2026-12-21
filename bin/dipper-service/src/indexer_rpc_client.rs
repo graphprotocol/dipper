@@ -43,6 +43,10 @@ pub enum DipsError {
     #[error("The indexer is too busy to take the request: {0}")]
     Busy(Box<tonic::Status>),
 
+    /// Every attempt so far failed or is still running, and the job has no time left to wait.
+    #[error("The indexer gave no answer in the time a job allows")]
+    NoAnswerInTime,
+
     #[error("Error signing the agreement: {0}")]
     SigningError(Box<dyn std::error::Error + Send + Sync>),
 
