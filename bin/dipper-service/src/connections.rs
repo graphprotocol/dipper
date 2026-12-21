@@ -25,7 +25,7 @@ use tokio::{
 };
 
 /// The most connections 1 server keeps open. The probes, a scraper and a few operators need far
-/// fewer, and past it the oldest is closed, so a new probe is answered however many sit idle.
+/// fewer, and past it the oldest idle 1 is closed, so a new probe is answered however many sit idle.
 const MAX_OPEN: usize = 100;
 
 /// How long a connection may take to send a request's headers, counted from when it opens or from
@@ -57,7 +57,8 @@ struct Connection {
 
 impl Connection {
     /// Closes the connection unless a request on it is being worked on. Says whether it did, once
-    /// the socket is closed: aborting the task only asks for that.
+    /// the socket is closed: aborting the task only asks for that. Waiting for it also lets the
+    /// connections just taken be answered before a burst of new ones pushes them out.
     async fn close_unless_working(&mut self) -> bool {
         // Held until the task has ended, so it can't start on a request meanwhile.
         let Ok(_idle) = self.working.try_lock() else {
@@ -67,6 +68,17 @@ impl Connection {
         let _ = (&mut self.task).await;
         true
     }
+}
+
+/// Closes the oldest connection on which no request is being worked on. Says whether there was 1.
+async fn close_oldest_idle(open: &mut VecDeque<Connection>) -> bool {
+    for (index, connection) in open.iter_mut().enumerate() {
+        if connection.close_unless_working().await {
+            open.remove(index);
+            return true;
+        }
+    }
+    false
 }
 
 /// What a connection's requests wait for before they are worked on.
@@ -112,15 +124,13 @@ pub async fn serve(
             _ = stop.recv() => break,
         };
         open.retain(|connection| !connection.task.is_finished());
-        if open.len() >= MAX_OPEN
-            && let Some(oldest) = open.pop_front()
-        {
-            oldest.task.abort();
-            // The socket closes only once the task has ended. Waiting for that also lets the
-            // connections just taken be answered before a burst of new ones pushes them out.
-            let _ = oldest.task.await;
+        if open.len() >= MAX_OPEN {
             metrics::counter!(crate::telemetry::CONNECTIONS_CLOSED, "server" => server)
                 .increment(1);
+            // With a request being worked on everywhere, the new connection is the 1 closed.
+            if !close_oldest_idle(&mut open).await {
+                continue;
+            }
         }
         let _ = stream.set_nodelay(true);
         let working = Arc::default();
@@ -246,6 +256,50 @@ pub mod tests {
         let mut answer = String::new();
         waiting.read_to_string(&mut answer).await.unwrap();
         assert!(answer.ends_with("done"), "{answer}");
+    }
+
+    /// A cut-off admin call could leave a request stored with nobody told to act on it.
+    #[tokio::test]
+    async fn a_full_server_never_closes_a_connection_it_is_working_for() {
+        //* Given - as many requests being worked on as there may be connections, but 1
+        let go = Arc::new(tokio::sync::Semaphore::new(0));
+        let started = Arc::new(tokio::sync::Semaphore::new(0));
+        let slow = {
+            let (go, started) = (go.clone(), started.clone());
+            async move || {
+                started.add_permits(1);
+                let _ = go.acquire().await;
+                "done"
+            }
+        };
+        let (_stop, addr) = serving(Router::new().route("/", get(slow))).await;
+        let request = "GET / HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n";
+        let mut running = Vec::new();
+        for _ in 1..MAX_OPEN {
+            running.push(send(addr, request).await);
+        }
+        let _all = started
+            .acquire_many(u32::try_from(MAX_OPEN - 1).unwrap())
+            .await
+            .unwrap();
+
+        //* When - an idle connection, then a request that takes its place, then 1 with no place left
+        let mut idle = send(addr, "").await;
+        running.push(send(addr, request).await);
+        let idle = timeout(Duration::from_secs(2), idle.read(&mut [0; 1])).await;
+        let _last = started.acquire().await.unwrap();
+        let mut refused = send(addr, "").await;
+        let refused = timeout(Duration::from_secs(2), refused.read(&mut [0; 1])).await;
+
+        //* Then
+        assert!(idle.is_ok(), "the idle connection is still open");
+        assert!(refused.is_ok(), "a connection past the limit is still open");
+        go.add_permits(MAX_OPEN);
+        for mut connection in running {
+            let mut answer = String::new();
+            connection.read_to_string(&mut answer).await.unwrap();
+            assert!(answer.ends_with("done"), "cut off: {answer:?}");
+        }
     }
 
     /// Checks that the server at `addr` closes a connection that sends nothing, and 1 that stops
