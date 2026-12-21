@@ -124,13 +124,21 @@ fn load_conf_from(
             chosen.insert(flag.replace('-', "_"), (value, Source::Flag(flag)));
         }
     }
-    // A command that signs nothing has no such flag.
+    // `agreements` signs nothing, so it has no such flag.
     if let Ok(Some(path)) = args.try_get_one::<PathBuf>(KEY_FILE_FLAG) {
         let key = std::fs::read_to_string(path).map_err(|err| {
-            anyhow::anyhow!(
-                "Failed to read the signing key from '{}': {err}",
-                path.display()
-            )
+            // The key itself, given by mistake, names no file and must not be printed.
+            if path.exists() {
+                anyhow::anyhow!(
+                    "Failed to read the signing key from '{}': {err}",
+                    path.display()
+                )
+            } else {
+                anyhow::anyhow!(
+                    "Failed to read the signing key: --{KEY_FILE_FLAG} takes the path of a file \
+                     holding the key, not the key itself, and what it was given names no file"
+                )
+            }
         })?;
         chosen.insert(
             "signing_key".to_owned(),
@@ -625,6 +633,23 @@ mod tests {
                 key_only.display()
             )]
         );
+    }
+
+    /// Scripts that passed the key as a flag may pass it to `--key-file` by mistake.
+    #[test]
+    fn a_key_given_as_the_path_of_its_file_is_not_printed() {
+        let folder = Folder::new("key-as-path");
+        let matches = crate::cmd::indexings::cmd()
+            .try_get_matches_from(["indexings", "list", "--key-file", KEY])
+            .unwrap();
+
+        let loaded = load_conf_from(matches.subcommand().unwrap().1, [], &folder.0);
+
+        let Err(err) = loaded else {
+            panic!("a key was read from a path that names no file");
+        };
+        assert!(!err.to_string().contains(KEY), "{err}");
+        assert!(err.to_string().contains("--key-file"), "{err}");
     }
 
     /// A signing key that is not valid hex is reported with where it came from but not what it
