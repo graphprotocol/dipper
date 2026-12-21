@@ -74,6 +74,8 @@ mod lifecycle_event_tests {
         selected: Vec<SelectedIndexer>,
         /// When set, selection is refused with this HTTP status and response body.
         rejects_with: Option<(u16, &'static str)>,
+        /// When set, selection fails as it does when IISA's answer can't be read.
+        unreadable: bool,
         contexts: Arc<Mutex<Vec<SelectionContext>>>,
         dips_ceilings: Arc<Mutex<Vec<PriceCeilings>>>,
         /// The chain's DIPs-accepting pool, reported as just computed. Empty reports no
@@ -95,6 +97,9 @@ mod lifecycle_event_tests {
                     status,
                     body: body.to_string(),
                 });
+            }
+            if self.unreadable {
+                return Err(SelectionError::Error(anyhow::anyhow!("not JSON")));
             }
             Ok(self.selected.iter().take(num_candidates).cloned().collect())
         }
@@ -1260,6 +1265,29 @@ mod lifecycle_event_tests {
         assert!(logs.contains("num_candidates must be positive"), "{logs}");
         assert!(logs.contains("iisa_request_rejected"), "{logs}");
         assert!(!logs.contains("unavailable"), "{logs}");
+    }
+
+    /// Dropping the job would leave the request to the daily pass, up to 2 days later.
+    #[tokio::test]
+    async fn retries_after_60_seconds_when_iisas_answer_cannot_be_read() {
+        let ctx = build_ctx(
+            MockRegistry::default(),
+            MockIisa {
+                unreadable: true,
+                ..Default::default()
+            },
+            MockQueue::default(),
+            MockChainClient::default(),
+            CapturingEventsProducer::new(),
+            indexer_urls::Snapshot::new(),
+        );
+
+        let result = run(ctx, 1).await;
+
+        let Err(JobError::Retryable(_, delay)) = result else {
+            panic!("expected a retry, got {result:?}");
+        };
+        assert_eq!(delay, std::time::Duration::from_secs(60));
     }
 
     // ---- Scenario 0b: dipper checks IISA's prices against its own caps ------

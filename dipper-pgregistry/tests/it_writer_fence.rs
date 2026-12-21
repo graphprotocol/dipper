@@ -340,7 +340,7 @@ async fn a_broadcast_guard_holds_off_a_takeover_and_then_learns_of_it() {
     let pool = PgPool::connect_with(writer_fence::writer_options(base.clone(), old))
         .await
         .unwrap();
-    let mut guard = writer_fence::BroadcastGuard::begin(&pool, old)
+    let mut guard = writer_fence::BroadcastGuard::begin(&pool.connect_options(), old)
         .await
         .unwrap();
     assert!(guard.still_writer().await.unwrap());
@@ -361,7 +361,7 @@ async fn a_broadcast_guard_holds_off_a_takeover_and_then_learns_of_it() {
     );
     assert!(!guard.still_writer().await.unwrap());
 
-    //* When - the broadcast ends, and its connection goes back to the pool
+    //* When - the broadcast ends, which closes its connection
     guard.end().await.unwrap();
 
     //* Then
@@ -509,7 +509,7 @@ async fn a_broadcast_guard_sees_a_takeover_whatever_the_default_isolation() {
     let options = writer_fence::writer_options(base.clone(), old)
         .options([("default_transaction_isolation", "repeatable read")]);
     let pool = PgPool::connect_with(options).await.unwrap();
-    let mut guard = writer_fence::BroadcastGuard::begin(&pool, old)
+    let mut guard = writer_fence::BroadcastGuard::begin(&pool.connect_options(), old)
         .await
         .unwrap();
     assert!(guard.still_writer().await.unwrap());

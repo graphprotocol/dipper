@@ -559,42 +559,64 @@ fn is_refusal(err: &(dyn std::error::Error + 'static)) -> bool {
     false
 }
 
+/// The longest 1 call of a broadcast's check may take. Every transaction dipper sends waits for
+/// the broadcast being checked.
+const CHECK_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Makes 1 `call` of a broadcast's check within [`CHECK_TIMEOUT`]. The limit is kept here because a
+/// database that can't be reached any more never says that a call failed.
+async fn within_check_timeout<T>(call: impl Future<Output = sqlx::Result<T>>) -> anyhow::Result<T> {
+    match tokio::time::timeout(CHECK_TIMEOUT, call).await {
+        Ok(answer) => Ok(answer?),
+        Err(_) => anyhow::bail!("no answer within {}s", CHECK_TIMEOUT.as_secs()),
+    }
+}
+
 /// Lets a chain broadcast through only while this process is the writer. Each broadcast holds a
-/// pooled connection in a transaction for as long as it lasts, which a new writer's takeover
+/// connection of its own in a transaction for as long as it lasts, which a new writer's takeover
 /// waits for.
 pub struct WriterGate {
-    pool: PgPool,
+    options: PgConnectOptions,
     token: Uuid,
 }
 
 impl WriterGate {
-    pub fn new(pool: PgPool, token: Uuid) -> Self {
-        Self { pool, token }
+    /// Checks on sessions of the process whose pool is `pool`, named `dipper/<token>/broadcast`.
+    /// Postgres ends a check past [`CHECK_TIMEOUT`] too, so none is left behind holding the fence.
+    pub fn new(pool: &PgPool, token: Uuid) -> Self {
+        let options = writer_fence::named(pool.connect_options().as_ref().clone(), "broadcast")
+            .options([("statement_timeout", CHECK_TIMEOUT.as_millis().to_string())]);
+        Self { options, token }
     }
 }
 
 #[async_trait]
 impl BroadcastGate for WriterGate {
     async fn open(&self) -> anyhow::Result<Box<dyn BroadcastTurn>> {
-        let guard = writer_fence::BroadcastGuard::begin(&self.pool, self.token)
+        let begin = writer_fence::BroadcastGuard::begin(&self.options, self.token);
+        let guard = within_check_timeout(begin)
             .await
             .context("failed to start the broadcast's check that this process is the writer")?;
-        Ok(Box::new(WriterTurn(Mutex::new(guard))))
+        Ok(Box::new(WriterTurn(Mutex::new(Some(guard)))))
     }
 }
 
-struct WriterTurn(Mutex<writer_fence::BroadcastGuard>);
+/// The guard of 1 broadcast, until a call on it fails.
+struct WriterTurn(Mutex<Option<writer_fence::BroadcastGuard>>);
 
 #[async_trait]
 impl BroadcastTurn for WriterTurn {
     async fn still_writer(&self) -> anyhow::Result<bool> {
-        let still = self
-            .0
-            .lock()
-            .await
-            .still_writer()
-            .await
-            .context("failed to check that this process is still the writer")?;
+        let mut held = self.0.lock().await;
+        let Some(guard) = held.as_mut() else {
+            anyhow::bail!("an earlier check of this broadcast failed");
+        };
+        let asked = within_check_timeout(guard.still_writer()).await;
+        if asked.is_err() {
+            // Drops its connection too, so nothing waits on it again.
+            *held = None;
+        }
+        let still = asked.context("failed to check that this process is still the writer")?;
         if !still {
             // Another process took over: the heartbeat confirms it and stops this one.
             refused();
@@ -603,7 +625,10 @@ impl BroadcastTurn for WriterTurn {
     }
 
     async fn end(self: Box<Self>) {
-        if let Err(err) = self.0.into_inner().end().await {
+        let Some(guard) = self.0.into_inner() else {
+            return;
+        };
+        if let Err(err) = within_check_timeout(guard.end()).await {
             // The transaction goes with its connection either way; a takeover then ends it.
             tracing::debug!(error = %err, "could not end a broadcast's writer check cleanly");
         }
@@ -874,6 +899,26 @@ mod tests {
         job.remove().await.expect("the new writer settles it");
     }
 
+    /// Every transaction waits for the broadcast being checked, so a database that has gone silent
+    /// may hold each check up only for a while.
+    #[tokio::test(start_paused = true)]
+    async fn a_check_the_database_never_answers_is_given_up_on() {
+        let silent = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("postgres://dipper@{}/dipper", silent.local_addr().unwrap());
+        let gate = WriterGate::new(
+            &PgPoolOptions::new().connect_lazy(&url).unwrap(),
+            new_token(),
+        );
+
+        for broadcast in 1..=2 {
+            let started = tokio::time::Instant::now();
+            assert!(gate.open().await.is_err());
+            assert_eq!(started.elapsed(), CHECK_TIMEOUT, "broadcast {broadcast}");
+        }
+        let set = gate.options.get_options().unwrap_or_default();
+        assert!(set.contains("statement_timeout=10000"), "{set}");
+    }
+
     #[tokio::test]
     async fn it_lets_a_broadcast_through_only_while_this_process_is_the_writer() {
         //* Given
@@ -881,7 +926,7 @@ mod tests {
         let (old, new) = (new_token(), new_token());
         let old_pool = pool_of(&base, old).await;
         let (_old_handle, _old_beating) = start(&old_pool, old, Arc::new(Notify::new())).await;
-        let gate = WriterGate::new(old_pool.clone(), old);
+        let gate = WriterGate::new(&old_pool, old);
 
         //* Then
         let turn = gate.open().await.expect("open a turn");
