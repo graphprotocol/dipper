@@ -2688,6 +2688,7 @@ dependencies = [
 name = "dipper-service"
 version = "0.1.0"
 dependencies = [
+ "alloy-json-rpc",
  "anyhow",
  "async-signal",
  "async-trait",

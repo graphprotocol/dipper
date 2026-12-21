@@ -5,15 +5,22 @@
 use std::{
     future::Future,
     sync::atomic::{AtomicUsize, Ordering},
+    task::{Context, Poll},
     time::Duration,
 };
 
+use alloy_json_rpc::{RequestPacket, ResponsePacket};
+use dipper_core::http_body::read_body;
 use thegraph_core::alloy::{
     providers::{
         Provider, ProviderBuilder, RootProvider,
         fillers::{BlobGasFiller, ChainIdFiller, FillProvider, GasFiller, JoinFill, NonceFiller},
     },
-    transports::{RpcError, TransportError, TransportErrorKind},
+    rpc::client::RpcClient,
+    transports::{
+        RpcError, TransportError, TransportErrorKind, TransportFut, TransportResult,
+        utils::guess_local_url,
+    },
 };
 use url::Url;
 
@@ -46,8 +53,7 @@ fn describe_failure(url: &Url, error: &TransportError) -> String {
 /// 1 endpoint's latest block, asked once. A failure is described without the URL, since
 /// hosted endpoints carry their API key in it.
 async fn latest_block(http: reqwest::Client, url: &Url) -> Result<u64, String> {
-    let provider = ProviderBuilder::new().connect_reqwest(http, url.clone());
-    provider
+    provider_at(http, url)
         .get_block_number()
         .await
         .map_err(|err| describe_failure(url, &err))
@@ -91,6 +97,64 @@ pub type HttpProvider = FillProvider<
     >,
     RootProvider,
 >;
+
+/// The most bytes an endpoint's answer may hold. The longest dipper asks for, a block with its
+/// transactions' hashes, holds about 26,000 on Ethereum.
+const MAX_ANSWER_BYTES: usize = 8 * 1024 * 1024;
+
+/// The provider asking the endpoint at `url` through `http`.
+fn provider_at(http: reqwest::Client, url: &Url) -> HttpProvider {
+    let transport = LimitedHttp {
+        http,
+        url: url.clone(),
+    };
+    let client = RpcClient::new(transport, guess_local_url(url));
+    ProviderBuilder::new().connect_client(client)
+}
+
+/// Alloy's HTTP transport, except that it gives up on an answer over [`MAX_ANSWER_BYTES`], which
+/// alloy would read whole, however long.
+#[derive(Clone)]
+struct LimitedHttp {
+    http: reqwest::Client,
+    url: Url,
+}
+
+impl LimitedHttp {
+    async fn ask(self, request: RequestPacket) -> TransportResult<ResponsePacket> {
+        let response = self
+            .http
+            .post(self.url)
+            .json(&request)
+            .headers(request.headers())
+            .send()
+            .await
+            .map_err(TransportErrorKind::custom)?;
+        let status = response.status();
+        let body = read_body(response, MAX_ANSWER_BYTES)
+            .await
+            .map_err(TransportErrorKind::custom)?;
+        let text = || String::from_utf8_lossy(&body).into_owned();
+        if !status.is_success() {
+            return Err(TransportErrorKind::http_error(status.as_u16(), text()));
+        }
+        serde_json::from_slice(&body).map_err(|err| TransportError::deser_err(err, text()))
+    }
+}
+
+impl tower_service::Service<RequestPacket> for LimitedHttp {
+    type Response = ResponsePacket;
+    type Error = TransportError;
+    type Future = TransportFut<'static>;
+
+    fn poll_ready(&mut self, _: &mut Context<'_>) -> Poll<TransportResult<()>> {
+        Poll::Ready(Ok(()))
+    }
+
+    fn call(&mut self, request: RequestPacket) -> Self::Future {
+        Box::pin(self.clone().ask(request))
+    }
+}
 
 /// Several RPC endpoints treated as one, retried with exponential backoff on the current
 /// endpoint and rotated through on failure.
@@ -349,7 +413,7 @@ impl RpcProviderPool {
         let endpoint = endpoint_name(url);
         // Reused across this endpoint's attempts, so a retry does not pay for a fresh
         // TLS handshake on the path that is already running out of time.
-        let provider = ProviderBuilder::new().connect_reqwest(self.http.clone(), url.clone());
+        let provider = provider_at(self.http.clone(), url);
         let mut endpoint_error: Option<TransportError> = None;
         let mut lag_retries = 0;
         let record = |outcome: &'static str| {
@@ -529,6 +593,41 @@ mod tests {
             healthy.received_requests().await.unwrap_or_default().len(),
             1,
             "the healthy endpoint should answer on the first ask"
+        );
+    }
+
+    /// An endpoint is another company's server, and an endless answer could use up dipper's memory.
+    #[tokio::test]
+    async fn an_answer_that_is_too_long_moves_the_call_to_the_next_endpoint() {
+        let endless = MockServer::start().await;
+        let answer = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 0,
+            "result": "0x2a",
+            "padding": "x".repeat(MAX_ANSWER_BYTES),
+        });
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(answer))
+            .mount(&endless)
+            .await;
+        let healthy = server_answering_block(0x2b).await;
+        let ask = async |servers: &[&MockServer]| {
+            let urls = servers.iter().map(|server| server.uri().parse().unwrap());
+            RpcProviderPool::new(urls.collect(), Duration::from_secs(5), 1)
+                .expect("pool")
+                .execute("get_block_number", |provider| async move {
+                    provider.get_block_number().await
+                })
+                .await
+        };
+
+        assert_eq!(ask(&[&endless, &healthy]).await.unwrap(), 0x2b);
+        let err = ask(&[&endless]).await.unwrap_err().to_string();
+        assert!(err.contains("longer than the limit"), "{err}");
+        assert_eq!(
+            endless.received_requests().await.unwrap_or_default().len(),
+            2,
+            "asked once each time, as asking again would only bring the same"
         );
     }
 
