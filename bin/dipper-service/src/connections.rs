@@ -6,6 +6,7 @@ use std::{collections::VecDeque, pin::pin, sync::Arc, time::Duration};
 
 use axum::{
     Router,
+    body::to_bytes,
     extract::{Request, State},
     http::StatusCode,
     middleware::{self, Next},
@@ -29,8 +30,11 @@ use tokio::{
 const MAX_OPEN: usize = 100;
 
 /// How long a connection may take to send a request's headers, counted from when it opens or from
-/// the answer before.
-const HEADERS_WITHIN: Duration = Duration::from_secs(10);
+/// the answer before, and then how long to send its body.
+const RECEIVED_WITHIN: Duration = Duration::from_secs(10);
+
+/// The longest request body a server here reads.
+pub const MAX_BODY_BYTES: u32 = 1024 * 1024;
 
 /// How far apart a server starts on requests, so that clients asking nonstop can't take the CPU
 /// time the workers need. The probes, a scraper and a few operators ask far less often.
@@ -44,7 +48,7 @@ fn http1() -> auto::Builder<TokioExecutor> {
     let mut http = auto::Builder::new(TokioExecutor::new()).http1_only();
     http.http1()
         .timer(TokioTimer::new())
-        .header_read_timeout(HEADERS_WITHIN);
+        .header_read_timeout(RECEIVED_WITHIN);
     http
 }
 
@@ -90,8 +94,15 @@ struct Turn {
     working: Arc<Mutex<()>>,
 }
 
-/// Works on 1 request, once it is its turn, while holding the connection's `working` lock.
+/// Works on 1 request, once it has all arrived and it is its turn, while holding the connection's
+/// `working` lock.
 async fn work(State(turn): State<Turn>, request: Request, next: Next) -> Response {
+    let (head, body) = request.into_parts();
+    let body = match timeout(RECEIVED_WITHIN, to_bytes(body, MAX_BODY_BYTES as usize)).await {
+        Ok(Ok(body)) => body,
+        Ok(Err(_)) => return StatusCode::PAYLOAD_TOO_LARGE.into_response(),
+        Err(_) => return StatusCode::REQUEST_TIMEOUT.into_response(),
+    };
     {
         let mut next_start = turn.next_start.lock().await;
         sleep_until(*next_start).await;
@@ -101,7 +112,7 @@ async fn work(State(turn): State<Turn>, request: Request, next: Next) -> Respons
     let Ok(_working) = turn.working.try_lock() else {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     };
-    next.run(request).await
+    next.run(Request::from_parts(head, body.into())).await
 }
 
 /// Answers requests to `listener` with `app` until `stop` fires, then finishes those it is working
@@ -303,17 +314,20 @@ pub mod tests {
     }
 
     /// Checks that the server at `addr` closes a connection that sends nothing, and 1 that stops
-    /// partway through its headers, once [`HEADERS_WITHIN`] has passed. Needs a paused clock.
+    /// partway through its headers or its body, once [`RECEIVED_WITHIN`] has passed. Needs a paused
+    /// clock.
     pub async fn assert_closes_silent_connections(addr: SocketAddr) {
-        for sent in ["", "GET /health HTTP/1.1\r\nHost: x\r\n"] {
+        let headers = "POST / HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\n";
+        let half_a_body = format!("{headers}Content-Length: 40\r\n\r\n{{");
+        for sent in ["", headers, &half_a_body] {
             let mut stream = TcpStream::connect(addr).await.unwrap();
             stream.write_all(sent.as_bytes()).await.unwrap();
             let opened = Instant::now();
 
-            let closed = timeout(HEADERS_WITHIN * 6, stream.read_to_end(&mut Vec::new())).await;
+            let closed = timeout(RECEIVED_WITHIN * 6, stream.read_to_end(&mut Vec::new())).await;
 
             assert!(closed.is_ok(), "still open after sending {sent:?}");
-            assert!(opened.elapsed() >= HEADERS_WITHIN - Duration::from_secs(1));
+            assert!(opened.elapsed() >= RECEIVED_WITHIN - Duration::from_secs(1));
         }
     }
 

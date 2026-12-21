@@ -57,7 +57,7 @@ where
 async fn serve(listener: TcpListener, methods: Methods, stop: mpsc::Receiver<()>) {
     let config = ServerConfig::builder()
         .http_only()
-        .max_request_body_size(1024 * 1024) // 1 MB
+        .max_request_body_size(connections::MAX_BODY_BYTES)
         .build();
     // Only WebSocket sessions watch this channel, and the server takes none.
     let (rpc_stop, _rpc_handle) = stop_channel();
