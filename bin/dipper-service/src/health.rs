@@ -4,6 +4,7 @@
 
 use std::{
     net::SocketAddr,
+    pin::pin,
     sync::{
         Arc, LazyLock, Mutex,
         atomic::{AtomicI64, Ordering},
@@ -11,10 +12,13 @@ use std::{
     time::{Duration, Instant},
 };
 
-use axum::{Router, extract::State, http::StatusCode, response::IntoResponse, routing::get};
+use axum::{
+    Router, body::Bytes, extract::State, http::StatusCode, response::IntoResponse, routing::get,
+};
+use hyper_util::service::TowerToHyperService;
 use tokio::{net::TcpListener, sync::mpsc};
 
-use crate::stop_handle::StopHandle;
+use crate::{connections, stop_handle::StopHandle};
 
 /// Default staleness threshold, twice the [`crate::worker::service::PROCESS_JOB_TIMEOUT`]
 /// that bounds a single job, so a legitimately slow job never trips the probe.
@@ -129,12 +133,46 @@ pub async fn new(
     Ok((stop_handle, local_addr, fut))
 }
 
-/// State shared with the [`health`] handler.
+/// State shared with the handlers.
 #[derive(Clone)]
 struct HealthState {
     liveness: Liveness,
     threshold: Duration,
-    metrics: Option<metrics_exporter_prometheus::PrometheusHandle>,
+    metrics: Option<Arc<MetricsPage>>,
+}
+
+/// How long a rendered metrics page is served again before the next render.
+const METRICS_PAGE_LASTS: Duration = Duration::from_secs(1);
+
+/// The metrics page, rendered at most once per [`METRICS_PAGE_LASTS`]: a render takes CPU time the
+/// workers need, and anyone who can reach the port can ask for the page over and over.
+struct MetricsPage {
+    handle: metrics_exporter_prometheus::PrometheusHandle,
+    /// The page last rendered, and when.
+    last: Mutex<Option<(tokio::time::Instant, Bytes)>>,
+}
+
+impl MetricsPage {
+    fn new(handle: metrics_exporter_prometheus::PrometheusHandle) -> Self {
+        Self {
+            handle,
+            last: Mutex::new(None),
+        }
+    }
+
+    /// The page as it is now, or as it was up to [`METRICS_PAGE_LASTS`] ago.
+    fn read(&self) -> Bytes {
+        // A poisoned lock only means a render panicked; the page is rebuilt from the recorder.
+        let mut last = self.last.lock().unwrap_or_else(|err| err.into_inner());
+        match &*last {
+            Some((rendered, page)) if rendered.elapsed() < METRICS_PAGE_LASTS => page.clone(),
+            _ => {
+                let page = Bytes::from(self.handle.render());
+                *last = Some((tokio::time::Instant::now(), page.clone()));
+                page
+            }
+        }
+    }
 }
 
 /// `GET /health`: 200 while the worker watermark is fresh, 503 once it has gone
@@ -151,22 +189,21 @@ async fn health(State(state): State<HealthState>) -> impl IntoResponse {
 /// was built without them.
 async fn metrics(State(state): State<HealthState>) -> impl IntoResponse {
     match &state.metrics {
-        Some(handle) => (
+        Some(page) => (
             StatusCode::OK,
             [(
                 axum::http::header::CONTENT_TYPE,
                 "text/plain; version=0.0.4; charset=utf-8",
             )],
-            handle.render(),
+            page.read(),
         )
             .into_response(),
         None => StatusCode::NOT_FOUND.into_response(),
     }
 }
 
-/// Serves health requests until `stop_rx` fires. axum/hyper gives request parsing, per-connection
-/// isolation and graceful shutdown, but no header-read or idle timeout: a stalled client holds its
-/// connection for the process lifetime, which is acceptable on a cluster-internal port.
+/// Serves health requests until `stop_rx` fires. [`connections::serve`] keeps silent connections
+/// from piling up.
 async fn serve(
     listener: TcpListener,
     liveness: Liveness,
@@ -181,13 +218,19 @@ async fn serve(
         .with_state(HealthState {
             liveness,
             threshold,
-            metrics: metrics_handle,
+            metrics: metrics_handle.map(|handle| Arc::new(MetricsPage::new(handle))),
         });
-    axum::serve(listener, app)
-        .with_graceful_shutdown(async move {
+    let http = connections::http1();
+    let service = TowerToHyperService::new(app);
+    connections::serve(
+        "health",
+        listener,
+        |io| http.serve_connection(io, service.clone()).into_owned(),
+        pin!(async move {
             let _ = stop_rx.recv().await;
-        })
-        .await?;
+        }),
+    )
+    .await;
     Ok(())
 }
 
@@ -413,6 +456,52 @@ mod tests {
 
         handle.stop().await;
         let _ = server.await;
+    }
+
+    /// A server on a free port with nothing stalled, and its address.
+    async fn live_server(
+        metrics: Option<metrics_exporter_prometheus::PrometheusHandle>,
+    ) -> (StopHandle, SocketAddr) {
+        let any_port = "127.0.0.1:0".parse().unwrap();
+        let (stop, addr, fut) = new(any_port, Liveness::new(), Duration::from_secs(600), metrics)
+            .await
+            .unwrap();
+        tokio::spawn(fut);
+        (stop, addr)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn silent_connections_are_closed() {
+        let (_stop, addr) = live_server(None).await;
+        crate::connections::tests::assert_closes_silent_connections(addr).await;
+    }
+
+    #[tokio::test]
+    async fn a_new_connection_closes_the_oldest_when_full() {
+        let (_stop, addr) = live_server(None).await;
+        crate::connections::tests::assert_closes_the_oldest_connection_when_full(addr).await;
+    }
+
+    /// Rendering takes a millisecond or so of the 1 CPU the workers share, so a client asking over
+    /// and over gets the same page until it is a second old.
+    #[tokio::test(start_paused = true)]
+    async fn metrics_are_rendered_at_most_once_a_second() {
+        let recorder = crate::telemetry::recorder().unwrap();
+        let (_stop, addr) = live_server(Some(recorder.handle())).await;
+        let count = || {
+            metrics::with_local_recorder(&recorder, || {
+                metrics::counter!("dipper_test_total").increment(1);
+            });
+        };
+
+        count();
+        assert!(get(addr, "/metrics").await.contains("dipper_test_total 1"));
+        count();
+        let within = get(addr, "/metrics").await;
+        assert!(within.contains("dipper_test_total 1"), "{within}");
+        tokio::time::advance(Duration::from_secs(1)).await;
+        let after = get(addr, "/metrics").await;
+        assert!(after.contains("dipper_test_total 2"), "{after}");
     }
 
     /// A client that connects but never sends must not wedge the server: other probes are still
