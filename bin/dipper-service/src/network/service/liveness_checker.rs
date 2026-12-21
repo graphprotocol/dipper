@@ -50,13 +50,12 @@ use std::{
     time::Duration,
 };
 
-use dipper_core::ids::IndexingAgreementId;
+use dipper_core::{http_body::read_body, ids::IndexingAgreementId};
 use thegraph_core::{DeploymentId, IndexerId};
 use time::OffsetDateTime;
 use tokio::time::MissedTickBehavior;
 use url::Url;
 
-use super::indexer_reply;
 use crate::{
     cancel_dispatch::{CancelReason, CancelStarted},
     chain_client::ChainClient,
@@ -1172,7 +1171,7 @@ async fn query_indexer_status(
         .error_for_status()?;
 
     let limit = status_reply_limit_bytes(deployment_ids.len());
-    let reply = indexer_reply::read_body(response, limit).await?;
+    let reply = read_body(response, limit).await?;
     let json: serde_json::Value = serde_json::from_slice(&reply)?;
 
     let mut result: HashMap<String, Option<u64>> = HashMap::new();

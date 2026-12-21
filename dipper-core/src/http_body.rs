@@ -1,10 +1,9 @@
-//! Reading replies from indexers. An indexer picks its own URL and runs its own server, so a
-//! reply can be any length, or never end. Each is read only up to a limit, so that no indexer
-//! can make dipper hold an unbounded body in memory.
+//! Reading HTTP replies up to a limit, so that no server can make dipper hold a body of any length
+//! in memory. An indexer runs its own server, and even a trusted service can fail this way.
 
 /// Why a reply's body wasn't read.
 #[derive(Debug, thiserror::Error)]
-pub(super) enum ReplyError {
+pub enum ReplyError {
     /// The body is longer than the caller allows.
     #[error("the reply is longer than the limit of {limit} bytes")]
     TooLong { limit: usize },
@@ -15,7 +14,7 @@ pub(super) enum ReplyError {
 
 /// Read a reply's body, giving up as soon as it is known to be longer than `limit` bytes: at
 /// once when its declared length says so, otherwise once more than that many bytes have arrived.
-pub(super) async fn read_body(
+pub async fn read_body(
     mut response: reqwest::Response,
     limit: usize,
 ) -> Result<Vec<u8>, ReplyError> {
