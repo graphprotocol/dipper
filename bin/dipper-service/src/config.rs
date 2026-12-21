@@ -3925,7 +3925,18 @@ mod tests {
         let (configmap, secrets) = (example_configmap(), example_secrets());
 
         let in_the_secret = paths(&secrets, "");
-        assert!(in_the_secret.contains(&"/signer/secret_key".to_string()));
+        for field in [
+            "/alerts/slack_webhook_url",
+            "/chain_client/providers",
+            "/chain_listener/subgraph_api_key",
+            "/db/password",
+            "/event_streaming_config/kafka/sasl_password",
+            "/iisa/push_token",
+            "/indexer_urls/api_key",
+            "/signer/secret_key",
+        ] {
+            assert!(in_the_secret.contains(&field.to_string()), "{field}");
+        }
         for path in in_the_secret {
             assert_eq!(configmap.pointer(&path), None, "{path} is in the ConfigMap");
         }
@@ -3991,8 +4002,9 @@ mod tests {
     /// A field misspelt in the secrets file is refused like one in the main file.
     #[test]
     fn an_unknown_field_in_a_later_file_is_refused() {
-        let (config, _) = example_split_from_its_secrets();
-        let paths = write_config_files(&[config, serde_json::json!({"db": {"pasword": "x"}})]);
+        let (config, mut secrets) = example_split_from_its_secrets();
+        secrets["db"]["pasword"] = "x".into();
+        let paths = write_config_files(&[config, secrets]);
         let err = load_from_files(&paths)
             .expect_err("an unknown field")
             .to_string();

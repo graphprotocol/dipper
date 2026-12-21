@@ -54,7 +54,7 @@ What it logs, by `event`: `writer_taken` at each start, `writer_waiting` while a
 Dipper's configuration comes in 2 files, which it merges in order (see the main README):
 
 - `config.json`, from a ConfigMap named `dipper-config`, holds everything that isn't secret. `configmap-example.yaml` shows its structure.
-- `secrets.json`, from a Secret named `dipper-secrets`, holds only the secret fields, in the same shape: the signing key, the passwords and any URL with a key in it. `secret-example.yaml` shows its structure.
+- `secrets.json`, from a Secret named `dipper-secrets`, holds only the secret fields, in the same shape: the signing key, the passwords, the API keys and tokens, and any URL with a key in it. `secret-example.yaml` shows its structure, and the main README lists every secret field.
 
 Create both with your actual values, or have your secret store render the Secret, for example through External Secrets. The pod doesn't start until both exist:
 
@@ -63,9 +63,9 @@ kubectl create configmap dipper-config --from-file=config.json=your-config.json
 kubectl create secret generic dipper-secrets --from-file=secrets.json=your-secrets.json
 ```
 
-Keep the signing key out of the ConfigMap: whoever can read it can sign as dipper, and roles that may read ConfigMaps are often not trusted with Secrets.
+Keep the signing key out of the ConfigMap: whoever can read it can sign as dipper, and roles that may read ConfigMaps are often not trusted with Secrets. If a key has been in one, take it out and replace the key too, as whoever read it can still use it: see [Changing the key dipper signs with](../README.md#changing-the-key-dipper-signs-with).
 
-A list in a later file replaces the earlier one whole, so `chain_client.providers` goes in 1 file or the other: in the Secret if a provider's URL holds a key. Dipper reads the files once, at start: restart it to take a changed secret, for example with a checksum of the Secret in a pod annotation. Through the Cloud SQL Auth Proxy with automatic IAM database authentication, `db.password` is left out altogether.
+A list in a later file replaces the earlier one whole, so `chain_client.providers` goes in 1 file or the other: in the Secret if any provider's URL holds a key. If dipper reads requests from Kafka, the password for that goes in the Secret as `indexing_request_consumer.kafka.sasl_password`. Dipper reads the files once, at start: restart it to take a changed secret, for example with a checksum of the Secret in a pod annotation. Through the Cloud SQL Auth Proxy with automatic IAM database authentication, `db.password` is left out altogether.
 
 ## IISA Service Discovery
 
