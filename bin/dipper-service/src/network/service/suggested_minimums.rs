@@ -249,7 +249,8 @@ fn note_changes(changes: &[CeilingChange], first_since_start: bool) {
     tracing::warn!(
         event = CHANGED_EVENT,
         "{what}. An indexer asking more than its chain's ceiling is left out of selection, \
-         and loses an agreement it holds at the next reassessment"
+         and loses an agreement it holds at the next reassessment, unless that finds no indexer \
+         to pick"
     );
 }
 
