@@ -59,6 +59,9 @@ pub async fn serve<C>(
             && let Some(oldest) = open.pop_front()
         {
             oldest.abort();
+            // The socket closes only once the task has ended. Waiting for that also lets the
+            // connections just taken be answered before a burst of new ones pushes them out.
+            let _ = oldest.await;
             metrics::counter!(crate::telemetry::CONNECTIONS_CLOSED, "server" => server)
                 .increment(1);
         }
@@ -98,6 +101,28 @@ pub mod tests {
             assert!(closed.is_ok(), "still open after sending {sent:?}");
             assert!(opened.elapsed() >= HEADERS_WITHIN - Duration::from_secs(1));
         }
+    }
+
+    /// Checks that the server at `addr` answers a GET of `path` that arrives in the middle of a
+    /// burst of connections, all of them waiting when the server first runs. The operating system
+    /// keeps no more than 128 waiting.
+    pub async fn assert_answers_during_a_burst(addr: SocketAddr, path: &str) {
+        let connect = || std::net::TcpStream::connect(addr).unwrap();
+        let _before: Vec<_> = (0..10).map(|_| connect()).collect();
+        let mut probe = connect();
+        let request = format!("GET {path} HTTP/1.1\r\nHost: x\r\n\r\n");
+        std::io::Write::write_all(&mut probe, request.as_bytes()).unwrap();
+        let _after: Vec<_> = (0..MAX_OPEN + 5).map(|_| connect()).collect();
+
+        probe.set_nonblocking(true).unwrap();
+        let mut probe = TcpStream::from_std(probe).unwrap();
+        let mut answer = [0; 15];
+        let read = timeout(Duration::from_secs(5), probe.read_exact(&mut answer)).await;
+        assert!(
+            matches!(read, Ok(Ok(_))),
+            "closed or not answered: {read:?}"
+        );
+        assert_eq!(&answer, b"HTTP/1.1 200 OK");
     }
 
     /// Checks that the server at `addr` makes room for a new connection by closing the oldest.

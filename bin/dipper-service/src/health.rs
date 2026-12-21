@@ -482,6 +482,12 @@ mod tests {
         crate::connections::tests::assert_closes_the_oldest_connection_when_full(addr).await;
     }
 
+    #[tokio::test]
+    async fn a_probe_is_answered_during_a_burst_of_connections() {
+        let (_stop, addr) = live_server(None).await;
+        crate::connections::tests::assert_answers_during_a_burst(addr, "/health").await;
+    }
+
     /// Rendering takes a millisecond or so of the 1 CPU the workers share, so a client asking over
     /// and over gets the same page until it is a second old.
     #[tokio::test(start_paused = true)]
