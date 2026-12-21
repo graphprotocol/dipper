@@ -164,7 +164,16 @@ where
             for site in registry_sites() {
                 let limit = REGISTRY_SITE_TIMEOUT.min(ends.duration_since(Instant::now()));
                 let why = match tokio::time::timeout(limit, fetch(site.clone())).await {
-                    Ok(Ok(registry)) => return Ok(registry),
+                    Ok(Ok(registry)) => {
+                        if !failures.is_empty() {
+                            tracing::warn!(
+                                %site,
+                                error = %failures.join("; "),
+                                "loaded the graph networks registry from its backup"
+                            );
+                        }
+                        return Ok(registry);
+                    }
                     Ok(Err(err)) => format!("{err:#}"),
                     Err(_) => format!("no answer within {}s", limit.as_secs()),
                 };
@@ -312,17 +321,22 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn github_is_asked_for_the_networks_registry_when_its_site_hangs() {
         let started = Instant::now();
-        let from = load_networks_registry(|url| async move {
-            if url.starts_with("https://networks-registry.thegraph.com/") {
-                std::future::pending::<()>().await;
-            }
-            Ok(url)
+        let mut from = String::new();
+        let logs = crate::test_support::logged(async {
+            from = load_networks_registry(|url| async move {
+                if url.starts_with("https://networks-registry.thegraph.com/") {
+                    std::future::pending::<()>().await;
+                }
+                Ok(url)
+            })
+            .await
+            .unwrap();
         })
-        .await
-        .unwrap();
+        .await;
         assert!(from.starts_with(REGISTRY_REPOSITORY), "{from}");
         assert!(from.ends_with(".json"), "{from}");
         assert_eq!(started.elapsed(), REGISTRY_SITE_TIMEOUT);
+        assert!(logs.contains("no answer within 15s"), "{logs}");
     }
 
     #[tokio::test(start_paused = true)]
