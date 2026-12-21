@@ -15,7 +15,6 @@ data:
           "partitions": 3,
           "sasl_mechanism": "<REPLACE_ME>",
           "sasl_username": "<REPLACE_ME>",
-          "sasl_password": "<REPLACE_ME>",
           "tls_enabled": true
         }
       },
@@ -39,18 +38,15 @@ data:
       "db": {
         "url": "postgres://localhost:5432/dipper",
         "username": "dipper",
-        "password": "REPLACE_ME",
         "max_connections": 32
       },
       "indexer_urls": {
         "subgraph_endpoint": "https://api.studio.thegraph.com/query/REPLACE_ME_USER_ID/REPLACE_ME_INDEXING_PAYMENTS_SLUG/version/latest",
-        "api_key": "REPLACE_ME_OR_REMOVE_IF_ENDPOINT_NEEDS_NO_AUTH",
         "update_interval": 60,
         "allow_empty_at_startup": false,
         "allow_private_addresses": false
       },
       "signer": {
-        "secret_key": "REPLACE_ME",
         "chain_id": 42161,
         "new_key_wait": 3600
       },
@@ -125,7 +121,6 @@ data:
         "threshold": 840
       },
       "alerts": {
-        "slack_webhook_url": "https://hooks.slack.com/services/REPLACE_ME_OR_REMOVE_FOR_NO_ALERTS",
         "throttle": 900
       },
       "request_chain_check": {

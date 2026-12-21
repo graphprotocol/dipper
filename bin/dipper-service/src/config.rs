@@ -3904,22 +3904,44 @@ mod tests {
             .collect()
     }
 
-    /// The example, made loadable, with its secrets split from the rest as production would.
+    /// The example's 2 files, made loadable: its config.json and its secrets.json.
     fn example_split_from_its_secrets() -> (serde_json::Value, serde_json::Value) {
-        let mut config = example_config();
+        let mut config = example_configmap();
         config["dips"]["recurring_collector"] = "0x2222222222222222222222222222222222222222".into();
         config["dips"]["recurring_agreement_manager"] =
             "0x3333333333333333333333333333333333333333".into();
-        let signer = config["signer"].as_object_mut().unwrap();
-        signer.remove("secret_key");
-        let secrets = serde_json::json!({
-            "signer": {
-                "secret_key": "0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80"
-            },
-            "db": { "password": "from-the-secrets-file" },
-            "alerts": { "slack_webhook_url": "https://hooks.slack.com/services/T0/B0/not-a-real-key" },
-        });
+        let mut secrets = example_secrets();
+        secrets["signer"]["secret_key"] =
+            "0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80".into();
+        secrets["db"]["password"] = "from-the-secrets-file".into();
+        secrets["alerts"]["slack_webhook_url"] =
+            "https://hooks.slack.com/services/T0/B0/not-a-real-key".into();
         (config, secrets)
+    }
+
+    /// Anyone allowed to read a ConfigMap could otherwise sign as dipper.
+    #[test]
+    fn the_example_deployment_keeps_every_secret_in_a_secret() {
+        /// The path of each value in `json` that isn't an object.
+        fn paths(json: &serde_json::Value, at: &str) -> Vec<String> {
+            match json.as_object() {
+                Some(fields) => fields
+                    .iter()
+                    .flat_map(|(key, value)| paths(value, &format!("{at}/{key}")))
+                    .collect(),
+                None => vec![at.to_string()],
+            }
+        }
+        let (configmap, secrets) = (example_configmap(), example_secrets());
+
+        let in_the_secret = paths(&secrets, "");
+        assert!(in_the_secret.contains(&"/signer/secret_key".to_string()));
+        for path in in_the_secret {
+            assert_eq!(configmap.pointer(&path), None, "{path} is in the ConfigMap");
+        }
+        let deployment = include_str!("../../../k8s/deployment.yaml");
+        assert!(deployment.contains("- /secrets/secrets.json\n"));
+        assert!(deployment.contains("secretName: dipper-secrets\n"));
     }
 
     /// Dipper waits an hour after its key's grant unless told otherwise, and 0 turns the wait off.
@@ -4141,17 +4163,37 @@ mod tests {
         assert!(!logged.contains("not-a-real-key"), "{logged}");
     }
 
-    /// The config.json in the example configmap.
+    /// The example's whole config: its config.json with its secrets.json merged in.
     fn example_config() -> serde_json::Value {
-        let example = include_str!("../../../k8s/configmap-example.yaml");
+        let mut config = example_configmap();
+        merge(&mut config, example_secrets());
+        config
+    }
+
+    fn example_configmap() -> serde_json::Value {
+        json_in(
+            include_str!("../../../k8s/configmap-example.yaml"),
+            "config.json",
+        )
+    }
+
+    fn example_secrets() -> serde_json::Value {
+        json_in(
+            include_str!("../../../k8s/secret-example.yaml"),
+            "secrets.json",
+        )
+    }
+
+    /// The JSON file called `name` in the manifest `example`.
+    fn json_in(example: &str, name: &str) -> serde_json::Value {
         let json: String = example
-            .split_once("config.json: |\n")
-            .expect("the example holds a config.json")
+            .split_once(&format!("{name}: |\n"))
+            .expect("the example holds the file")
             .1
             .lines()
             .map(|line| format!("{}\n", line.strip_prefix("    ").unwrap_or(line)))
             .collect();
-        serde_json::from_str(&json).expect("config.json is JSON")
+        serde_json::from_str(&json).expect("the file is JSON")
     }
 
     /// The example as a whole config after `edit`, with the placeholders that are not valid values
