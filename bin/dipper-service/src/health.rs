@@ -4,7 +4,6 @@
 
 use std::{
     net::SocketAddr,
-    pin::pin,
     sync::{
         Arc, LazyLock, Mutex,
         atomic::{AtomicI64, Ordering},
@@ -15,7 +14,6 @@ use std::{
 use axum::{
     Router, body::Bytes, extract::State, http::StatusCode, response::IntoResponse, routing::get,
 };
-use hyper_util::service::TowerToHyperService;
 use tokio::{net::TcpListener, sync::mpsc};
 
 use crate::{connections, stop_handle::StopHandle};
@@ -202,14 +200,14 @@ async fn metrics(State(state): State<HealthState>) -> impl IntoResponse {
     }
 }
 
-/// Serves health requests until `stop_rx` fires. [`connections::serve`] keeps silent connections
-/// from piling up.
+/// Serves health requests until `stop` fires. [`connections::serve`] keeps silent connections from
+/// piling up.
 async fn serve(
     listener: TcpListener,
     liveness: Liveness,
     threshold: Duration,
     metrics_handle: Option<metrics_exporter_prometheus::PrometheusHandle>,
-    mut stop_rx: mpsc::Receiver<()>,
+    stop: mpsc::Receiver<()>,
 ) -> anyhow::Result<()> {
     tracing::info!(addr = %listener.local_addr()?, "health server listening");
     let app = Router::new()
@@ -220,17 +218,7 @@ async fn serve(
             threshold,
             metrics: metrics_handle.map(|handle| Arc::new(MetricsPage::new(handle))),
         });
-    let http = connections::http1();
-    let service = TowerToHyperService::new(app);
-    connections::serve(
-        "health",
-        listener,
-        |io| http.serve_connection(io, service.clone()).into_owned(),
-        pin!(async move {
-            let _ = stop_rx.recv().await;
-        }),
-    )
-    .await;
+    connections::serve("health", listener, app, stop).await;
     Ok(())
 }
 
@@ -480,6 +468,12 @@ mod tests {
     async fn a_new_connection_closes_the_oldest_when_full() {
         let (_stop, addr) = live_server(None).await;
         crate::connections::tests::assert_closes_the_oldest_connection_when_full(addr).await;
+    }
+
+    #[tokio::test]
+    async fn a_probe_is_answered_during_a_burst_of_connections() {
+        let (_stop, addr) = live_server(None).await;
+        crate::connections::tests::assert_answers_during_a_burst(addr, "/health").await;
     }
 
     /// Rendering takes a millisecond or so of the 1 CPU the workers share, so a client asking over

@@ -383,12 +383,8 @@ pub async fn main() -> anyhow::Result<()> {
     .await?;
 
     //- The graph networks registry (maps chain IDs to canonical network names)
-    let networks_registry = Arc::new(
-        startup::load_networks_registry(
-            graph_networks_registry::NetworksRegistry::from_latest_version,
-        )
-        .await?,
-    );
+    let networks_registry =
+        Arc::new(startup::load_networks_registry(startup::fetch_networks_registry).await?);
     tracing::info!(
         version=%networks_registry.version,
         networks=%networks_registry.networks.len(),
@@ -455,10 +451,7 @@ pub async fn main() -> anyhow::Result<()> {
             recurring_collector,
             agreement_conf.recurring_agreement_manager,
             &secret_bytes,
-            Arc::new(writer::WriterGate::new(
-                db::broadcast_check_pool(&db_conn),
-                writer_token,
-            )),
+            Arc::new(writer::WriterGate::new(&db_conn, writer_token)),
         )
         .expect("Failed to create AlloyChainClient");
         tracing::info!(

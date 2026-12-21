@@ -18,10 +18,6 @@ pub const DEFAULT_MAX_CONNECTIONS: u32 = 32;
 /// instead of relying on the driver default.
 pub(crate) const ACQUIRE_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// The longest 1 check that this process is the writer may take. Every transaction dipper sends
-/// waits for the one being checked.
-const CHECK_TIMEOUT: Duration = Duration::from_secs(10);
-
 /// How to reach the database as configured, credentials included.
 fn connect_options(conf: &DbConfig) -> anyhow::Result<PgConnectOptions> {
     // sqlx checks a `verify-ca` certificate with rustls's process-wide provider.
@@ -96,18 +92,6 @@ pub async fn connect(conf: &DbConfig, writer: Uuid) -> anyhow::Result<Pool<Postg
         .context("failed to connect to DB")?;
 
     Ok(pool)
-}
-
-/// The pool of 1 connection a chain broadcast's writer check runs on, held for as long as the
-/// broadcast lasts, so it isn't 1 the worker loops are counted on. Broadcasts take turns. Its session
-/// belongs to `pool`'s process, as `dipper/<token>/broadcast`, and connects when first used.
-pub fn broadcast_check_pool(pool: &Pool<Postgres>) -> Pool<Postgres> {
-    let options = writer_fence::named(pool.connect_options().as_ref().clone(), "broadcast")
-        .options([("statement_timeout", CHECK_TIMEOUT.as_millis().to_string())]);
-    PgPoolOptions::new()
-        .max_connections(1)
-        .acquire_timeout(ACQUIRE_TIMEOUT)
-        .connect_lazy_with(options)
 }
 
 /// Opens 1 session for work done on the database as a whole rather than as this process: the
@@ -225,18 +209,6 @@ mod tests {
             "connect_wait": 1,
         }))
         .expect("a valid db config")
-    }
-
-    #[tokio::test]
-    async fn a_broadcasts_check_has_a_time_limit() {
-        let pool = PgPoolOptions::new()
-            .connect_lazy("postgres://localhost/unused")
-            .unwrap();
-
-        let options = broadcast_check_pool(&pool).connect_options();
-
-        let set = options.get_options().unwrap_or_default();
-        assert!(set.contains("statement_timeout=10000"), "{set}");
     }
 
     #[tokio::test]
@@ -474,11 +446,15 @@ mod tests {
     }
 
     /// The writer fence tells processes apart by what their sessions carry: a session of the pool
-    /// belongs to this process, and the migrations' session to no process at all.
+    /// belongs to this process, and the migrations' session to no process at all. Only the
+    /// migrations' session drops the time limit the config sets.
     #[tokio::test]
     async fn it_marks_every_session_with_whose_it_is() {
         let temp_db = crate::test_support::temp_postgres();
-        let conf = pgtemp_db_config(&temp_db, None);
+        let mut conf = pgtemp_db_config(&temp_db, None);
+        conf.url
+            .query_pairs_mut()
+            .append_pair("options[statement_timeout]", "30000");
         let token = Uuid::now_v7();
         let carried =
             "SELECT current_setting('dipper.writer'), current_setting('application_name')";
@@ -500,6 +476,15 @@ mod tests {
             .expect("read the operator's session");
         assert_eq!(setting, "operator");
         assert_eq!(name, "dipper-operator");
+
+        // A migration may take longer than an ordinary query is allowed to.
+        let limit = "SHOW statement_timeout";
+        let pools: String = sqlx::query_scalar(limit).fetch_one(&pool).await.unwrap();
+        let operators: String = sqlx::query_scalar(limit)
+            .fetch_one(&mut operator)
+            .await
+            .unwrap();
+        assert_eq!((pools.as_str(), operators.as_str()), ("30s", "0"));
     }
 
     #[tokio::test]

@@ -1017,10 +1017,8 @@ where
         .await;
         if advance_cursor {
             state.cursor = page.cursor.clone();
-        }
-        // A page read again from before the cursor says nothing of a later page that is failing,
-        // so the hold on that page goes on until this read gets past it.
-        if passed && (advance_cursor || is_last(page)) {
+            // Only now: a page ending before the cursor, read again for reorgs or from a copy of
+            // the subgraph that lags behind, says nothing of a later page that is failing.
             state.cursor_hold = None;
         }
         passed
@@ -5778,11 +5776,10 @@ mod tests {
         (state.cursor, state.cursor_hold)
     }
 
-    /// Drain `polls` times with the cursor saved at block 101 and the last 10 blocks read again,
-    /// where a full page of changes is already read and an accept at block 105 is new.
+    /// Drain with the cursor saved at block 101 and the last 10 blocks read again, where a full
+    /// page of changes is already read and an accept at block 105 is new.
     async fn drain_past_a_full_page_already_read(
         registry: &MockRegistry,
-        polls: u32,
         cursor_hold: Option<CursorHold>,
     ) -> (DrainState, IndexingAgreementId) {
         let accept_at = |agreement_id, block| AgreementStateSnapshot {
@@ -5812,18 +5809,16 @@ mod tests {
         let mut state = DrainState::new(Cursor::at_block(101), None, None);
         state.cursor_hold = cursor_hold;
         let mut live_checks = LiveChecks::new(MockWorkerQueue::default());
-        for _ in 0..polls {
-            drain_rereading(
-                10,
-                &mut state,
-                registry,
-                &MockChainClient::default(),
-                &event_source,
-                &mut live_checks,
-            )
-            .await
-            .expect("subgraph fetch succeeded");
-        }
+        drain_rereading(
+            10,
+            &mut state,
+            registry,
+            &MockChainClient::default(),
+            &event_source,
+            &mut live_checks,
+        )
+        .await
+        .expect("subgraph fetch succeeded");
         (state, new)
     }
 
@@ -5833,7 +5828,7 @@ mod tests {
     async fn test_drain_reads_past_a_full_page_of_changes_already_read() {
         let registry = MockRegistry::new();
 
-        let (state, new) = drain_past_a_full_page_already_read(&registry, 1, None).await;
+        let (state, new) = drain_past_a_full_page_already_read(&registry, None).await;
 
         assert!(registry.was_marked_accepted_on_chain(&new));
         assert_eq!(state.cursor, Cursor::at_block(111));
@@ -5844,18 +5839,45 @@ mod tests {
     async fn test_a_page_already_read_does_not_restart_the_hold_on_a_later_one() {
         let registry = MockRegistry::new();
         registry.set_fail_batch(true);
-        let since = std::time::Instant::now()
-            .checked_sub(Duration::from_secs(60))
-            .expect("the clock has run for a minute");
         let hold = CursorHold {
             cursor: Cursor::at_block(101),
-            since,
+            since: held_too_long(),
         };
 
-        let (state, _) = drain_past_a_full_page_already_read(&registry, 2, Some(hold)).await;
+        let (state, new) = drain_past_a_full_page_already_read(&registry, Some(hold)).await;
 
-        assert_eq!(state.cursor, Cursor::at_block(101), "held");
-        assert_eq!(state.cursor_hold.expect("still held").since, since);
+        assert_eq!(state.cursor, Cursor::at_block(111), "past the failing page");
+        assert!(registry.set_aside().iter().any(|c| c.agreement_id == new));
+    }
+
+    /// A hosted subgraph answers from several copies, and one that lags behind the cursor has no
+    /// sign of the page that is failing.
+    #[tokio::test]
+    async fn test_a_copy_that_lags_behind_does_not_restart_the_hold() {
+        for latest_block in [99, 100] {
+            let event_source = super::super::chain_events::mock::MockEventSource::new();
+            event_source.set_latest_block(latest_block);
+            let since = held_too_long();
+            let mut state = DrainState::new(Cursor::at_block(101), None, None);
+            state.cursor_hold = Some(CursorHold {
+                cursor: Cursor::at_block(101),
+                since,
+            });
+
+            drain_rereading(
+                10,
+                &mut state,
+                &MockRegistry::new(),
+                &MockChainClient::default(),
+                &event_source,
+                &mut LiveChecks::new(MockWorkerQueue::default()),
+            )
+            .await
+            .expect("subgraph fetch succeeded");
+
+            let hold = state.cursor_hold.expect("still held");
+            assert_eq!(hold.since, since, "latest block {latest_block}");
+        }
     }
 
     /// A page whose changes fail to apply keeps the cursor before it, so the next poll
