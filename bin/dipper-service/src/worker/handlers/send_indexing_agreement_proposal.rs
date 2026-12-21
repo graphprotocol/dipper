@@ -28,9 +28,9 @@ use crate::{
 /// steps, each try waiting out the database's connection timeout, still finish inside the job's.
 const FOLLOW_UP_RETRY_WINDOW: Duration = Duration::from_secs(15);
 const FOLLOW_UP_RETRY_BASE: Duration = Duration::from_secs(1);
-/// The most database calls made once the indexer has answered: the status, the pending
-/// cancellations, the request read and a queue push.
-const FOLLOW_UP_STEPS: u32 = 4;
+/// The most database calls made once the indexer has answered: the status, its read-back after a
+/// lost reply, the pending cancellations, the request read and a queue push.
+const FOLLOW_UP_STEPS: u32 = 5;
 
 /// Runs `call`, a step made once the indexer has answered, trying it again in place while it fails
 /// in a way a retry can fix. A step still failing after [`FOLLOW_UP_RETRY_WINDOW`] drops the job.
@@ -632,6 +632,8 @@ mod tests {
         lost_replies: u32,
         /// How many more deletions of pending cancellations fail.
         delete_failures: u32,
+        /// How long every registry call takes once a write has been made after the send.
+        slow_after_first_write: Duration,
         agreement: Option<IndexingAgreement>,
         request: Option<IndexingRequest>,
         marked_rejected: Vec<(IndexingAgreementId, Option<String>)>,
@@ -650,6 +652,20 @@ mod tests {
 
         async fn wait_to_write(&self) {
             let delay = self.state.lock().unwrap().write_delay;
+            tokio::time::sleep(delay).await;
+            self.wait_once_written().await;
+        }
+
+        /// Waits out `slow_after_first_write` once a write has been made after the send.
+        async fn wait_once_written(&self) {
+            let delay = {
+                let state = self.state.lock().unwrap();
+                if state.write_attempts > 0 {
+                    state.slow_after_first_write
+                } else {
+                    Duration::ZERO
+                }
+            };
             tokio::time::sleep(delay).await;
         }
 
@@ -698,6 +714,7 @@ mod tests {
             &self,
             _id: &IndexingAgreementId,
         ) -> crate::registry::Result<Option<IndexingAgreement>> {
+            self.wait_once_written().await;
             let state = self.state.lock().unwrap();
             if state.agreement_read_fails {
                 return Err(crate::registry::Error::BackendError(
@@ -907,6 +924,7 @@ mod tests {
             &self,
             _id: &IndexingRequestId,
         ) -> crate::registry::Result<Option<IndexingRequest>> {
+            self.wait_once_written().await;
             let state = self.state.lock().unwrap();
             if state.request_read_fails {
                 return Err(crate::registry::Error::BackendError(
@@ -965,6 +983,8 @@ mod tests {
         lost_push_replies: u32,
         /// The agreements an offer was queued for.
         offers: Vec<IndexingAgreementId>,
+        /// How long each reassessment push takes.
+        push_delay: Duration,
     }
 
     struct MockQueue {
@@ -987,6 +1007,8 @@ mod tests {
             num_candidates: usize,
             _priority: JobPriority,
         ) -> anyhow::Result<JobId> {
+            let delay = self.state.lock().unwrap().push_delay;
+            tokio::time::sleep(delay).await;
             let mut state = self.state.lock().unwrap();
             if state.push_failures > 0 {
                 state.push_failures -= 1;
@@ -1496,6 +1518,37 @@ mod tests {
 
         assert!(matches!(result, Err(JobError::Fatal(_))), "{result:?}");
         assert_eq!(case.registry.lock().unwrap().write_attempts, 1);
+    }
+
+    /// A status write that lands but loses its reply is tried again and read back: 1 extra call.
+    /// With every later call waiting out the connection timeout, the job still ends in time, as a
+    /// run cut off by its timeout is run again and then queues no reassessment.
+    #[tokio::test(start_paused = true)]
+    async fn a_status_write_read_back_ends_before_the_job_timeout_whenever_the_indexer_answers() {
+        for answered_at in 240..=300 {
+            let case = follow_up_case(
+                MockIndexerClient::rejecting().answering_after(Duration::from_secs(answered_at)),
+            );
+            {
+                let mut state = case.registry.lock().unwrap();
+                state.lost_replies = 1;
+                state.slow_after_first_write = ACQUIRE_TIMEOUT;
+            }
+            case.queue.lock().unwrap().push_delay = ACQUIRE_TIMEOUT;
+
+            let result =
+                tokio::time::timeout(PROCESS_JOB_TIMEOUT, handle(case.ctx, &case.message)).await;
+
+            match result {
+                Ok(Ok(())) => assert_eq!(
+                    case.queue.lock().unwrap().reassess_calls.len(),
+                    1,
+                    "answered at {answered_at}s"
+                ),
+                Ok(Err(JobError::Fatal(_))) => {}
+                other => panic!("answered at {answered_at}s: {other:?}"),
+            }
+        }
     }
 
     /// The reassessment chooses its own number of candidates, so failing to read the request only
