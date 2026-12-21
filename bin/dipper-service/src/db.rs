@@ -115,6 +115,7 @@ pub fn broadcast_check_pool(pool: &Pool<Postgres>) -> Pool<Postgres> {
 /// takeover ends it. Call it once [`connect`] has found the database answering.
 pub async fn connect_operator(conf: &DbConfig) -> anyhow::Result<PgConnection> {
     let options = writer_fence::operator_options(connect_options(conf)?);
+    let options = writer_fence::without_statement_timeout(options);
     PgConnection::connect_with(&options)
         .await
         .map_err(|err| explain_refusal(err, conf.password.is_none()))

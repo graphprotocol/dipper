@@ -114,6 +114,45 @@ where
     }
 }
 
+/// How long dipper waits at startup for the networks registry, which only comes over the internet.
+const REGISTRY_WAIT: Duration = Duration::from_secs(120);
+
+/// The longest 1 try at the networks registry may take, as its client sets no limit of its own.
+const REGISTRY_TRY_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Loads the networks registry with `fetch`, trying again for up to [`REGISTRY_WAIT`].
+pub async fn load_networks_registry<T, F, Fut, E>(mut fetch: F) -> anyhow::Result<T>
+where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = Result<T, E>>,
+    E: Display,
+{
+    retry_within(
+        "graph networks registry",
+        REGISTRY_WAIT,
+        |_| true,
+        |remaining| {
+            let fetch = fetch();
+            async move {
+                match tokio::time::timeout(remaining.min(REGISTRY_TRY_TIMEOUT), fetch).await {
+                    Ok(Ok(registry)) => Ok(registry),
+                    Ok(Err(err)) => Err(err.to_string()),
+                    Err(_) => Err("the registry did not answer in time".to_string()),
+                }
+            }
+        },
+    )
+    .await
+    .map_err(|gave_up| {
+        anyhow::anyhow!(
+            "failed to load the graph networks registry after {} tries over {}s: {}",
+            gave_up.tries,
+            gave_up.elapsed.as_secs(),
+            gave_up.error
+        )
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use std::{cell::Cell, rc::Rc};
@@ -235,6 +274,35 @@ mod tests {
         })
         .await;
         assert!(result.is_ok(), "{result:?}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_networks_registry_that_hangs_then_fails_is_tried_again() {
+        let tries = Rc::new(Cell::new(0));
+        let result = load_networks_registry(|| {
+            tries.set(tries.get() + 1);
+            let attempt = tries.get();
+            async move {
+                match attempt {
+                    1 => std::future::pending().await,
+                    2 => Err("502 Bad Gateway"),
+                    _ => Ok("the registry"),
+                }
+            }
+        })
+        .await;
+        assert_eq!(result.unwrap(), "the registry");
+        assert_eq!(tries.get(), 3);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_networks_registry_that_stays_away_ends_startup_with_its_error() {
+        let started = Instant::now();
+        let err = load_networks_registry(|| async { Err::<(), _>("502 Bad Gateway") })
+            .await
+            .unwrap_err();
+        assert!(started.elapsed() <= REGISTRY_WAIT);
+        assert!(err.to_string().contains("502 Bad Gateway"), "{err}");
     }
 
     #[tokio::test(start_paused = true)]

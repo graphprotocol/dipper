@@ -63,10 +63,10 @@ spec:
           # Startup can take minutes, and every step runs before the health port
           # opens: the RPC domain fetch (6 tries, 62s of pauses between them), the
           # wait for the database (db.connect_wait, 120s), migrations, the indexer
-          # URL snapshot (6 tries of up to 30s, 62s of pauses) and the wait for
-          # IISA (iisa.startup_wait, 180s). Those add up to around 10 minutes when
-          # every dependency is slow, so liveness stays suspended for up to 15
-          # minutes (900s); raise it with the waits.
+          # URL snapshot (6 tries of up to 30s, 62s of pauses), the wait for IISA
+          # (iisa.startup_wait, 180s) and the networks registry (120s). Those add
+          # up to around 12 minutes when every dependency is slow, so liveness
+          # stays suspended for up to 15 minutes (900s); raise it with the waits.
           startupProbe:
             httpGet:
               path: /health
