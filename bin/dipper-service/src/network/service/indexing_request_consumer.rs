@@ -5370,6 +5370,7 @@ mod tests {
                 sasl_password: None,
                 tls_enabled: false,
                 tls_ca_cert_path: None,
+                allow_unencrypted_login: false,
                 connect_timeout_secs: 60,
             },
             requested_by,

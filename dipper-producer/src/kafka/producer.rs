@@ -38,11 +38,36 @@ pub struct KafkaConfig {
     /// Path to a PEM-encoded CA certificate file for TLS verification.
     #[serde(default)]
     pub tls_ca_cert_path: Option<PathBuf>,
+    /// Log in over a connection without TLS (default: false). Anyone on the network between could
+    /// then read what dipper sends and receives, a PLAIN password included, so turn it on only for
+    /// a network you trust, such as a test one.
+    #[serde(default)]
+    pub allow_unencrypted_login: bool,
     /// Seconds allowed for the initial connect and partition binding (default:
     /// 60). Load-bearing: the underlying client retries an unreachable broker
     /// forever, so without this bound `new` would never return.
     #[serde(default = "super::consumer::default_connect_timeout_secs")]
     pub connect_timeout_secs: u64,
+}
+
+impl KafkaConfig {
+    /// Refuses a login no connect would make, so that dipper stops at startup instead of starting
+    /// with a producer that can never send an event.
+    pub fn check_login_is_encrypted(&self) -> Result<(), ConnectionError> {
+        connection::check_login_is_encrypted(&self.connect_options())
+    }
+
+    fn connect_options(&self) -> ConnectOptions<'_> {
+        ConnectOptions {
+            brokers: &self.brokers,
+            sasl_mechanism: self.sasl_mechanism.as_deref(),
+            sasl_username: self.sasl_username.as_deref(),
+            sasl_password: self.sasl_password.as_ref().map(|p| p.as_str()),
+            tls_enabled: self.tls_enabled,
+            tls_ca_cert_path: self.tls_ca_cert_path.as_deref(),
+            allow_unencrypted_login: self.allow_unencrypted_login,
+        }
+    }
 }
 
 // Manual impl instead of derive: the service logs the whole config with Debug
@@ -61,6 +86,7 @@ impl std::fmt::Debug for KafkaConfig {
             )
             .field("tls_enabled", &self.tls_enabled)
             .field("tls_ca_cert_path", &self.tls_ca_cert_path)
+            .field("allow_unencrypted_login", &self.allow_unencrypted_login)
             .field("connect_timeout_secs", &self.connect_timeout_secs)
             .finish()
     }
@@ -108,15 +134,7 @@ impl KafkaProducer {
             return Err(Error::InvalidPartitionCount);
         }
 
-        let client = connection::connect(ConnectOptions {
-            brokers: &config.brokers,
-            sasl_mechanism: config.sasl_mechanism.as_deref(),
-            sasl_username: config.sasl_username.as_deref(),
-            sasl_password: config.sasl_password.as_ref().map(|p| p.as_str()),
-            tls_enabled: config.tls_enabled,
-            tls_ca_cert_path: config.tls_ca_cert_path.as_deref(),
-        })
-        .await?;
+        let client = connection::connect(config.connect_options()).await?;
         let client = Arc::new(client);
         let mut partition_clients = Vec::with_capacity(config.partitions as usize);
 
@@ -297,6 +315,7 @@ mod tests {
             sasl_password: sasl_pass.map(dipper_core::config::Hidden),
             tls_enabled: false,
             tls_ca_cert_path: None,
+            allow_unencrypted_login: false,
             connect_timeout_secs: 60,
         }
     }

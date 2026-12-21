@@ -38,6 +38,11 @@ pub struct KafkaConsumerConfig {
     /// Path to a PEM-encoded CA certificate file for TLS verification.
     #[serde(default)]
     pub tls_ca_cert_path: Option<PathBuf>,
+    /// Log in over a connection without TLS (default: false). Anyone on the network between could
+    /// then read what dipper sends and receives, a PLAIN password included, so turn it on only for
+    /// a network you trust, such as a test one.
+    #[serde(default)]
+    pub allow_unencrypted_login: bool,
     /// Seconds allowed for the initial connect and topic discovery (default:
     /// 60). Load-bearing: the underlying client retries an unreachable broker
     /// forever, so without this bound `connect` would never return.
@@ -88,6 +93,7 @@ impl KafkaConsumerConfig {
             sasl_password: self.sasl_password.as_ref().map(|p| p.as_str()),
             tls_enabled: self.tls_enabled,
             tls_ca_cert_path: self.tls_ca_cert_path.as_deref(),
+            allow_unencrypted_login: self.allow_unencrypted_login,
         }
     }
 }
@@ -112,6 +118,7 @@ impl std::fmt::Debug for KafkaConsumerConfig {
             )
             .field("tls_enabled", &self.tls_enabled)
             .field("tls_ca_cert_path", &self.tls_ca_cert_path)
+            .field("allow_unencrypted_login", &self.allow_unencrypted_login)
             .field("connect_timeout_secs", &self.connect_timeout_secs)
             .finish()
     }
@@ -399,6 +406,27 @@ mod tests {
         ));
     }
 
+    /// Without TLS, whoever answers at the broker's address gets the login.
+    #[test]
+    fn a_login_without_tls_is_refused_unless_allowed() {
+        let login = |allowed: bool| {
+            config(serde_json::json!({
+                "sasl_mechanism": "PLAIN",
+                "sasl_username": "dipper",
+                "sasl_password": "secret",
+                "allow_unencrypted_login": allowed,
+            }))
+        };
+
+        assert!(matches!(
+            login(false).validate(),
+            Err(ConsumerConfigError::Connection(
+                ConnectionError::UnencryptedLogin
+            ))
+        ));
+        assert!(login(true).validate().is_ok());
+    }
+
     #[test]
     fn a_ca_file_that_cannot_be_read_is_refused_when_tls_is_on() {
         let missing = "/no/such/folder/ca.pem";
@@ -495,6 +523,7 @@ mod tests {
             sasl_password: None,
             tls_enabled: false,
             tls_ca_cert_path: None,
+            allow_unencrypted_login: false,
             connect_timeout_secs: 1,
         };
         let started = std::time::Instant::now();
@@ -520,6 +549,7 @@ mod tests {
             sasl_password: None,
             tls_enabled: false,
             tls_ca_cert_path: None,
+            allow_unencrypted_login: false,
             connect_timeout_secs: 60,
         };
         assert!(matches!(
@@ -568,6 +598,7 @@ mod tests {
             sasl_password: Some(dipper_core::config::Hidden("hunter2".to_string())),
             tls_enabled: false,
             tls_ca_cert_path: None,
+            allow_unencrypted_login: false,
             connect_timeout_secs: 60,
         };
         let rendered = format!("{config:?}");
