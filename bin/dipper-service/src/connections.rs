@@ -32,9 +32,9 @@ const MAX_OPEN: usize = 100;
 /// the answer before.
 const HEADERS_WITHIN: Duration = Duration::from_secs(10);
 
-/// How far apart a server starts on the requests of 1 connection, so that clients asking nonstop
-/// can't take the CPU time the workers need: with [`MAX_OPEN`] of them that is 500 a second. No
-/// connection waits for another, so a probe isn't pushed out while it queues behind a flood.
+/// How far apart a server starts on the requests of 1 connection, which holds [`MAX_OPEN`] clients
+/// asking nonstop to 500 a second in all. No connection waits for another, or a probe could be
+/// pushed out while it queued. So a client that opens a new connection each time isn't slowed.
 const REQUESTS_APART: Duration = Duration::from_millis(200);
 
 /// How long a stopping server gives its clients to send the rest of a request or read an answer.
