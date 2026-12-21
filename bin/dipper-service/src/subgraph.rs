@@ -29,7 +29,8 @@ struct Limits {
     answer_bytes: usize,
     /// The most pages 1 read may ask for.
     pages: usize,
-    /// The most bytes the pages of 1 read may hold together, as their entities are kept.
+    /// The most bytes the pages of 1 read may hold together, as their entities are kept. Parsed, a
+    /// URL can take 4 times as much memory, and a refresh holds the last list beside the new.
     read_bytes: usize,
     /// The longest 1 read of every page may take.
     read: Duration,
@@ -38,7 +39,7 @@ struct Limits {
 const LIMITS: Limits = Limits {
     answer_bytes: 8 * 1024 * 1024,
     pages: 1_000,
-    read_bytes: 128 * 1024 * 1024,
+    read_bytes: 32 * 1024 * 1024,
     read: Duration::from_secs(10 * 60),
 };
 
