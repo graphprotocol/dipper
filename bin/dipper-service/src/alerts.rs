@@ -434,7 +434,7 @@ mod tests {
     }
 
     #[test]
-    fn sends_at_most_1_message_per_event_in_each_window() {
+    fn posts_1_alert_in_full_per_window_and_counts_the_rest_once() {
         let window = Duration::from_secs(900);
         let mut throttle = Throttle::new(window);
         let start = Instant::now();
@@ -466,6 +466,11 @@ mod tests {
         let next = counted + Duration::from_secs(60);
         assert_eq!(throttle.admit("a", next), Some(0), "posted in full");
         assert_eq!(throttle.admit("a", next + Duration::from_secs(60)), None);
+        assert_eq!(
+            throttle.admit("a", next + window),
+            Some(1),
+            "says how many were held back before it"
+        );
     }
 
     #[test]
