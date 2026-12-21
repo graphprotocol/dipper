@@ -758,18 +758,14 @@ where
 
             pages_per_tick += 1;
 
-            if !self.commit_page(state, &page, &applied.unapplied).await {
-                // The page was empty, so there is nothing to do this tick, or the cursor is held
-                // (a parse failure, or a change that failed to apply); reconcile already ran on
-                // what was read, so the next tick tries again.
+            // A change that failed to apply holds the cursor, so the next tick tries again.
+            let passed = self.commit_page(state, &page, &applied.unapplied).await;
+            // Pages read again for reorgs can end before the saved cursor, so what matters is
+            // whether this read moved on, not whether the saved cursor did.
+            if !passed || page.cursor <= effective_cursor || is_last(&page) {
                 break;
             }
             effective_cursor = page.cursor;
-
-            // Drained?
-            if count < super::chain_events::SUBGRAPH_PAGE_SIZE {
-                break;
-            }
 
             if pages_per_tick >= MAX_PAGES_PER_DRAIN {
                 tracing::warn!(
@@ -981,7 +977,7 @@ where
 
     /// Settle the page's failed changes, then save how far the drain got, then move the cursor past
     /// the page if it may go, in that order, so Postgres never runs ahead of what is applied or set
-    /// aside. True when the cursor moved.
+    /// aside. True when the drain may read past the page.
     async fn commit_page(
         &self,
         state: &mut DrainState,
@@ -1022,7 +1018,12 @@ where
         if advance_cursor {
             state.cursor = page.cursor.clone();
         }
-        advance_cursor
+        // A page read again from before the cursor says nothing of a later page that is failing,
+        // so the hold on that page goes on until this read gets past it.
+        if passed && (advance_cursor || is_last(page)) {
+            state.cursor_hold = None;
+        }
+        passed
     }
 
     /// Settle the changes on the page that failed to apply: hold the cursor before the page, or,
@@ -1053,12 +1054,8 @@ where
         // first, to be tried again every poll. Until that works, the cursor stays held.
         let skip = hold_over
             && set_aside_unapplied(self.registry, &page_changes, unapplied, &state.cursor).await;
-        let passed = unapplied.is_empty() || skip;
-        if passed {
-            state.cursor_hold = None;
-        }
         log_unapplied(state.cursor.block, unapplied, skip, already_held);
-        passed
+        unapplied.is_empty() || skip
     }
 
     /// Save the cursor and both times, per page so a crash mid-drain replays at most 1 page, and
@@ -1101,6 +1098,11 @@ where
             }
         }
     }
+}
+
+/// Whether `page` is the last of a drain: a full page may have more after it.
+fn is_last(page: &ChangedAgreementsResult) -> bool {
+    page.snapshots.len() < super::chain_events::SUBGRAPH_PAGE_SIZE
 }
 
 /// Log a failed fetch of a page, given how many have failed back to back and how many pages this
@@ -3861,11 +3863,23 @@ mod tests {
         event_source: &super::super::chain_events::mock::MockEventSource,
         live_checks: &mut LiveChecks<MockWorkerQueue>,
     ) -> Result<DrainOutcome, ()> {
+        drain_rereading(0, state, registry, chain_client, event_source, live_checks).await
+    }
+
+    /// [`drain`] with a reorg buffer of `reorg_buffer_blocks`.
+    async fn drain_rereading(
+        reorg_buffer_blocks: u32,
+        state: &mut DrainState,
+        registry: &MockRegistry,
+        chain_client: &MockChainClient,
+        event_source: &super::super::chain_events::mock::MockEventSource,
+        live_checks: &mut LiveChecks<MockWorkerQueue>,
+    ) -> Result<DrainOutcome, ()> {
         let (_tx_stop, mut rx_stop) = mpsc::channel::<()>(1);
         let config = test_agreement_conf();
         Drainer {
             chain_id: 1337,
-            reorg_buffer_blocks: 0,
+            reorg_buffer_blocks,
             chain_ts_drift_tolerance_secs: 10,
             bypass_chain_clock_defenses: false,
             registry,
@@ -5762,6 +5776,86 @@ mod tests {
             .expect("subgraph fetch succeeded");
         }
         (state.cursor, state.cursor_hold)
+    }
+
+    /// Drain `polls` times with the cursor saved at block 101 and the last 10 blocks read again,
+    /// where a full page of changes is already read and an accept at block 105 is new.
+    async fn drain_past_a_full_page_already_read(
+        registry: &MockRegistry,
+        polls: u32,
+        cursor_hold: Option<CursorHold>,
+    ) -> (DrainState, IndexingAgreementId) {
+        let accept_at = |agreement_id, block| AgreementStateSnapshot {
+            agreement_id,
+            indexer: Address::ZERO,
+            state: super::super::chain_events::AgreementState::Accepted,
+            canceled_by: Address::ZERO,
+            last_state_change_block: block,
+            accepted_at: 0,
+            accepted_tx: String::new(),
+            canceled_at: 0,
+            canceled_tx: String::new(),
+        };
+        let full_page = super::super::chain_events::SUBGRAPH_PAGE_SIZE;
+        let event_source = super::super::chain_events::mock::MockEventSource::new();
+        event_source.set_latest_block(110);
+        event_source.set_page_size(Some(full_page));
+        event_source.add_snapshots(
+            (0..full_page)
+                .map(|_| accept_at(IndexingAgreementId::from_bytes(rand::random()), 96))
+                .collect(),
+        );
+        let new = IndexingAgreementId::from_bytes(rand::random());
+        registry.add_agreement(new, IndexingAgreementStatus::Created);
+        event_source.add_snapshots(vec![accept_at(new, 105)]);
+
+        let mut state = DrainState::new(Cursor::at_block(101), None, None);
+        state.cursor_hold = cursor_hold;
+        let mut live_checks = LiveChecks::new(MockWorkerQueue::default());
+        for _ in 0..polls {
+            drain_rereading(
+                10,
+                &mut state,
+                registry,
+                &MockChainClient::default(),
+                &event_source,
+                &mut live_checks,
+            )
+            .await
+            .expect("subgraph fetch succeeded");
+        }
+        (state, new)
+    }
+
+    /// The blocks read again for reorgs can hold a full page of changes, all before the saved
+    /// cursor; stopping there would read the same page every poll and never a new change.
+    #[tokio::test]
+    async fn test_drain_reads_past_a_full_page_of_changes_already_read() {
+        let registry = MockRegistry::new();
+
+        let (state, new) = drain_past_a_full_page_already_read(&registry, 1, None).await;
+
+        assert!(registry.was_marked_accepted_on_chain(&new));
+        assert_eq!(state.cursor, Cursor::at_block(111));
+    }
+
+    /// Else a page that keeps failing would be held for good, its hold starting over every poll.
+    #[tokio::test]
+    async fn test_a_page_already_read_does_not_restart_the_hold_on_a_later_one() {
+        let registry = MockRegistry::new();
+        registry.set_fail_batch(true);
+        let since = std::time::Instant::now()
+            .checked_sub(Duration::from_secs(60))
+            .expect("the clock has run for a minute");
+        let hold = CursorHold {
+            cursor: Cursor::at_block(101),
+            since,
+        };
+
+        let (state, _) = drain_past_a_full_page_already_read(&registry, 2, Some(hold)).await;
+
+        assert_eq!(state.cursor, Cursor::at_block(101), "held");
+        assert_eq!(state.cursor_hold.expect("still held").since, since);
     }
 
     /// A page whose changes fail to apply keeps the cursor before it, so the next poll
