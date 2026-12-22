@@ -99,6 +99,7 @@ pub async fn connect(conf: &DbConfig, writer: Uuid) -> anyhow::Result<Pool<Postg
 /// takeover ends it. Call it once [`connect`] has found the database answering.
 pub async fn connect_operator(conf: &DbConfig) -> anyhow::Result<PgConnection> {
     let options = writer_fence::operator_options(connect_options(conf)?);
+    let options = writer_fence::without_statement_timeout(options);
     PgConnection::connect_with(&options)
         .await
         .map_err(|err| explain_refusal(err, conf.password.is_none()))
@@ -445,11 +446,15 @@ mod tests {
     }
 
     /// The writer fence tells processes apart by what their sessions carry: a session of the pool
-    /// belongs to this process, and the migrations' session to no process at all.
+    /// belongs to this process, and the migrations' session to no process at all. Only the
+    /// migrations' session drops the time limit the config sets.
     #[tokio::test]
     async fn it_marks_every_session_with_whose_it_is() {
         let temp_db = crate::test_support::temp_postgres();
-        let conf = pgtemp_db_config(&temp_db, None);
+        let mut conf = pgtemp_db_config(&temp_db, None);
+        conf.url
+            .query_pairs_mut()
+            .append_pair("options[statement_timeout]", "30000");
         let token = Uuid::now_v7();
         let carried =
             "SELECT current_setting('dipper.writer'), current_setting('application_name')";
@@ -471,6 +476,15 @@ mod tests {
             .expect("read the operator's session");
         assert_eq!(setting, "operator");
         assert_eq!(name, "dipper-operator");
+
+        // A migration may take longer than an ordinary query is allowed to.
+        let limit = "SHOW statement_timeout";
+        let pools: String = sqlx::query_scalar(limit).fetch_one(&pool).await.unwrap();
+        let operators: String = sqlx::query_scalar(limit)
+            .fetch_one(&mut operator)
+            .await
+            .unwrap();
+        assert_eq!((pools.as_str(), operators.as_str()), ("30s", "0"));
     }
 
     #[tokio::test]

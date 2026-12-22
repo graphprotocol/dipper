@@ -71,6 +71,13 @@ pub fn named(options: PgConnectOptions, part: &str) -> PgConnectOptions {
     options.application_name(&name)
 }
 
+/// `options` with no limit on how long a statement may run, whatever the database role sets.
+/// Migrations and a takeover's steps can take longer than a limit meant for ordinary queries, and
+/// dipper doesn't start if 1 is cut off part way.
+pub fn without_statement_timeout(options: PgConnectOptions) -> PgConnectOptions {
+    options.options([("statement_timeout", "0")])
+}
+
 /// Whether `err` is the fence refusing a write, because the session isn't the current writer's.
 pub fn is_refusal(err: &sqlx::Error) -> bool {
     has_code(err, REFUSED)

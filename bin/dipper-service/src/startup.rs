@@ -5,6 +5,9 @@
 
 use std::{fmt::Display, future::Future, time::Duration};
 
+use anyhow::Context as _;
+use dipper_core::http_body::read_body;
+use graph_networks_registry::NetworksRegistry;
 use tokio::time::Instant;
 use url::Url;
 
@@ -114,9 +117,87 @@ where
     }
 }
 
+/// How long dipper waits at startup for the networks registry, which only comes over the internet.
+const REGISTRY_WAIT: Duration = Duration::from_secs(120);
+
+/// The longest 1 site may take to send the networks registry, so that a site that hangs leaves
+/// time to ask the next.
+const REGISTRY_SITE_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// The most bytes the networks registry may hold. It holds about 235,000.
+const MAX_REGISTRY_BYTES: usize = 8 * 1024 * 1024;
+
+/// Where the networks registry's own repository keeps the files its site serves.
+const REGISTRY_REPOSITORY: &str =
+    "https://raw.githubusercontent.com/graphprotocol/networks-registry/refs/heads/main/public";
+
+/// The networks registry's own site, then the copy on GitHub.
+fn registry_sites() -> [String; 2] {
+    let site = NetworksRegistry::get_latest_version_url();
+    let file = site.rsplit('/').next().unwrap_or_default();
+    let copy = format!("{REGISTRY_REPOSITORY}/{file}");
+    [site, copy]
+}
+
+/// Reads the networks registry at `url`.
+pub async fn fetch_networks_registry(url: String) -> anyhow::Result<NetworksRegistry> {
+    let response = reqwest::get(url).await?.error_for_status()?;
+    let body = read_body(response, MAX_REGISTRY_BYTES).await?;
+    serde_json::from_slice(&body).context("not a networks registry")
+}
+
+/// Loads the networks registry with `fetch`, which reads it from the address it is given: from its
+/// own site, or from GitHub if that fails or hangs. Tries again for up to [`REGISTRY_WAIT`].
+pub async fn load_networks_registry<T, F, Fut>(fetch: F) -> anyhow::Result<T>
+where
+    F: Fn(String) -> Fut,
+    Fut: Future<Output = anyhow::Result<T>>,
+{
+    let fetch = &fetch;
+    retry_within(
+        "graph networks registry",
+        REGISTRY_WAIT,
+        |_| true,
+        |remaining| async move {
+            let ends = Instant::now() + remaining;
+            let mut failures = Vec::new();
+            for site in registry_sites() {
+                let limit = REGISTRY_SITE_TIMEOUT.min(ends.duration_since(Instant::now()));
+                let why = match tokio::time::timeout(limit, fetch(site.clone())).await {
+                    Ok(Ok(registry)) => {
+                        if !failures.is_empty() {
+                            tracing::warn!(
+                                %site,
+                                error = %failures.join("; "),
+                                "loaded the graph networks registry from its backup"
+                            );
+                        }
+                        return Ok(registry);
+                    }
+                    Ok(Err(err)) => format!("{err:#}"),
+                    Err(_) => format!("no answer within {}s", limit.as_secs()),
+                };
+                failures.push(format!("{site}: {why}"));
+            }
+            Err(failures.join("; "))
+        },
+    )
+    .await
+    .map_err(|gave_up| {
+        anyhow::anyhow!(
+            "failed to load the graph networks registry after {} tries over {}s: {}",
+            gave_up.tries,
+            gave_up.elapsed.as_secs(),
+            gave_up.error
+        )
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use std::{cell::Cell, rc::Rc};
+
+    use wiremock::{Mock, MockServer, ResponseTemplate, matchers::path};
 
     use super::*;
 
@@ -235,6 +316,84 @@ mod tests {
         })
         .await;
         assert!(result.is_ok(), "{result:?}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn github_is_asked_for_the_networks_registry_when_its_site_hangs() {
+        let started = Instant::now();
+        let mut from = String::new();
+        let logs = crate::test_support::logged(async {
+            from = load_networks_registry(|url| async move {
+                if url.starts_with("https://networks-registry.thegraph.com/") {
+                    std::future::pending::<()>().await;
+                }
+                Ok(url)
+            })
+            .await
+            .unwrap();
+        })
+        .await;
+        assert!(from.starts_with(REGISTRY_REPOSITORY), "{from}");
+        assert!(from.ends_with(".json"), "{from}");
+        assert_eq!(started.elapsed(), REGISTRY_SITE_TIMEOUT);
+        assert!(logs.contains("no answer within 15s"), "{logs}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_networks_registry_that_fails_everywhere_is_tried_again() {
+        let tries = Cell::new(0);
+        let result = load_networks_registry(|_| {
+            tries.set(tries.get() + 1);
+            let failing = tries.get() <= 2;
+            async move {
+                anyhow::ensure!(!failing, "502 Bad Gateway");
+                Ok("the registry")
+            }
+        })
+        .await;
+        assert_eq!(result.unwrap(), "the registry");
+        assert_eq!(tries.get(), 3);
+    }
+
+    #[tokio::test]
+    async fn a_networks_registry_is_read_from_its_address() {
+        let server = MockServer::start().await;
+        let registry = serde_json::json!({
+            "$schema": "", "version": "0.7.9", "title": "", "description": "",
+            "updatedAt": "2025-01-01T00:00:00Z", "networks": [],
+        });
+        for (at, answer) in [
+            (
+                "/registry",
+                ResponseTemplate::new(200).set_body_json(registry),
+            ),
+            (
+                "/broken",
+                ResponseTemplate::new(200).set_body_string("<html>"),
+            ),
+            ("/away", ResponseTemplate::new(502)),
+        ] {
+            let mock = Mock::given(path(at)).respond_with(answer);
+            mock.mount(&server).await;
+        }
+        let fetch = |at| fetch_networks_registry(format!("{}{at}", server.uri()));
+
+        assert_eq!(fetch("/registry").await.unwrap().version, "0.7.9");
+        assert!(fetch("/broken").await.is_err());
+        let away = fetch("/away").await.unwrap_err().to_string();
+        assert!(away.contains("502 Bad Gateway"), "{away}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_networks_registry_that_stays_away_ends_startup_with_its_error() {
+        let started = Instant::now();
+        let err = load_networks_registry(|_| async {
+            anyhow::bail!("502 Bad Gateway") as anyhow::Result<()>
+        })
+        .await
+        .unwrap_err();
+        assert!(started.elapsed() <= REGISTRY_WAIT);
+        assert!(err.to_string().contains("502 Bad Gateway"), "{err}");
     }
 
     #[tokio::test(start_paused = true)]

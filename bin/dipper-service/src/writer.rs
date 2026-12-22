@@ -154,8 +154,9 @@ pub struct Takeover {
 impl Takeover {
     /// For the process whose sessions `pool` opens: they carry its token.
     pub fn new(pool: &PgPool, token: Uuid, holder: String) -> Self {
+        let options = writer_fence::named(pool.connect_options().as_ref().clone(), "takeover");
         Self {
-            options: pool.connect_options().as_ref().clone(),
+            options: writer_fence::without_statement_timeout(options),
             token,
             holder,
         }
@@ -201,17 +202,13 @@ impl Takeover {
     async fn ask(&self, conn: &mut Option<PgConnection>) -> sqlx::Result<bool> {
         let conn = match conn {
             Some(conn) => conn,
-            None => conn.insert(
-                writer_fence::named(self.options.clone(), "takeover")
-                    .connect()
-                    .await?,
-            ),
+            None => conn.insert(self.options.connect().await?),
         };
         writer_fence::take(conn, self.token, &self.holder, STALE_AFTER).await
     }
 
     async fn connect(&self) -> anyhow::Result<PgConnection> {
-        writer_fence::named(self.options.clone(), "takeover")
+        self.options
             .connect()
             .await
             .context("failed to connect to finish taking over as the writer")
@@ -243,7 +240,7 @@ fn say_waiting(waited: Duration) {
 fn worth_asking_again(err: &sqlx::Error) -> bool {
     match err {
         // Connection exceptions (08) and operator intervention (57), such as another starting
-        // process's takeover ending this session, or a statement timeout.
+        // process's takeover ending this session.
         sqlx::Error::Database(db) => db
             .code()
             .is_some_and(|code| code.starts_with("08") || code.starts_with("57")),
@@ -798,6 +795,50 @@ mod tests {
         taken.settle().await.expect("settle the takeover");
         assert!(write(&new_pool).await.is_ok());
         assert!(refused(write(&old_pool).await));
+    }
+
+    #[tokio::test]
+    async fn a_takeover_has_no_statement_timeout() {
+        let options: PgConnectOptions = "postgres://localhost/unused".parse().unwrap();
+        let pool = PgPoolOptions::new()
+            .connect_lazy_with(options.options([("statement_timeout", "2000")]));
+
+        let takeover = Takeover::new(&pool, new_token(), "new".to_owned());
+
+        let set = takeover.options.get_options().unwrap_or_default();
+        assert!(set.ends_with("statement_timeout=0"), "the last wins: {set}");
+    }
+
+    #[tokio::test]
+    async fn it_waits_out_a_write_in_flight_longer_than_the_databases_statement_timeout() {
+        //* Given - the old writer has a write open, and statements are cut off after 1 second
+        let (_temp_db, base) = started_db().await;
+        let base = base.options([("statement_timeout", "1000")]);
+        let (old, new) = (new_token(), new_token());
+        let old_pool = pool_of(&base, old).await;
+        let (_old_handle, _old_beating) = start(&old_pool, old, Arc::new(Notify::new())).await;
+        let mut open = old_pool.begin().await.expect("open a transaction");
+        sqlx::query("DELETE FROM dipper_kafka_consumer_offsets")
+            .execute(&mut *open)
+            .await
+            .expect("write in it");
+        force_handover(&base).await;
+        let new_pool = pool_of(&base, new).await;
+
+        //* When - it ends 3 seconds after the new process starts waiting for it
+        let ending = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_secs(3)).await;
+            open.rollback().await
+        });
+        let taken = Takeover::new(&new_pool, new, "new".to_owned())
+            .take()
+            .await
+            .expect("take over");
+
+        //* Then
+        taken.settle().await.expect("settle the takeover");
+        ending.await.expect("the ending task").expect("roll back");
+        assert!(write(&new_pool).await.is_ok());
     }
 
     #[tokio::test]

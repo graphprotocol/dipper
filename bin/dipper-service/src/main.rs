@@ -383,11 +383,8 @@ pub async fn main() -> anyhow::Result<()> {
     .await?;
 
     //- The graph networks registry (maps chain IDs to canonical network names)
-    let networks_registry = Arc::new(
-        graph_networks_registry::NetworksRegistry::from_latest_version()
-            .await
-            .expect("Failed to fetch graph networks registry"),
-    );
+    let networks_registry =
+        Arc::new(startup::load_networks_registry(startup::fetch_networks_registry).await?);
     tracing::info!(
         version=%networks_registry.version,
         networks=%networks_registry.networks.len(),
