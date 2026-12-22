@@ -17,7 +17,7 @@ dipper-producer = { path = "../../dipper-producer" }
 dipper-rpc = { version = "0.1.0", path = "../../dipper-rpc", features = ["admin-rpc", "indexer-rpc"] }
 futures-lite = { version = "2.4.0", default-features = false }
 graph-networks-registry.workspace = true
-hyper-util = { version = "0.1.20", default-features = false, features = ["client-legacy", "tokio"] }
+hyper-util = { version = "0.1.20", default-features = false, features = ["client-legacy", "server-auto", "server-graceful", "service", "tokio"] }
 jsonrpsee = { workspace = true, features = ["server"] }
 metrics.workspace = true
 metrics-exporter-prometheus = { version = "0.18", default-features = false }

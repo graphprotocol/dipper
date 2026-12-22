@@ -24,6 +24,7 @@ mod alerts;
 mod cancel_dispatch;
 mod chain_client;
 mod config;
+mod connections;
 mod db;
 mod health;
 mod indexer_addresses;
