@@ -2,8 +2,8 @@ apiVersion: kustomize.config.k8s.io/v1beta1
 kind: Kustomization
 
 # Env-agnostic base; consumed as a remote resource: dipper.git/k8s?ref=<commit>.
-# configmap-example.yaml is excluded — each environment supplies its own
-# "dipper-config" (a ConfigMap, or a Secret when config.json holds secrets).
+# The 2 examples are excluded: each environment supplies its own "dipper-config" ConfigMap
+# and "dipper-secrets" Secret, and the pod doesn't start without both.
 resources:
   - deployment.yaml
   - service.yaml

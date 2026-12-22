@@ -55,7 +55,7 @@ The checks below take the risks above in the same order, then cover documentatio
 
 **Formats others read.** In `indexing-agreement-events.proto`, a published field keeps its number and meaning. `subgraph-indexing-request-events.proto` matches Studio's copy. A changed `.proto` comes with its regenerated bindings, and a change to what an admin request signs updates the CLI and the service together.
 
-**Config.** A new section refuses unknown keys. A value dipper or the contracts can't use is refused at startup, with an error naming the key. `k8s/configmap-example.yaml` shows new settings.
+**Config.** A new section refuses unknown keys. A value dipper or the contracts can't use is refused at startup, with an error naming the key. `k8s/configmap-example.yaml` shows new settings, or `k8s/secret-example.yaml` secret ones.
 
 **Visible failures.** A failure an operator has to act on is logged with an `event` tag, and metric labels take values from a bounded set.
 
