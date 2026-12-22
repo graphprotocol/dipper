@@ -83,27 +83,29 @@ Only `DIPS_` settings are read from a file. Other variables in it are not passed
 
 #### CLI Flags
 
-The `indexings` and `agreements` commands take these flags for authentication, before or after their subcommand; `init keygen` and `init placeholder` take only `--server-url`:
+The `indexings` and `agreements` commands take these flags, before or after their subcommand; `init keygen` and `init placeholder` take only `--server-url`:
 
 - `--server-url <URL>`: Specify the DIPs gateway server URL
-- `--signing-key <KEY>`: Provide the signing key in hex format
 - `--env-file <FILE>`: Specify a custom `.env` file path
+- `--key-file <FILE>`: Read the signing key, in hex, from a file that holds nothing else (`indexings` only)
+
+No flag takes the key itself, because every user on the machine can list a running command's arguments. Only `indexings set-target-candidates` signs its request, so the other commands need no key.
 
 ### 1Password Integration
 
 The CLI supports integration with 1Password for secure secret management. There are two main approaches to provide credentials using 1Password:
 
-#### Using `op read` with Environment Variables or Flags
+#### Using `op read` with Environment Variables or Files
 
-You can use the 1Password CLI (`op`) to read secrets directly into environment variables or CLI flags:
+You can use the 1Password CLI (`op`) to read the key into an environment variable, or hand it to the CLI as a file that is never written to disk:
 
 ```bash
 # Using environment variables
 export DIPS_SIGNING_KEY=$(op read "op://mainnet/dips/signing-key-1")
 dipper-cli <command>
 
-# Using CLI flags
-dipper-cli indexings --signing-key "$(op read "op://mainnet/dips/signing-key-1")" <subcommand>
+# Using a file
+dipper-cli indexings --key-file <(op read "op://mainnet/dips/signing-key-1") <subcommand>
 ```
 
 This approach is useful for:

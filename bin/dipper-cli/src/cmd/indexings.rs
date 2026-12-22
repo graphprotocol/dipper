@@ -1,11 +1,15 @@
 use std::str::FromStr;
 
 use clap::{Command, arg, command, value_parser};
-use dipper_core::{ids::IndexingRequestId, status::request as name};
+use dipper_core::{config::Hidden, ids::IndexingRequestId, status::request as name};
 use dipper_rpc::admin::indexing_requests::{
     DEFAULT_PAGE_SIZE, IndexingRequestStatus, SetIndexingTargetCandidates,
 };
-use thegraph_core::{DeploymentId, SubgraphId, alloy::primitives::ChainId, signed_message};
+use thegraph_core::{
+    DeploymentId, SubgraphId,
+    alloy::{primitives::ChainId, signers::k256::SecretKey},
+    signed_message,
+};
 use url::Url;
 use uuid::Uuid;
 
@@ -45,10 +49,7 @@ pub(super) async fn run(matches: &clap::ArgMatches) -> Result<()> {
 
 /// The `indexings list` command
 ///
-/// Prints the registered indexing requests as 1 JSON array, in the order they were created, so
-/// one can use `jq` to explore the output. The server hands them over a page at a time through
-/// its `get_all_indexing_requests` RPC method, and each page is printed as it arrives, so a long
-/// list never has to fit in 1 reply or in memory.
+/// Prints the requests as 1 JSON array for `jq`, oldest first, each page as it arrives.
 pub async fn list(conf: Config, matches: &clap::ArgMatches) -> Result<()> {
     let rpc_client = client::new(&conf.server_url);
     let status = matches.get_one::<IndexingRequestStatus>("status").copied();
@@ -220,7 +221,7 @@ pub async fn status(conf: Config, matches: &clap::ArgMatches) -> Result<()> {
 /// comes from the deployment's manifest unless `--chain-name` or `--chain-id` is given.
 pub async fn set_target(conf: Config, matches: &clap::ArgMatches) -> Result<()> {
     let rpc_client = client::new(&conf.server_url);
-    let signer = signer::new_private_key_eip712_signer(&conf.signing_key);
+    let signer = signer::new_private_key_eip712_signer(signing_key(&conf)?);
     let signer_eip712_domain = signer::eip712_domain(protocol_chain_id(&conf)?);
 
     let request_deployment_id = match matches.get_one::<SubgraphIdOrDeploymentId>("SUBGRAPH") {
@@ -281,6 +282,16 @@ pub async fn set_target(conf: Config, matches: &clap::ArgMatches) -> Result<()> 
     Ok(())
 }
 
+/// The key to sign a request with.
+fn signing_key(conf: &Config) -> anyhow::Result<&Hidden<SecretKey>> {
+    conf.signing_key.as_ref().ok_or_else(|| {
+        anyhow::anyhow!(
+            "Missing the key to sign the request with: set DIPS_SIGNING_KEY in the shell or an \
+             env file, or name a file holding it with --key-file"
+        )
+    })
+}
+
 /// The chain to sign a request for. There is no default to fall back on: a dipper refuses a
 /// request signed for any chain but the one it serves, so a guess would only be refused.
 fn protocol_chain_id(conf: &Config) -> anyhow::Result<ChainId> {
@@ -305,7 +316,7 @@ pub(super) fn cmd() -> Command {
             &[
                 common::env_file_arg().global(true),
                 common::server_url_arg().global(true),
-                common::signing_key_arg().global(true),
+                common::key_file_arg().global(true),
             ],
         )
         .subcommands(&[
@@ -379,10 +390,7 @@ impl FromStr for SubgraphIdOrDeploymentId {
     }
 }
 
-/// An _indexing request_ selector.
-///
-/// This type is used to parse an indexing request ID (UUID), subgraph ID or deployment ID from a
-/// string.
+/// An indexing request named by its ID (UUID), its subgraph ID or its deployment ID.
 #[derive(Debug, Clone)]
 #[allow(clippy::enum_variant_names)]
 enum IndexingRequestSelector {
@@ -421,14 +429,25 @@ impl FromStr for IndexingRequestSelector {
 mod tests {
     use super::*;
 
+    /// A file holding a signing key, written once for every test in this process.
+    static KEY_FILE: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+        let path = std::env::temp_dir().join(format!("dipper-cli-key-{}", std::process::id()));
+        std::fs::write(
+            &path,
+            "0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80\n",
+        )
+        .unwrap();
+        path.to_str().unwrap().to_owned()
+    });
+
     /// Parse `indexings set-target-candidates <deployment>` followed by `args`.
     fn parse_set_target(args: &[&str]) -> std::result::Result<clap::ArgMatches, clap::Error> {
         let base = [
             "indexings",
             "--server-url",
             "http://localhost:9000",
-            "--signing-key",
-            "0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80",
+            "--key-file",
+            &KEY_FILE,
             "set-target-candidates",
             "QmQ5w3LqJdBGZvHNYTWq7np2B1qbBQMpHP77ZKQPzGVTrg",
         ];

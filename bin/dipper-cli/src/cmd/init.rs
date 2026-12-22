@@ -160,6 +160,16 @@ fn write_config(server_url: &Url, signing_key: &str, output_path: &Path) -> Resu
 /// Write `content` to the file at `path`, replacing what is there, and leave the file readable
 /// and writable by its owner alone, since it holds the key that requests are signed with.
 fn write_private(path: &Path, content: &str) -> std::io::Result<()> {
+    #[cfg(unix)]
+    let user = rustix::process::geteuid().as_raw();
+    #[cfg(not(unix))]
+    let user = 0;
+    write_private_as(user, path, content)
+}
+
+/// [`write_private`] for the user with the id `user`, which only Unix uses.
+#[cfg_attr(not(unix), expect(unused_variables))]
+fn write_private_as(user: u32, path: &Path, content: &str) -> std::io::Result<()> {
     use std::io::Write as _;
 
     // Opened without emptying it: if the permissions below can't be set, the file still holds
@@ -172,6 +182,19 @@ fn write_private(path: &Path, content: &str) -> std::io::Result<()> {
         options.mode(0o600);
     }
     let mut file = options.open(path)?;
+    // What another user owns, such as a pipe they left at this path, they can read the key from.
+    // Root can read it anywhere, and owns devices such as `/dev/null`.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        let owner = file.metadata()?.uid();
+        if owner != user && owner != 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "another user owns it and could read the key; name a file of your own",
+            ));
+        }
+    }
     // A pipe or a device such as `/dev/stdout` has no contents to replace and no permissions
     // this user can set, so only a file of its own gets either.
     if file.metadata()?.is_file() {
@@ -228,7 +251,7 @@ mod tests {
 
     use url::Url;
 
-    use super::write_config;
+    use super::{write_config, write_private, write_private_as};
 
     /// A path for a test's own key file, removed again when the guard is dropped.
     struct KeyFile(PathBuf);
@@ -272,6 +295,31 @@ mod tests {
     #[test]
     fn test_the_key_can_be_written_to_output_that_is_not_a_file() {
         write_key_file(Path::new("/dev/null"));
+    }
+
+    /// A pipe another user left at the path gets nothing, and one of the caller's own still works.
+    #[test]
+    fn test_a_pipe_gets_the_key_only_if_the_caller_owns_it() {
+        let pipe = KeyFile::new("pipe");
+        let made = std::process::Command::new("mkfifo").arg(&pipe.0).status();
+        assert!(made.unwrap().success());
+        let read_while = |write: &dyn Fn() -> std::io::Result<()>| {
+            let path = pipe.0.clone();
+            let reader = std::thread::spawn(move || std::fs::read_to_string(path).unwrap());
+            (write(), reader.join().unwrap())
+        };
+        let me = rustix::process::geteuid().as_raw();
+
+        let (refused, read) = read_while(&|| write_private_as(me + 1, &pipe.0, "0xsecret"));
+        // Run as root, as in a container, the pipe is root's, which any caller may write to.
+        if me != 0 {
+            assert!(refused.is_err());
+            assert_eq!(read, "");
+        }
+
+        let (written, read) = read_while(&|| write_private(&pipe.0, "0xsecret"));
+        assert!(written.is_ok(), "{written:?}");
+        assert_eq!(read, "0xsecret");
     }
 
     #[test]
