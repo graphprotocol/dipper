@@ -6,6 +6,7 @@ edition = "2024"
 [dependencies]
 anyhow.workspace = true
 async-trait.workspace = true
+dipper-core = { version = "0.1.0", path = "../dipper-core", features = ["http"] }
 metrics.workspace = true
 rand = "0.9.0"
 reqwest = { version = "0.12", features = ["json"] }

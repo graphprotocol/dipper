@@ -164,6 +164,9 @@ async fn fetch_grant(
                     anyhow::anyhow!("role grant request failed: HTTP {status}")
                 }
                 subgraph::Error::Body(err) => failed("failed to decode the role grant", err),
+                subgraph::Error::TooLong { limit } => {
+                    anyhow::anyhow!("the role grant is longer than the limit of {limit} bytes")
+                }
                 subgraph::Error::Decode(err) => anyhow::anyhow!(
                     "failed to decode the role grant: {}",
                     crate::log_text::with_causes(&err)

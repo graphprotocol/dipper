@@ -9,6 +9,7 @@ use std::{
     time::Duration,
 };
 
+use dipper_core::http_body::read_body;
 use thegraph_core::IndexerId;
 use tokio::{
     sync::Semaphore,
@@ -16,10 +17,7 @@ use tokio::{
     time::{Instant, MissedTickBehavior},
 };
 
-use super::{
-    indexer_reply,
-    liveness_checker::{UNREACHABLE_CLEAR_CYCLES, unreachable_trips},
-};
+use super::liveness_checker::{UNREACHABLE_CLEAR_CYCLES, unreachable_trips};
 use crate::{
     config::DipsInfoWatcherConfig,
     indexer_addresses::{AddressRule, Refused},
@@ -434,7 +432,7 @@ async fn ask_dips_info(
         })
         .and_then(reqwest::Response::error_for_status)
         .map_err(|e| e.to_string())?;
-    let body = indexer_reply::read_body(response, DIPS_INFO_REPLY_LIMIT_BYTES)
+    let body = read_body(response, DIPS_INFO_REPLY_LIMIT_BYTES)
         .await
         .map_err(|e| e.to_string())?;
     readable_dips_info(&body).map_err(str::to_string)

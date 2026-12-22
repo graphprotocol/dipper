@@ -3,7 +3,10 @@
 
 use std::time::Duration;
 
-use dipper_core::config::Hidden;
+use dipper_core::{
+    config::Hidden,
+    http_body::{ReplyError, read_body},
+};
 use serde::{Deserialize, de::DeserializeOwned};
 
 use crate::{config::SecretUrl, log_text::with_causes};
@@ -15,7 +18,30 @@ pub struct Client {
     http: reqwest::Client,
     endpoint: SecretUrl,
     api_key: Option<Hidden<String>>,
+    limits: Limits,
 }
+
+/// How much a subgraph may send, so that a faulty one can't use up dipper's memory or keep a read
+/// going for ever. All are far above what a real read needs.
+#[derive(Clone, Copy)]
+struct Limits {
+    /// The most bytes 1 answer may hold. Parsed, it can take 16 times as much memory.
+    answer_bytes: usize,
+    /// The most pages 1 read may ask for.
+    pages: usize,
+    /// The most bytes the pages of 1 read may hold together, as their entities are kept. Parsed, a
+    /// URL can take 4 times as much memory, and a refresh holds the last list beside the new.
+    read_bytes: usize,
+    /// The longest 1 read of every page may take.
+    read: Duration,
+}
+
+const LIMITS: Limits = Limits {
+    answer_bytes: 8 * 1024 * 1024,
+    pages: 1_000,
+    read_bytes: 32 * 1024 * 1024,
+    read: Duration::from_secs(10 * 60),
+};
 
 /// A GraphQL answer: the data asked for, and the errors the subgraph reported beside or instead
 /// of it.
@@ -34,6 +60,8 @@ pub enum Error {
     Status(reqwest::StatusCode),
     /// The answer's body stopped before its end, such as when it took too long to arrive.
     Body(reqwest::Error),
+    /// The answer is longer than any real one, so it was not read.
+    TooLong { limit: usize },
     /// The answer came in whole but is not a GraphQL answer of the shape asked for.
     Decode(DecodeError),
 }
@@ -51,6 +79,9 @@ impl Error {
             Self::Send(err) => anyhow::anyhow!("failed to query {what}: {}", with_causes(&err)),
             Self::Status(status) => anyhow::anyhow!("{what} request failed: HTTP {status}"),
             Self::Body(err) => anyhow::anyhow!("failed to decode {what}: {}", with_causes(&err)),
+            Self::TooLong { limit } => {
+                anyhow::anyhow!("{what} is longer than the limit of {limit} bytes")
+            }
             Self::Decode(err) => anyhow::anyhow!("failed to decode {what}: {}", with_causes(&err)),
         }
     }
@@ -59,7 +90,7 @@ impl Error {
 /// Errors the subgraph sent with a page's data. The data is still used, so they are only logged,
 /// once per read.
 fn warn_errors_beside_data(what: &str, errors: &[serde_json::Value]) {
-    let errors = serde_json::Value::from(errors.to_vec()).to_string();
+    let errors = serde_json::to_string(errors).unwrap_or_else(|err| err.to_string());
     tracing::warn!(
         event = "subgraph_errors_beside_data",
         read = what,
@@ -103,6 +134,15 @@ pub trait Entity {
     fn id(&self) -> &str;
 }
 
+/// The GraphQL answer in `body`.
+fn decode<T, E>(body: &[u8]) -> Result<Response<T, E>, Error>
+where
+    T: DeserializeOwned,
+    E: DeserializeOwned,
+{
+    serde_json::from_slice(body).map_err(|err| Error::Decode(DecodeError(err)))
+}
+
 impl Client {
     /// A client for the subgraph at `endpoint`, sending `api_key` with each query when there is
     /// one, and giving each query up to `timeout`. Fails when the HTTP client can't be built.
@@ -128,6 +168,7 @@ impl Client {
             http: http.build()?,
             endpoint,
             api_key,
+            limits: LIMITS,
         })
     }
 
@@ -146,6 +187,11 @@ impl Client {
         T: DeserializeOwned,
         E: DeserializeOwned,
     {
+        decode(&self.fetch(query, variables).await?)
+    }
+
+    /// Send `query` with `variables`, and read the body of the answer.
+    async fn fetch(&self, query: &str, variables: &serde_json::Value) -> Result<Vec<u8>, Error> {
         let body = serde_json::json!({ "query": query, "variables": variables });
         let mut request = self.http.post(self.endpoint.expose().as_str()).json(&body);
         if let Some(key) = &self.api_key {
@@ -161,17 +207,38 @@ impl Client {
             return Err(Error::Status(status));
         }
         // Read apart from decoding, so that a body that stops early is told from one that is wrong.
-        let body = response
-            .bytes()
+        read_body(response, self.limits.answer_bytes)
             .await
-            .map_err(|err| Error::Body(err.without_url()))?;
-        serde_json::from_slice(&body).map_err(|err| Error::Decode(DecodeError(err)))
+            .map_err(|err| match err {
+                ReplyError::TooLong { limit } => Error::TooLong { limit },
+                ReplyError::Http(err) => Error::Body(err.without_url()),
+            })
     }
 
     /// Read every page of `pages`, giving each entity to `take` as its page arrives. `entities`
-    /// takes a page's entities out of its answer, or fails. A page that fails ends the read with
-    /// its error, after `take` has had every entity of the pages before it.
+    /// takes a page's entities out of its answer, or fails. A page that fails, does not move on or
+    /// passes the [`Limits`] ends the read with an error, after `take` has had the ones before it.
     pub async fn query_pages<T, R>(
+        &self,
+        pages: &Pages<'_>,
+        entities: impl Fn(Response<T>) -> anyhow::Result<Vec<R>>,
+        take: impl FnMut(R),
+    ) -> anyhow::Result<()>
+    where
+        T: DeserializeOwned,
+        R: Entity,
+    {
+        let limit = self.limits.read;
+        tokio::time::timeout(limit, self.read_pages(pages, entities, take))
+            .await
+            .unwrap_or_else(|_| {
+                let what = pages.what;
+                Err(anyhow::anyhow!("reading every {what} took over {limit:?}"))
+            })
+    }
+
+    /// [`Client::query_pages`], without its time limit.
+    async fn read_pages<T, R>(
         &self,
         pages: &Pages<'_>,
         entities: impl Fn(Response<T>) -> anyhow::Result<Vec<R>>,
@@ -181,27 +248,43 @@ impl Client {
         T: DeserializeOwned,
         R: Entity,
     {
+        let what = pages.what;
         let mut last_id = pages.first_id.to_owned();
         let mut warned = false;
-        loop {
-            let response: Response<T> = self
-                .query(pages.query, &(pages.variables)(&last_id))
+        let mut read_bytes = 0;
+        for _ in 0..self.limits.pages {
+            let body = self
+                .fetch(pages.query, &(pages.variables)(&last_id))
                 .await
-                .map_err(|err| err.reading(pages.what))?;
+                .map_err(|err| err.reading(what))?;
+            read_bytes += body.len();
+            if read_bytes > self.limits.read_bytes {
+                let limit = self.limits.read_bytes;
+                anyhow::bail!("every {what} together is longer than the limit of {limit} bytes");
+            }
+            let response: Response<T> = decode(&body).map_err(|err| err.reading(what))?;
             if !warned {
-                warned = response.warn_errors_beside_data(pages.what);
+                warned = response.warn_errors_beside_data(what);
             }
             let page = entities(response)?;
-            let count = page.len();
+            let (count, asked) = (page.len(), pages.page_size);
+            if count > asked {
+                anyhow::bail!("{what} holds {count} entities, more than the {asked} asked for");
+            }
+            let after = last_id.clone();
             for entity in page {
                 // Set before `take`, so an entity it can't use still moves the next page on.
                 last_id = entity.id().to_owned();
                 take(entity);
             }
-            if count == 0 || count < pages.page_size {
+            if count == 0 || count < asked {
                 return Ok(());
             }
+            if last_id == after {
+                anyhow::bail!("a full {what} ended at the id it was to start after");
+            }
         }
+        anyhow::bail!("no {what} of the first {} was the last", self.limits.pages)
     }
 }
 
@@ -534,6 +617,96 @@ mod tests {
             .await
             .expect("the read ends")
             .unwrap();
+    }
+
+    /// Why reading every page from `client` failed.
+    async fn failed_read(client: Client) -> String {
+        let pages = pages("rows page");
+        let read = client.query_pages(
+            &pages,
+            |response: Response<Rows>| Ok(response.data.unwrap().rows),
+            |_| {},
+        );
+        tokio::time::timeout(Duration::from_secs(5), read)
+            .await
+            .expect("the read ends")
+            .expect_err("the read fails")
+            .to_string()
+    }
+
+    /// Such as a server that ignores the id to start after, and so answers every page alike.
+    #[tokio::test]
+    async fn a_page_that_does_not_move_on_ends_the_read() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(rows(&["a", "b"]))
+            .expect(2)
+            .mount(&server)
+            .await;
+
+        assert_eq!(
+            failed_read(client_for(&server, None)).await,
+            "a full rows page ended at the id it was to start after"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_read_past_the_limits_fails() {
+        //* Given a server whose pages never end
+        let server = MockServer::start().await;
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        Mock::given(method("POST"))
+            .respond_with(move |_: &wiremock::Request| {
+                let id = next.fetch_add(2, std::sync::atomic::Ordering::Relaxed);
+                rows(&[&id.to_string(), &(id + 1).to_string()])
+            })
+            .mount(&server)
+            .await;
+        let client = |limits| Client {
+            limits,
+            ..client_for(&server, None)
+        };
+
+        //* When
+        let too_many = failed_read(client(Limits { pages: 3, ..LIMITS })).await;
+        let asked = server.received_requests().await.unwrap().len();
+        let too_slow = failed_read(client(Limits {
+            pages: usize::MAX,
+            read: Duration::from_millis(100),
+            ..LIMITS
+        }))
+        .await;
+        let too_long = failed_read(client(Limits {
+            answer_bytes: 10,
+            ..LIMITS
+        }))
+        .await;
+        let too_much = failed_read(client(Limits {
+            read_bytes: 200,
+            ..LIMITS
+        }))
+        .await;
+
+        //* Then
+        assert_eq!(too_many, "no rows page of the first 3 was the last");
+        assert_eq!(asked, 3);
+        assert_eq!(too_slow, "reading every rows page took over 100ms");
+        assert_eq!(too_long, "rows page is longer than the limit of 10 bytes");
+        assert_eq!(
+            too_much,
+            "every rows page together is longer than the limit of 200 bytes"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_page_larger_than_asked_for_ends_the_read() {
+        let server = MockServer::start().await;
+        page_after(&server, "", rows(&["a", "b", "c"])).await;
+
+        assert_eq!(
+            failed_read(client_for(&server, None)).await,
+            "rows page holds 3 entities, more than the 2 asked for"
+        );
     }
 
     #[tokio::test]

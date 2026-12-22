@@ -8,9 +8,10 @@ use std::{
 };
 
 use async_trait::async_trait;
+use dipper_core::http_body::read_body;
 use rand::Rng;
 use reqwest::Client;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use thegraph_core::{DeploymentId, IndexerId};
 
 use crate::api::{
@@ -156,25 +157,40 @@ fn is_retryable_status(status: reqwest::StatusCode) -> bool {
 /// the field at fault, then echoes the whole request, which can be large.
 const MAX_REJECTION_BODY_BYTES: usize = 1024;
 
-/// Cut `body` to [`MAX_REJECTION_BODY_BYTES`] on a character boundary, noting its full length
-/// after the cut.
-fn truncate_rejection_body(body: String) -> String {
-    if body.len() <= MAX_REJECTION_BODY_BYTES {
-        return body;
+/// The longest answer read. A real one names a few hundred indexers in a few kilobytes.
+const MAX_ANSWER_BYTES: usize = 4 * 1024 * 1024;
+
+/// Reads the answer to a request IISA accepted, up to [`MAX_ANSWER_BYTES`].
+async fn read_answer<T: DeserializeOwned>(response: reqwest::Response) -> anyhow::Result<T> {
+    let body = read_body(response, MAX_ANSWER_BYTES).await?;
+    Ok(serde_json::from_slice(&body)?)
+}
+
+/// Reads the first [`MAX_REJECTION_BODY_BYTES`] of a refusal's body, noting that it goes on if it
+/// does. The rest is never read, however long it is.
+async fn start_of_body(mut response: reqwest::Response) -> Result<String, reqwest::Error> {
+    let mut body = Vec::new();
+    while body.len() <= MAX_REJECTION_BODY_BYTES {
+        let Some(chunk) = response.chunk().await? else {
+            return Ok(String::from_utf8_lossy(&body).into_owned());
+        };
+        let room = MAX_REJECTION_BODY_BYTES + 1 - body.len();
+        body.extend_from_slice(&chunk[..chunk.len().min(room)]);
     }
-    let mut cut = MAX_REJECTION_BODY_BYTES;
-    while !body.is_char_boundary(cut) {
-        cut -= 1;
-    }
-    format!("{}... ({} bytes in total)", &body[..cut], body.len())
+    let start = String::from_utf8_lossy(&body[..MAX_REJECTION_BODY_BYTES]);
+    // The cut can fall inside a character, which then reads as the replacement character.
+    let start = start.trim_end_matches(char::REPLACEMENT_CHARACTER);
+    Ok(format!(
+        "{start}... (longer than {MAX_REJECTION_BODY_BYTES} bytes)"
+    ))
 }
 
 /// Turn a response IISA refused (a status retrying won't change) into
 /// [`SelectionError::IisaRejected`], logging the status and body that explain why.
 async fn rejection(endpoint: &str, response: reqwest::Response) -> SelectionError {
     let status = response.status().as_u16();
-    let body = match response.text().await {
-        Ok(body) => truncate_rejection_body(body),
+    let body = match start_of_body(response).await {
+        Ok(body) => body,
         Err(e) => format!("<could not read the response body: {e}>"),
     };
     tracing::error!(endpoint, status, body = %body, "IISA rejected the request");
@@ -193,9 +209,9 @@ enum Attempt {
 /// says why, such as IISA still loading its data.
 async fn server_error(response: reqwest::Response) -> String {
     let status = response.status();
-    match response.text().await {
+    match start_of_body(response).await {
         Ok(body) if body.is_empty() => format!("HTTP status {status}"),
-        Ok(body) => format!("HTTP status {status}: {}", truncate_rejection_body(body)),
+        Ok(body) => format!("HTTP status {status}: {body}"),
         Err(e) => format!("HTTP status {status}, with a body that could not be read: {e}"),
     }
 }
@@ -316,15 +332,15 @@ impl HttpIisaClient {
                 req
             })
             .await?;
-        response.json().await.map_err(|e| {
+        read_answer(response).await.map_err(|e| {
             SelectionError::Error(anyhow::anyhow!(
-                "Failed to parse /dips-indexers response: {e}"
+                "Failed to parse /dips-indexers response: {e:#}"
             ))
         })
     }
 
     /// POST a selection request to IISA, with retry/backoff.
-    async fn post_with_retry<T: for<'de> Deserialize<'de>>(
+    async fn post_with_retry<T: DeserializeOwned>(
         &self,
         url: &str,
         request: &SelectionRequest,
@@ -332,10 +348,9 @@ impl HttpIisaClient {
         let response = self
             .send_with_retry("/select-indexers", || self.client.post(url).json(request))
             .await?;
-        response
-            .json()
+        read_answer(response)
             .await
-            .map_err(|e| SelectionError::Error(anyhow::anyhow!("Failed to parse response: {e}")))
+            .map_err(|e| SelectionError::Error(anyhow::anyhow!("Failed to parse response: {e:#}")))
     }
 
     /// Sends the request `build` makes, again after a pause while IISA answers 5xx or the request
@@ -1230,17 +1245,58 @@ mod tests {
         assert_rejected_with_validation_error(err);
     }
 
-    #[test]
-    fn test_rejection_body_is_cut_short_on_a_character_boundary() {
-        // 3-byte characters, so a cut at the byte limit would land mid-character.
-        let long = "\u{20ac}".repeat(MAX_REJECTION_BODY_BYTES);
-        let cut = truncate_rejection_body(long.clone());
-        assert!(cut.len() < long.len());
-        assert!(cut.starts_with(&"\u{20ac}".repeat(MAX_REJECTION_BODY_BYTES / 3)));
-        assert!(cut.ends_with(&format!("({} bytes in total)", long.len())));
+    /// Serves 1 request with `status` and a body that never ends, and gives the server's URL.
+    async fn endless_server(status: &'static str) -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let _ = socket.read(&mut [0; 4096]).await;
+            let head = format!("HTTP/1.1 {status}\r\nTransfer-Encoding: chunked\r\n\r\n");
+            // 3-byte characters, so a cut at the byte limit lands inside 1.
+            let piece = format!("300\r\n{}\r\n", "\u{20ac}".repeat(256));
+            let mut sent = socket.write_all(head.as_bytes()).await;
+            while sent.is_ok() {
+                sent = socket.write_all(piece.as_bytes()).await;
+            }
+        });
+        format!("http://{address}")
+    }
 
-        let short = "short body".to_string();
-        assert_eq!(truncate_rejection_body(short.clone()), short);
+    /// What asking the server at `url` for its indexers fails with.
+    async fn failed_ask(url: String) -> SelectionError {
+        let client = HttpIisaClient::new(url);
+        let ask = client.dips_accepting_indexers("mainnet", PriceCeilings::default());
+        tokio::time::timeout(Duration::from_secs(20), ask)
+            .await
+            .expect("the read stops at the limit")
+            .unwrap_err()
+    }
+
+    #[tokio::test]
+    async fn only_the_start_of_an_endless_rejection_is_read() {
+        let err = failed_ask(endless_server("422 Unprocessable Content").await).await;
+
+        let SelectionError::IisaRejected { status, body } = err else {
+            panic!("expected a rejection, got {err:?}");
+        };
+        let start = "\u{20ac}".repeat(MAX_REJECTION_BODY_BYTES / 3);
+        assert_eq!(status, 422);
+        assert_eq!(body, format!("{start}... (longer than 1024 bytes)"));
+    }
+
+    #[tokio::test]
+    async fn an_endless_answer_is_refused() {
+        let err = failed_ask(endless_server("200 OK").await).await;
+
+        let SelectionError::Error(err) = err else {
+            panic!("expected an unreadable answer, got {err:?}");
+        };
+        assert!(
+            format!("{err:#}").contains("longer than the limit"),
+            "{err:#}"
+        );
     }
 
     #[tokio::test]

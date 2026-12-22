@@ -419,6 +419,9 @@ impl SubgraphEventSource {
                     "Failed to parse response: {}",
                     with_causes(&e)
                 )),
+                subgraph::Error::TooLong { limit } => ChainEventError::Permanent(format!(
+                    "Response is longer than the limit of {limit} bytes"
+                )),
                 subgraph::Error::Decode(e) => ChainEventError::Permanent(format!(
                     "Failed to parse response: {}",
                     with_causes(&e)

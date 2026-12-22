@@ -1,4 +1,6 @@
 pub mod config;
+#[cfg(feature = "http")]
+pub mod http_body;
 pub mod ids;
 #[cfg(feature = "manifest")]
 pub mod manifest;
