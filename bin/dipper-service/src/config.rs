@@ -2591,6 +2591,13 @@ impl EventStreamingConfig {
                 "event_streaming_config.kafka.connect_timeout_secs must be at least 1".to_string(),
             );
         }
+        if let Some(Err(err)) = self
+            .kafka
+            .as_ref()
+            .map(KafkaConfig::check_login_is_encrypted)
+        {
+            return Err(format!("event_streaming_config.kafka: {err}"));
+        }
         Ok(())
     }
 }
@@ -3730,6 +3737,57 @@ mod tests {
                 .contains("event_streaming_config.kafka.connect_timeout_secs")
         );
         assert!(config(1).validate().is_ok());
+    }
+
+    /// Without TLS, whoever answers at the broker's address gets the login.
+    #[test]
+    fn an_event_producer_that_logs_in_without_tls_is_rejected_unless_allowed() {
+        let config = |tls: bool, allowed: bool| -> EventStreamingConfig {
+            serde_json::from_value(serde_json::json!({
+                "enabled": true,
+                "kafka": {
+                    "brokers": ["broker:9092"],
+                    "sasl_mechanism": "PLAIN",
+                    "sasl_username": "dipper",
+                    "sasl_password": "secret",
+                    "tls_enabled": tls,
+                    "allow_unencrypted_login": allowed,
+                },
+            }))
+            .expect("a valid event streaming section")
+        };
+
+        let refused = config(false, false).validate().unwrap_err();
+        assert!(
+            refused.starts_with("event_streaming_config.kafka: ")
+                && refused.contains("allow_unencrypted_login"),
+            "{refused}"
+        );
+        assert!(config(true, false).validate().is_ok());
+        assert!(config(false, true).validate().is_ok());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_allowed_login_without_tls_is_logged() {
+        let kafka: dipper_producer::kafka::KafkaConsumerConfig =
+            serde_json::from_value(serde_json::json!({
+                "brokers": ["127.0.0.1:1"],
+                "topic": "t",
+                "sasl_mechanism": "PLAIN",
+                "sasl_username": "dipper",
+                "sasl_password": "secret",
+                "allow_unencrypted_login": true,
+            }))
+            .unwrap();
+
+        let logs = crate::test_support::logged(async {
+            let connected = dipper_producer::kafka::KafkaConsumer::connect(&kafka).await;
+            assert!(connected.is_err());
+        })
+        .await;
+
+        assert!(logs.contains("allow_unencrypted_login"), "{logs}");
+        assert!(!logs.contains("secret"), "{logs}");
     }
 
     /// A fully specified section round-trips every field, including the nested Kafka block.

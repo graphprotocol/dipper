@@ -15,7 +15,8 @@ data:
           "partitions": 3,
           "sasl_mechanism": "<REPLACE_ME>",
           "sasl_username": "<REPLACE_ME>",
-          "tls_enabled": true
+          "tls_enabled": true,
+          "allow_unencrypted_login": false
         }
       },
       "dips": {

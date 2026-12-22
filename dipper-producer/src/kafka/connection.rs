@@ -19,6 +19,7 @@ pub(crate) struct ConnectOptions<'a> {
     pub sasl_password: Option<&'a str>,
     pub tls_enabled: bool,
     pub tls_ca_cert_path: Option<&'a Path>,
+    pub allow_unencrypted_login: bool,
 }
 
 /// Connects a Kafka client with the given SASL/TLS settings.
@@ -29,6 +30,13 @@ pub(crate) async fn connect(opts: ConnectOptions<'_>) -> Result<Client, Connecti
 
     let mut builder = ClientBuilder::new(opts.brokers.to_vec());
     let (sasl_config, tls_config) = security(&opts)?;
+    if sasl_config.is_some() && tls_config.is_none() {
+        tracing::warn!(
+            brokers = ?opts.brokers,
+            "logging in to Kafka without TLS, which allow_unencrypted_login lets through: anyone on \
+             the network between could take over the login"
+        );
+    }
     if let Some(sasl_config) = sasl_config {
         builder = builder.sasl_config(sasl_config);
     }
@@ -45,6 +53,14 @@ pub(crate) fn check_security(opts: &ConnectOptions<'_>) -> Result<(), Connection
     security(opts).map(|_| ())
 }
 
+/// Refuses to log in over a connection without TLS, unless `allow_unencrypted_login` is on.
+pub(crate) fn check_login_is_encrypted(opts: &ConnectOptions<'_>) -> Result<(), ConnectionError> {
+    if opts.sasl_mechanism.is_some() && !opts.tls_enabled && !opts.allow_unencrypted_login {
+        return Err(ConnectionError::UnencryptedLogin);
+    }
+    Ok(())
+}
+
 /// The SASL and TLS setup `opts` asks for, each `None` when it asks for none.
 fn security(
     opts: &ConnectOptions<'_>,
@@ -57,6 +73,7 @@ fn security(
         )?),
         None => None,
     };
+    check_login_is_encrypted(opts)?;
     let tls_config = match opts.tls_enabled {
         true => Some(build_tls_config(opts.tls_ca_cert_path)?),
         false => None,
@@ -148,6 +165,14 @@ pub enum ConnectionError {
     /// Missing SASL password
     #[error("sasl_password is required when sasl_mechanism is set")]
     MissingSaslPassword,
+
+    /// SASL is set up without TLS
+    #[error(
+        "sasl_mechanism is set without TLS, so anyone on the network between could take over the \
+         login. Set tls_enabled to true, or set allow_unencrypted_login to true on a network you \
+         trust"
+    )]
+    UnencryptedLogin,
 
     /// Failed to load TLS CA certificate
     #[error("failed to load TLS CA certificate")]
