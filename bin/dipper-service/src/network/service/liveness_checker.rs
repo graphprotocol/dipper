@@ -1262,8 +1262,8 @@ mod tests {
             last_block_height,
             last_progress_at,
             rejection_reason: None,
-            // The manager cancel path requires a 32-byte stored terms hash.
-            terms_version_hash: Some(vec![0u8; 32]),
+            // Early agreements were stored without a terms hash, and ending one must not need it.
+            terms_version_hash: None,
         }
     }
 
