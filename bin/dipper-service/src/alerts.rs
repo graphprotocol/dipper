@@ -1,6 +1,6 @@
 //! Sends the log lines an operator has to act on to Slack. A line is picked out by its `event`
-//! tag, so the code that logs it needs no change. Posting happens in the background, at most once
-//! per event in each throttle window, and never holds up or fails the code that logged it.
+//! tag, so the code that logs it needs no change. Posting happens in the background, at most 1
+//! alert and 1 count per event in each throttle window, and never holds up the code that logged it.
 
 use std::{
     collections::{HashMap, HashSet},
@@ -197,15 +197,19 @@ async fn post_alerts(
     }
 }
 
-/// At most 1 message per event in each window; alerts in between are counted and reported in
-/// the next message for that event.
+/// At most 1 alert in full and 1 count per event in each window. Alerts in between are counted and
+/// reported in the next message for that event.
 struct Throttle {
     window: Duration,
     events: HashMap<String, Window>,
 }
 
 struct Window {
+    /// When the last alert was posted in full. A count leaves this alone, so the first alert after
+    /// the window ends is posted in full even when a count went out before it.
     started: Instant,
+    /// When the last message, an alert or a count, was posted.
+    last_message: Instant,
     held_back: u64,
 }
 
@@ -231,6 +235,7 @@ impl Throttle {
                 event.to_owned(),
                 Window {
                     started: now,
+                    last_message: now,
                     held_back: 0,
                 },
             )
@@ -241,27 +246,26 @@ impl Throttle {
     /// Count alerts that never reached the throttle into its held-back figure for their event;
     /// one with no window yet is reported at the next check.
     fn hold_back(&mut self, event: &str, count: u64, now: Instant) {
-        let window = self.window;
+        let ended = now.checked_sub(self.window).unwrap_or(now);
         self.events
             .entry(event.to_owned())
             .or_insert_with(|| Window {
-                started: now.checked_sub(window).unwrap_or(now),
+                started: ended,
+                last_message: ended,
                 held_back: 0,
             })
             .held_back += count;
     }
 
-    /// Events whose window has ended with alerts held back, each with how many; the message
-    /// reporting them starts that event's next window.
+    /// Events with alerts held back and no message for a whole window, each with how many. The next
+    /// count waits another window; the next alert does not.
     fn due(&mut self, now: Instant) -> Vec<(String, u64)> {
         let mut due = Vec::new();
         for (event, window) in &mut self.events {
-            if window.held_back > 0 && now.duration_since(window.started) >= self.window {
+            if window.held_back > 0 && now.duration_since(window.last_message) >= self.window {
                 due.push((event.clone(), window.held_back));
-                *window = Window {
-                    started: now,
-                    held_back: 0,
-                };
+                window.last_message = now;
+                window.held_back = 0;
             }
         }
         due
@@ -430,7 +434,7 @@ mod tests {
     }
 
     #[test]
-    fn sends_at_most_1_message_per_event_in_each_window() {
+    fn posts_1_alert_in_full_per_window_and_counts_the_rest_once() {
         let window = Duration::from_secs(900);
         let mut throttle = Throttle::new(window);
         let start = Instant::now();
@@ -443,12 +447,43 @@ mod tests {
         assert!(throttle.due(start + Duration::from_secs(600)).is_empty());
         let after = start + window;
         assert_eq!(throttle.due(after), vec![("a".to_owned(), 2)]);
-        assert_eq!(
-            throttle.admit("a", after + Duration::from_secs(60)),
-            None,
-            "the count starts the next window"
+        assert!(
+            throttle.due(after + Duration::from_secs(60)).is_empty(),
+            "a count is reported once"
         );
-        assert_eq!(throttle.admit("a", after + window), Some(1));
+    }
+
+    #[test]
+    fn posts_the_next_alert_in_full_after_a_count() {
+        let window = Duration::from_secs(900);
+        let mut throttle = Throttle::new(window);
+        let start = Instant::now();
+        assert_eq!(throttle.admit("a", start), Some(0));
+        assert_eq!(throttle.admit("a", start + Duration::from_secs(60)), None);
+        let counted = start + window;
+        assert_eq!(throttle.due(counted), vec![("a".to_owned(), 1)]);
+
+        let next = counted + Duration::from_secs(60);
+        assert_eq!(throttle.admit("a", next), Some(0), "posted in full");
+        assert_eq!(throttle.admit("a", next + Duration::from_secs(60)), None);
+        assert_eq!(
+            throttle.admit("a", next + window),
+            Some(1),
+            "says how many were held back before it"
+        );
+    }
+
+    #[test]
+    fn reports_dropped_alerts_at_most_once_per_window() {
+        let window = Duration::from_secs(900);
+        let mut throttle = Throttle::new(window);
+        let start = Instant::now();
+        throttle.hold_back("a", 1, start);
+        assert_eq!(throttle.due(start), vec![("a".to_owned(), 1)]);
+
+        throttle.hold_back("a", 2, start + Duration::from_secs(30));
+        assert!(throttle.due(start + Duration::from_secs(60)).is_empty());
+        assert_eq!(throttle.due(start + window), vec![("a".to_owned(), 2)]);
     }
 
     #[test]
