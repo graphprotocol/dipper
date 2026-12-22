@@ -1,5 +1,78 @@
 # Changelog
 
+## [0.4.0](https://github.com/graphprotocol/dipper/compare/v0.3.7...v0.4.0) (2026-12-22)
+
+
+### ⚠ BREAKING CHANGES
+
+* **kafka:** refuse to log in to Kafka without TLS ([#955](https://github.com/graphprotocol/dipper/issues/955))
+* **db:** refuse a database that can't prove who it is ([#954](https://github.com/graphprotocol/dipper/issues/954))
+* **k8s:** keep secrets out of the ConfigMap by default ([#952](https://github.com/graphprotocol/dipper/issues/952))
+* **cli:** take the signing key from a file, not a flag ([#942](https://github.com/graphprotocol/dipper/issues/942))
+
+### Added
+
+* alert when the chain listener falls an hour behind ([#894](https://github.com/graphprotocol/dipper/issues/894)) ([ab3b9a0](https://github.com/graphprotocol/dipper/commit/ab3b9a0120e83b5934b72557986fed848ed96dfd))
+* save the newest chain time read beside the saved time ([#892](https://github.com/graphprotocol/dipper/issues/892)) ([760011f](https://github.com/graphprotocol/dipper/commit/760011f1a669e551a84d6b168e7cb0d547882faf))
+
+
+### Fixed
+
+* **admin:** close idle connections to the admin API ([#944](https://github.com/graphprotocol/dipper/issues/944)) ([03a6992](https://github.com/graphprotocol/dipper/commit/03a69921b261bba773ab607b63a1e50a8fa32e21))
+* **alerts:** post the next Slack alert in full after a count ([#940](https://github.com/graphprotocol/dipper/issues/940)) ([0971e81](https://github.com/graphprotocol/dipper/commit/0971e81dfa6a33148fd460bc2e945664c72bca3e))
+* **cancel:** cancel with the terms the chain shows ([#949](https://github.com/graphprotocol/dipper/issues/949)) ([fa77c69](https://github.com/graphprotocol/dipper/commit/fa77c69c22c7b6f85110c65ab81abe3719244f71))
+* **chain:** give up on a replacement transaction that hangs ([#948](https://github.com/graphprotocol/dipper/issues/948)) ([ed26941](https://github.com/graphprotocol/dipper/commit/ed2694125e910973a7b729ae3ed1b2fadd30c824))
+* **chain:** refuse oversized answers from chain endpoints ([#956](https://github.com/graphprotocol/dipper/issues/956)) ([2eff524](https://github.com/graphprotocol/dipper/commit/2eff524025e0eeb56fb9a883f7d231dc5b89c339))
+* **ci:** stop pull requests cancelling each other's runs ([#939](https://github.com/graphprotocol/dipper/issues/939)) ([02e9ba6](https://github.com/graphprotocol/dipper/commit/02e9ba6dbf131794128afd60416a271cef320e62))
+* **cli:** take the signing key from a file, not a flag ([#942](https://github.com/graphprotocol/dipper/issues/942)) ([e42fee5](https://github.com/graphprotocol/dipper/commit/e42fee59ffcf789662187eb598be59fd076d6469))
+* **db:** refuse a database that can't prove who it is ([#954](https://github.com/graphprotocol/dipper/issues/954)) ([6400b60](https://github.com/graphprotocol/dipper/commit/6400b6080e0ea57ef432fbc5670634df13496b8c))
+* **health:** limit connections to the health and metrics port ([#943](https://github.com/graphprotocol/dipper/issues/943)) ([3d408ed](https://github.com/graphprotocol/dipper/commit/3d408ed14a3fef1279c214e1e9f1ab1ef96913e3))
+* **k8s:** keep secrets out of the ConfigMap by default ([#952](https://github.com/graphprotocol/dipper/issues/952)) ([6fb6b1d](https://github.com/graphprotocol/dipper/commit/6fb6b1d8a9c2beccaa8655f440e5b9bcd1411778))
+* **kafka:** refuse to log in to Kafka without TLS ([#955](https://github.com/graphprotocol/dipper/issues/955)) ([b5a0587](https://github.com/graphprotocol/dipper/commit/b5a0587e42789b3d7caf3fae1edf01694e5db7bf))
+* **listener:** read past a full page of changes already read ([#950](https://github.com/graphprotocol/dipper/issues/950)) ([22d5f4b](https://github.com/graphprotocol/dipper/commit/22d5f4bf956e70a62e18319cf552f775b98c6ec2))
+* **manifest:** refuse manifests that link too many files ([#935](https://github.com/graphprotocol/dipper/issues/935)) ([8e60a09](https://github.com/graphprotocol/dipper/commit/8e60a099acf1391e3c5e44ab7f482082f07a21b3))
+* **network:** limit reads from the subgraph and IISA ([#947](https://github.com/graphprotocol/dipper/issues/947)) ([9d233aa](https://github.com/graphprotocol/dipper/commit/9d233aac524e183def4543546eff7e8a467db9a7))
+* **queue:** put off a job this release can't read ([#945](https://github.com/graphprotocol/dipper/issues/945)) ([3464dde](https://github.com/graphprotocol/dipper/commit/3464dde950a4017c4f008bc9f58084e26cb19071))
+* retry cut-off subgraph reads, plus 9 smaller fixes ([#930](https://github.com/graphprotocol/dipper/issues/930)) ([3689645](https://github.com/graphprotocol/dipper/commit/3689645ef401584a85f935c88954d7da53c66eb5))
+* retry jobs after a brief database failure, plus 4 changes ([#909](https://github.com/graphprotocol/dipper/issues/909)) ([0ebac1b](https://github.com/graphprotocol/dipper/commit/0ebac1b43c0df01f2d54cc26928acc4dfc648773))
+* **startup:** wait for a slow registry and slow takeovers ([#951](https://github.com/graphprotocol/dipper/issues/951)) ([53195bc](https://github.com/graphprotocol/dipper/commit/53195bcd141178c33aaf63a518a87fc102042ed3))
+* stop cancelling indexers before their replacement accepts ([#890](https://github.com/graphprotocol/dipper/issues/890)) ([ccecc9f](https://github.com/graphprotocol/dipper/commit/ccecc9f8539c3bf0247de965ee3d6f0fe4082789))
+* stop expiring offers whose accept isn't saved yet ([#891](https://github.com/graphprotocol/dipper/issues/891)) ([143f60e](https://github.com/graphprotocol/dipper/commit/143f60e04b2de434bfe064a8abb24e293e51a38a))
+* **worker:** replace a slow indexer before the job times out ([#946](https://github.com/graphprotocol/dipper/issues/946)) ([9692d02](https://github.com/graphprotocol/dipper/commit/9692d02b40bc1f6db92ff506d8dd270b4d1923b8))
+
+
+### Changed
+
+* **chain:** check every manager transaction in 1 place ([#915](https://github.com/graphprotocol/dipper/issues/915)) ([c3cf797](https://github.com/graphprotocol/dipper/commit/c3cf797f7aa426673a916da3a7f233a35fcea356))
+* **config:** check the whole config in 1 place ([#931](https://github.com/graphprotocol/dipper/issues/931)) ([31a296c](https://github.com/graphprotocol/dipper/commit/31a296ced9e1fab0d6c747ce6bf32254ef4dd2c8))
+* **config:** read agreement settings 1 way ([#918](https://github.com/graphprotocol/dipper/issues/918)) ([5eed649](https://github.com/graphprotocol/dipper/commit/5eed649795bcba1a91e71beb155f0244d790f939))
+* **deps:** pin dependencies ([#937](https://github.com/graphprotocol/dipper/issues/937)) ([07ff906](https://github.com/graphprotocol/dipper/commit/07ff90637f2b2b9e25ef2f2395f960b7facea571))
+* **deps:** replace google-github-actions/release-please-action action with googleapis/release-please-action v4 ([#938](https://github.com/graphprotocol/dipper/issues/938)) ([b76674e](https://github.com/graphprotocol/dipper/commit/b76674e8fd24fb85e5bf7a572411fa4d98626ad8))
+* **deps:** update actions/checkout action to v6.1.0 ([#903](https://github.com/graphprotocol/dipper/issues/903)) ([692ba10](https://github.com/graphprotocol/dipper/commit/692ba1017a7ff9284399c3b8cceec587a950854e))
+* **deps:** update actions/checkout digest to 11d5960 ([#896](https://github.com/graphprotocol/dipper/issues/896)) ([9d63faf](https://github.com/graphprotocol/dipper/commit/9d63faf5cd52055dc209c9ccc0c03face6b76286))
+* **deps:** update rust crate clap to v4.6.10 ([#905](https://github.com/graphprotocol/dipper/issues/905)) ([5b9b751](https://github.com/graphprotocol/dipper/commit/5b9b751eee8b4f56fafa6a43198fa46529b306db))
+* **deps:** update rust crate pgtemp to 0.7.0 ([#906](https://github.com/graphprotocol/dipper/issues/906)) ([6ed02ed](https://github.com/graphprotocol/dipper/commit/6ed02ed46a17ce45debd629e58aba829c745b560))
+* **deps:** update rust crate tokio to v1.54.2 ([#898](https://github.com/graphprotocol/dipper/issues/898)) ([b3ae3ec](https://github.com/graphprotocol/dipper/commit/b3ae3ec6c5f050676d5facd295ddec05b47b10c1))
+* **deps:** update rust crate tracing to v0.1.45 ([#899](https://github.com/graphprotocol/dipper/issues/899)) ([fb7d91a](https://github.com/graphprotocol/dipper/commit/fb7d91a97fd6d895723c62c446dbfbab9cec8a00))
+* **deps:** update rust crate tracing-subscriber to v0.3.24 ([#900](https://github.com/graphprotocol/dipper/issues/900)) ([b6b35e6](https://github.com/graphprotocol/dipper/commit/b6b35e61660919a20f6122252c4a07dfc5155585))
+* **deps:** update rust crate uuid to v1.29.3 ([#908](https://github.com/graphprotocol/dipper/issues/908)) ([eff0702](https://github.com/graphprotocol/dipper/commit/eff0702eb4248ccfecb1ce46caf5de7b68450226))
+* **deps:** update rust to v1.100.1 ([#904](https://github.com/graphprotocol/dipper/issues/904)) ([b045a4f](https://github.com/graphprotocol/dipper/commit/b045a4f45b798750b9942a2ac39fb2d420e8a4c8))
+* **deps:** update serde crates ([#901](https://github.com/graphprotocol/dipper/issues/901)) ([cdfdc58](https://github.com/graphprotocol/dipper/commit/cdfdc5899d97510d645ae6859d4fb4a0b617da8c))
+* **deps:** update taiki-e/install-action digest to 501bf35 ([#897](https://github.com/graphprotocol/dipper/issues/897)) ([74aee5b](https://github.com/graphprotocol/dipper/commit/74aee5b16fd860c80f2cd1914b21ccb2a8c9ce7a))
+* **deps:** update tonic crates to v0.14.6 ([#902](https://github.com/graphprotocol/dipper/issues/902)) ([1184140](https://github.com/graphprotocol/dipper/commit/11841405de849c97aa315874d67b6990d220fa95))
+* hold reqwest at 0.12 until alloy accepts 0.13 ([#921](https://github.com/graphprotocol/dipper/issues/921)) ([4503d16](https://github.com/graphprotocol/dipper/commit/4503d16590ba1b888cb6b29e76057b758114a860))
+* **listener:** split the chain listener's drain into steps ([#924](https://github.com/graphprotocol/dipper/issues/924)) ([8b4348b](https://github.com/graphprotocol/dipper/commit/8b4348ba85aaafee92eb7c182b8c5bb7a5d19fc2))
+* **reassess:** give the reassessment tests their own file ([#926](https://github.com/graphprotocol/dipper/issues/926)) ([149b511](https://github.com/graphprotocol/dipper/commit/149b5115e0d0d534c4bc527e3623740aa569f835))
+* **reassess:** split the reassessment job into steps ([#928](https://github.com/graphprotocol/dipper/issues/928)) ([c54b4a5](https://github.com/graphprotocol/dipper/commit/c54b4a566d7969571341bbd070e148e91db92864))
+* **registry:** replace the reconcile flags with 1 enum ([#934](https://github.com/graphprotocol/dipper/issues/934)) ([af64d3c](https://github.com/graphprotocol/dipper/commit/af64d3c35f5e7181ed46d9d130cf4cad1a9859af))
+* **registry:** reuse 1 status update for 2 more changes ([#932](https://github.com/graphprotocol/dipper/issues/932)) ([fd31db3](https://github.com/graphprotocol/dipper/commit/fd31db3607b8cc037c519c7f91d94fc06bcc4dbf))
+* **registry:** stop copying registry types between crates ([#923](https://github.com/graphprotocol/dipper/issues/923)) ([4598cee](https://github.com/graphprotocol/dipper/commit/4598ceebab3338510ed995bd32fe391fc3df166d))
+* **registry:** write each SQL column list once ([#913](https://github.com/graphprotocol/dipper/issues/913)) ([8815af9](https://github.com/graphprotocol/dipper/commit/8815af90058d703d09cae8fb674c62c384b167da))
+* **selection:** load the offer exclusions in 1 place ([#925](https://github.com/graphprotocol/dipper/issues/925)) ([6f4eb91](https://github.com/graphprotocol/dipper/commit/6f4eb91b9e6982a150f29dbaf013228139f408e8))
+* **service:** stop every background service the same way ([#917](https://github.com/graphprotocol/dipper/issues/917)) ([3f5e107](https://github.com/graphprotocol/dipper/commit/3f5e10741c21f58156f404d417bcf953fb5b5900))
+* **subgraph:** send every subgraph query through 1 client ([#922](https://github.com/graphprotocol/dipper/issues/922)) ([d5d772d](https://github.com/graphprotocol/dipper/commit/d5d772d01cc8397f112e82a40affce67e9834297))
+* **tests:** share 1 test stand-in per mocked trait ([#912](https://github.com/graphprotocol/dipper/issues/912)) ([fd17f32](https://github.com/graphprotocol/dipper/commit/fd17f32fb7f4e06a77d8f02937403e611f42f017))
+
 ## [0.3.7](https://github.com/graphprotocol/dipper/compare/v0.3.6...v0.3.7) (2026-12-15)
 
 
