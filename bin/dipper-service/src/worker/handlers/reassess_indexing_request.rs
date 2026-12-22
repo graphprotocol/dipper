@@ -52,8 +52,7 @@ const CONDITION_AGREEMENT_OWNER: u16 = 1u16 << 1;
 pub struct Ctx<R, W, I, T> {
     pub signer: Arc<Eip712Signer>,
     pub agreement_conf: Arc<IndexingAgreementConfig>,
-    /// EIP-712 domain the RCA terms hash is computed under, to persist
-    /// `terms_version_hash` for the cancel path.
+    /// EIP-712 domain the RCA terms hash stored as `terms_version_hash` is computed under.
     pub rca_domain: Arc<std::sync::RwLock<thegraph_core::alloy::sol_types::Eip712Domain>>,
     pub chain_price: Arc<BTreeMap<ChainId, IndexingAgreementChainPrices>>,
     pub registry: R,
@@ -804,8 +803,6 @@ where
         let nonce_uuid = uuid::Uuid::now_v7();
         let agreement_id_candidate = compute_on_chain_id(nonce_uuid, &terms);
 
-        // Persist the EIP-712 terms hash now so the cancel path can pass it to
-        // the manager's cancelAgreement().
         let terms_version_hash = Some(compute_terms_version_hash(
             nonce_uuid,
             &terms,
@@ -1138,9 +1135,8 @@ fn new_offer(
     })
 }
 
-/// Compute the EIP-712 terms hash persisted for the protocol-managed cancel
-/// path, reusing the proposal signer's RCA-to-sol conversion and signing-hash so
-/// the value matches the hash dipper signs over.
+/// Compute the EIP-712 terms hash stored with an agreement, reusing the proposal signer's
+/// RCA-to-sol conversion and signing-hash so the value matches the hash dipper signs over.
 #[expect(
     clippy::expect_used,
     reason = "predates this lint; fix when next touched"

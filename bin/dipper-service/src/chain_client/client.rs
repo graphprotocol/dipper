@@ -380,9 +380,10 @@ fn still_live(state: u16) -> bool {
     pending_offer || (accepted && state & STATE_NOTICE_GIVEN == 0)
 }
 
-fn on_chain(state: u16) -> AgreementOnChain {
+/// What an agreement's `state` flags show, given the hash of its current terms.
+fn on_chain(state: u16, terms_hash: B256) -> AgreementOnChain {
     if still_live(state) {
-        AgreementOnChain::Live
+        AgreementOnChain::Live { terms_hash }
     } else if state & STATE_BY_PROVIDER != 0 {
         AgreementOnChain::EndedByIndexer
     } else {
@@ -1092,17 +1093,18 @@ impl AlloyChainClient {
         .await
     }
 
-    /// The agreement's `AgreementDetails.state` flags for its current terms.
-    async fn agreement_state(&self, agreement_id: &[u8; 16]) -> Result<u16, ChainClientError> {
+    /// The agreement's details for its current terms.
+    async fn agreement_details(
+        &self,
+        agreement_id: &[u8; 16],
+    ) -> Result<IRecurringCollector::AgreementDetails, ChainClientError> {
         let call = IRecurringCollector::getAgreementDetailsCall {
             agreementId: FixedBytes::<16>::from_slice(agreement_id),
             index: thegraph_core::alloy::primitives::U256::from(VERSION_CURRENT),
         };
         let collector = self.inner.recurring_collector_address;
-        Ok(self
-            .view_at_seen_block(collector, call, "get_agreement_details")
-            .await?
-            .state)
+        self.view_at_seen_block(collector, call, "get_agreement_details")
+            .await
     }
 
     /// Run a read-only contract call at the endpoint's latest block, as of [`HEAD_REUSE`] ago at
@@ -1383,7 +1385,8 @@ impl ChainClient for AlloyChainClient {
         &self,
         agreement_id: &[u8; 16],
     ) -> Result<AgreementOnChain, ChainClientError> {
-        Ok(on_chain(self.agreement_state(agreement_id).await?))
+        let details = self.agreement_details(agreement_id).await?;
+        Ok(on_chain(details.state, details.versionHash))
     }
 
     async fn reconcile_provider(
@@ -1623,15 +1626,19 @@ mod tests {
     fn tells_an_end_by_the_indexer_from_any_other() {
         const BY_PAYER: u16 = 16;
         let ended = STATE_REGISTERED | STATE_ACCEPTED | STATE_NOTICE_GIVEN;
+        let terms_hash = B256::repeat_byte(0xaa);
         assert_eq!(
-            on_chain(ended | STATE_BY_PROVIDER),
+            on_chain(ended | STATE_BY_PROVIDER, terms_hash),
             AgreementOnChain::EndedByIndexer
         );
-        assert_eq!(on_chain(ended | BY_PAYER), AgreementOnChain::NotLive);
-        assert_eq!(on_chain(0), AgreementOnChain::NotLive);
         assert_eq!(
-            on_chain(STATE_REGISTERED | STATE_ACCEPTED),
-            AgreementOnChain::Live
+            on_chain(ended | BY_PAYER, terms_hash),
+            AgreementOnChain::NotLive
+        );
+        assert_eq!(on_chain(0, B256::ZERO), AgreementOnChain::NotLive);
+        assert_eq!(
+            on_chain(STATE_REGISTERED | STATE_ACCEPTED, terms_hash),
+            AgreementOnChain::Live { terms_hash }
         );
     }
 

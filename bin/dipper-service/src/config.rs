@@ -875,7 +875,6 @@ impl Default for AlertsConfig {
                 "chain_listener_set_aside_changes_failing",
                 "expiration_clock_stale",
                 "expiration_chain_time_behind",
-                "stale_agreement_uncancellable",
                 "liveness_abandonment_paused",
                 "studio_request_chain_refused",
                 "studio_request_consumer_stalled",

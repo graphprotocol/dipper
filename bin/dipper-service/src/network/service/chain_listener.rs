@@ -61,7 +61,7 @@ use super::chain_events::{
     AgreementState, AgreementStateSnapshot, ChainEventSource, ChangedAgreementsResult, Cursor,
 };
 use crate::{
-    chain_client::ChainClient,
+    chain_client::{AgreementOnChain, ChainClient},
     config::ChainListenerConfig,
     registry::{
         AgreementRegistry, CancelKind, IndexingAgreement, IndexingAgreementStatus,
@@ -2218,18 +2218,19 @@ where
     let reason = crate::cancel_dispatch::CancelReason::NotWanted;
     // An expired one is read first, so one that really expired keeps its status.
     let started = if old_agreement.status == IndexingAgreementStatus::Expired {
-        match expired_but_live(chain_client, &old_agreement).await {
-            Some(true) => {
+        match read_expired(chain_client, &old_agreement).await {
+            Some(AgreementOnChain::Live { terms_hash }) => {
                 crate::cancel_dispatch::start_cancel_seen_live(
                     registry,
                     chain_client,
                     &old_agreement,
+                    terms_hash,
                     reason,
                     config,
                 )
                 .await
             }
-            Some(false) => return Ok(true),
+            Some(_) => return Ok(true),
             None => return Ok(false),
         }
     } else {
@@ -2243,18 +2244,17 @@ where
     ))
 }
 
-/// Whether an agreement marked `Expired` is live on-chain after all, accepted unseen by a
-/// lagging listener; `None`, logged, when the chain can't be read. One that really expired
-/// stays `Expired`.
-async fn expired_but_live<T: ChainClient>(
+/// What the chain shows of an agreement marked `Expired`, which may be live after all, accepted
+/// unseen by a lagging listener; `None`, logged, when the chain can't be read.
+async fn read_expired<T: ChainClient>(
     chain_client: &T,
     agreement: &IndexingAgreement,
-) -> Option<bool> {
+) -> Option<AgreementOnChain> {
     match chain_client
         .agreement_on_chain(agreement.id.as_bytes())
         .await
     {
-        Ok(on_chain) => Some(on_chain.is_live()),
+        Ok(on_chain) => Some(on_chain),
         Err(err) => {
             tracing::warn!(
                 old_agreement_id = %agreement.id,

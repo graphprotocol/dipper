@@ -476,7 +476,6 @@ fn failed_attempts(err: &ChainClientError) -> u32 {
             receipt_checked: false,
             ..
         } => 0,
-        ChainClientError::MissingTermsVersionHash { .. } => MAX_CANCEL_ATTEMPTS,
         _ => 1,
     }
 }
@@ -695,7 +694,7 @@ mod tests {
                 return Err(ChainClientError::RpcError(anyhow::anyhow!("rpc down")));
             }
             Ok(if self.live.load(Ordering::SeqCst) {
-                AgreementOnChain::Live
+                AgreementOnChain::live_if(true)
             } else if self.ended_by_indexer || self.indexer_ends_it_first {
                 AgreementOnChain::EndedByIndexer
             } else {
@@ -1264,22 +1263,6 @@ mod tests {
             assert_eq!(chain.cancels_sent.load(Ordering::SeqCst), 0);
             assert_eq!(registry.attempts.load(Ordering::SeqCst), 1);
         }
-    }
-
-    #[tokio::test]
-    async fn gives_up_at_once_on_an_agreement_it_can_never_cancel() {
-        // Without a stored terms hash no cancel can be sent, so retrying only delays the alert.
-        let mut registry = registry_with_one(true);
-        registry.cancelling[0].agreement.terms_version_hash = None;
-        let chain = live_chain();
-
-        retry(&registry, &chain, 0).await;
-
-        assert_eq!(
-            registry.attempts.load(Ordering::SeqCst),
-            MAX_CANCEL_ATTEMPTS
-        );
-        assert_eq!(chain.cancels_sent.load(Ordering::SeqCst), 0);
     }
 
     #[tokio::test]
