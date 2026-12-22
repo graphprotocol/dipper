@@ -1051,7 +1051,8 @@ fn default_max_retries() -> u32 {
     3
 }
 
-/// Indexer gRPC client configuration (for sending RCA proposals to indexers)
+/// Indexer gRPC client configuration (for sending RCA proposals to indexers). Whatever is set
+/// here, all attempts at 1 proposal together end within 255s, to leave time for what follows.
 #[serde_as]
 #[derive(Debug, Clone, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -1067,9 +1068,9 @@ pub struct IndexerClientConfig {
     #[serde_as(as = "serde_with::DurationSeconds")]
     pub connect_timeout: Duration,
 
-    /// Retries after UNAVAILABLE, ABORTED, DEADLINE_EXCEEDED or RESOURCE_EXHAUSTED (default: 3,
-    /// 1s, 2s, 4s and so on apart), but after RESOURCE_EXHAUSTED only once. If every attempt fails
-    /// with these, 1 at least with RESOURCE_EXHAUSTED, the offer is recorded as `INDEXER_BUSY`.
+    /// Retries after UNAVAILABLE, ABORTED, DEADLINE_EXCEEDED or, once only, RESOURCE_EXHAUSTED
+    /// (default: 3, 1s, 2s, 4s and so on apart). If all fail with these, 1 at least with the last,
+    /// the offer is recorded as `INDEXER_BUSY`, or as unanswered when they take over 255s.
     #[serde(default = "default_indexer_max_retries")]
     pub max_retries: u32,
 }

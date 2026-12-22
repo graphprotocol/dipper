@@ -31,6 +31,15 @@ const FOLLOW_UP_RETRY_BASE: Duration = Duration::from_secs(1);
 /// The most database calls made once the indexer has answered: the status, its read-back after a
 /// lost reply, the pending cancellations, the request read and a queue push.
 const FOLLOW_UP_STEPS: u32 = 5;
+/// How far into the job failed steps are tried again. Every step can then wait out the database's
+/// connection timeout once and still end before the job's own timeout, which would have the job
+/// run, and the proposal sent, again.
+const STEPS_START_BY: Duration =
+    PROCESS_JOB_TIMEOUT.saturating_sub(ACQUIRE_TIMEOUT.saturating_mul(FOLLOW_UP_STEPS));
+
+/// How far into the job the indexer's answer is waited for. It leaves the first step time for its
+/// retries, as nothing else would record that no answer came or look for another indexer.
+const ANSWERED_BY: Duration = STEPS_START_BY.saturating_sub(FOLLOW_UP_RETRY_WINDOW);
 
 /// Runs `call`, a step made once the indexer has answered, trying it again in place while it fails
 /// in a way a retry can fix. A step still failing after [`FOLLOW_UP_RETRY_WINDOW`] drops the job.
@@ -44,10 +53,7 @@ where
     F: FnMut() -> Fut,
     Fut: Future<Output = JobResult<T>>,
 {
-    // Retries stop early enough that the try in flight and a first try at every later step can
-    // each wait out the database's connection timeout and still end before the job's timeout.
-    let give_up_at = (Instant::now() + FOLLOW_UP_RETRY_WINDOW)
-        .min(job_started + PROCESS_JOB_TIMEOUT.saturating_sub(ACQUIRE_TIMEOUT * FOLLOW_UP_STEPS));
+    let give_up_at = (Instant::now() + FOLLOW_UP_RETRY_WINDOW).min(job_started + STEPS_START_BY);
     let mut retries = 0;
     loop {
         match call().await {
@@ -222,15 +228,16 @@ where
         "Sending indexing agreement proposal"
     );
 
-    let response = ctx
-        .indexer_client
-        .send_indexing_agreement_proposal(
-            &indexer_url,
-            *agreement_id,
-            agreement.terms,
-            agreement.nonce_uuid,
-        )
-        .await;
+    // The client limits each attempt, not all its retries together.
+    let send = ctx.indexer_client.send_indexing_agreement_proposal(
+        &indexer_url,
+        *agreement_id,
+        agreement.terms,
+        agreement.nonce_uuid,
+    );
+    let response = tokio::time::timeout_at(job_started + ANSWERED_BY, send)
+        .await
+        .unwrap_or(Err(DipsError::NoAnswerInTime));
 
     match response {
         Ok(resp) => match resp.outcome {
@@ -1504,20 +1511,58 @@ mod tests {
         assert_eq!(case.queue.lock().unwrap().reassess_calls.len(), 1);
     }
 
-    /// An indexer that answers a minute before the job's timeout leaves no time for retries, so
-    /// none is made: the job must end before the timeout cancels it and runs it again.
+    /// An indexer that keeps the send going for ever counts as unresponsive while there is still
+    /// time to find a replacement, even when the first tries to record that and to queue the
+    /// reassessment fail. Cut off by the job's timeout, the job would run again instead.
     #[tokio::test(start_paused = true)]
-    async fn a_proposal_answered_late_in_the_job_retries_nothing() {
-        let case = follow_up_case(
-            MockIndexerClient::failing()
-                .answering_after(PROCESS_JOB_TIMEOUT - Duration::from_secs(60)),
-        );
+    async fn an_indexer_still_unanswered_late_in_the_job_is_unresponsive() {
+        let case =
+            follow_up_case(MockIndexerClient::accepting().answering_after(PROCESS_JOB_TIMEOUT * 2));
+        case.registry.lock().unwrap().write_failures = 1;
+        case.queue.lock().unwrap().push_failures = 1;
+
+        let result =
+            tokio::time::timeout(PROCESS_JOB_TIMEOUT, handle(case.ctx, &case.message)).await;
+
+        assert!(matches!(result, Ok(Ok(()))), "{result:?}");
+        assert_eq!(case.registry.lock().unwrap().marked_failed.len(), 1);
+        let queue = case.queue.lock().unwrap();
+        assert_eq!(queue.reassess_calls.len(), 1);
+        assert!(queue.offers.is_empty());
+    }
+
+    /// With no answer, a write that keeps failing is given up on while the steps after it could
+    /// still have ended before the job's timeout cancels it and runs it again.
+    #[tokio::test(start_paused = true)]
+    async fn retries_late_in_the_job_stop_in_time_for_the_steps_after_them() {
+        let case =
+            follow_up_case(MockIndexerClient::accepting().answering_after(PROCESS_JOB_TIMEOUT * 2));
         case.registry.lock().unwrap().write_failures = u32::MAX;
+        let started = Instant::now();
 
         let result = handle(case.ctx, &case.message).await;
 
         assert!(matches!(result, Err(JobError::Fatal(_))), "{result:?}");
-        assert_eq!(case.registry.lock().unwrap().write_attempts, 1);
+        assert!(case.registry.lock().unwrap().write_attempts > 1);
+        assert!(started.elapsed() <= STEPS_START_BY);
+    }
+
+    /// Each step has its own time for retries, which the end of the time for all steps cuts short.
+    #[tokio::test(start_paused = true)]
+    async fn a_step_failing_once_the_time_for_steps_is_over_is_not_tried_again() {
+        let job_started = Instant::now();
+        tokio::time::advance(STEPS_START_BY).await;
+        let agreement_id = IndexingAgreementId::from_bytes(rand::random());
+        let mut calls = 0;
+
+        let result: JobResult<()> = after_send("a step", &agreement_id, job_started, || {
+            calls += 1;
+            async { Err(JobError::Retryable(anyhow::anyhow!("down"), Duration::ZERO)) }
+        })
+        .await;
+
+        assert!(matches!(result, Err(JobError::Fatal(_))), "{result:?}");
+        assert_eq!(calls, 1);
     }
 
     /// A status write that lands but loses its reply is tried again and read back: 1 extra call.
