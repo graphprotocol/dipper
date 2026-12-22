@@ -124,11 +124,11 @@ where
     Ok(id)
 }
 
-/// Pop a job from the queue
-pub async fn pop<'q, E, T>(executor: E) -> anyhow::Result<Option<PgJob<T>>>
+/// Pop a job from the queue. Its descriptor comes back as text, so 1 the caller can't read doesn't
+/// fail the query.
+pub async fn pop<'q, E>(executor: E) -> anyhow::Result<Option<PgJob>>
 where
     E: sqlx::Executor<'q, Database = Postgres>,
-    T: for<'de> serde::Deserialize<'de> + Send + Unpin + 'static,
 {
     // MATERIALIZED is required for correctness, not perf: without it Postgres
     // re-runs the `FOR UPDATE SKIP LOCKED LIMIT 1` subquery per outer row and
@@ -152,7 +152,13 @@ where
                 status = $1
             FROM next_job
             WHERE pgmq_queue.id = next_job.id
-            RETURNING pgmq_queue.*"#,
+            RETURNING
+                pgmq_queue.id,
+                created_at,
+                updated_at,
+                max_attempts,
+                attempt_count,
+                descriptor::text AS descriptor"#,
     )
     .bind(PgJobStatus::Running)
     .bind(PgJobStatus::Queued)
@@ -333,7 +339,7 @@ where
 }
 
 #[derive(sqlx::FromRow)]
-pub struct PgJob<T> {
+pub struct PgJob {
     /// The job ID.
     pub(crate) id: JobId,
     /// The job creation timestamp.
@@ -347,7 +353,7 @@ pub struct PgJob<T> {
     pub(crate) attempt_count: i32,
 
     /// The job descriptor (serialized).
-    pub(crate) descriptor: Json<T>,
+    pub(crate) descriptor: String,
 }
 
 /// The scheduling priority of a job; `pop()` serves higher priority first. Interactive: a human or
