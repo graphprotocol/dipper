@@ -6,6 +6,7 @@ use std::{collections::VecDeque, pin::pin, sync::Arc, time::Duration};
 
 use axum::{
     Router,
+    body::to_bytes,
     extract::{Request, State},
     http::StatusCode,
     middleware::{self, Next},
@@ -25,12 +26,15 @@ use tokio::{
 };
 
 /// The most connections 1 server keeps open. The probes, a scraper and a few operators need far
-/// fewer, and past it the oldest is closed, so a new probe is answered however many sit idle.
+/// fewer, and past it the oldest idle 1 is closed, so a new probe is answered however many sit idle.
 const MAX_OPEN: usize = 100;
 
 /// How long a connection may take to send a request's headers, counted from when it opens or from
-/// the answer before.
-const HEADERS_WITHIN: Duration = Duration::from_secs(10);
+/// the answer before, and then how long to send its body.
+const RECEIVED_WITHIN: Duration = Duration::from_secs(10);
+
+/// The longest request body a server here reads.
+pub const MAX_BODY_BYTES: u32 = 1024 * 1024;
 
 /// How far apart a server starts on the requests of 1 connection, which holds [`MAX_OPEN`] clients
 /// asking nonstop to 500 a second in all. No connection waits for another, or a probe could be
@@ -45,7 +49,7 @@ fn http1() -> auto::Builder<TokioExecutor> {
     let mut http = auto::Builder::new(TokioExecutor::new()).http1_only();
     http.http1()
         .timer(TokioTimer::new())
-        .header_read_timeout(HEADERS_WITHIN);
+        .header_read_timeout(RECEIVED_WITHIN);
     http
 }
 
@@ -58,7 +62,8 @@ struct Connection {
 
 impl Connection {
     /// Closes the connection unless a request on it is being worked on. Says whether it did, once
-    /// the socket is closed: aborting the task only asks for that.
+    /// the socket is closed: aborting the task only asks for that. Waiting for it also lets the
+    /// connections just taken be answered before a burst of new ones pushes them out.
     async fn close_unless_working(&mut self) -> bool {
         // Held until the task has ended, so it can't start on a request meanwhile.
         let Ok(_idle) = self.working.try_lock() else {
@@ -70,6 +75,17 @@ impl Connection {
     }
 }
 
+/// Closes the oldest connection on which no request is being worked on. Says whether there was 1.
+async fn close_oldest_idle(open: &mut VecDeque<Connection>) -> bool {
+    for (index, connection) in open.iter_mut().enumerate() {
+        if connection.close_unless_working().await {
+            open.remove(index);
+            return true;
+        }
+    }
+    false
+}
+
 /// What a connection's requests wait for before they are worked on.
 #[derive(Clone)]
 struct Turn {
@@ -79,8 +95,15 @@ struct Turn {
     working: Arc<Mutex<()>>,
 }
 
-/// Works on 1 request, once it is its turn, while holding the connection's `working` lock.
+/// Works on 1 request, once it has all arrived and it is its turn, while holding the connection's
+/// `working` lock.
 async fn work(State(turn): State<Turn>, request: Request, next: Next) -> Response {
+    let (head, body) = request.into_parts();
+    let body = match timeout(RECEIVED_WITHIN, to_bytes(body, MAX_BODY_BYTES as usize)).await {
+        Ok(Ok(body)) => body,
+        Ok(Err(_)) => return StatusCode::PAYLOAD_TOO_LARGE.into_response(),
+        Err(_) => return StatusCode::REQUEST_TIMEOUT.into_response(),
+    };
     {
         let mut next_start = turn.next_start.lock().await;
         sleep_until(*next_start).await;
@@ -90,7 +113,7 @@ async fn work(State(turn): State<Turn>, request: Request, next: Next) -> Respons
     let Ok(_working) = turn.working.try_lock() else {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     };
-    next.run(request).await
+    next.run(Request::from_parts(head, body.into())).await
 }
 
 /// Answers requests to `listener` with `app` until `stop` fires, then finishes those it is working
@@ -112,15 +135,13 @@ pub async fn serve(
             _ = stop.recv() => break,
         };
         open.retain(|connection| !connection.task.is_finished());
-        if open.len() >= MAX_OPEN
-            && let Some(oldest) = open.pop_front()
-        {
-            oldest.task.abort();
-            // The socket closes only once the task has ended. Waiting for that also lets the
-            // connections just taken be answered before a burst of new ones pushes them out.
-            let _ = oldest.task.await;
+        if open.len() >= MAX_OPEN {
             metrics::counter!(crate::telemetry::CONNECTIONS_CLOSED, "server" => server)
                 .increment(1);
+            // With a request being worked on everywhere, the new connection is the 1 closed.
+            if !close_oldest_idle(&mut open).await {
+                continue;
+            }
         }
         let _ = stream.set_nodelay(true);
         let working = Arc::default();
@@ -248,18 +269,65 @@ pub mod tests {
         assert!(answer.ends_with("done"), "{answer}");
     }
 
+    /// A cut-off admin call could leave a request stored with nobody told to act on it.
+    #[tokio::test]
+    async fn a_full_server_never_closes_a_connection_it_is_working_for() {
+        //* Given - as many requests being worked on as there may be connections, but 1
+        let go = Arc::new(tokio::sync::Semaphore::new(0));
+        let started = Arc::new(tokio::sync::Semaphore::new(0));
+        let slow = {
+            let (go, started) = (go.clone(), started.clone());
+            async move || {
+                started.add_permits(1);
+                let _ = go.acquire().await;
+                "done"
+            }
+        };
+        let (_stop, addr) = serving(Router::new().route("/", get(slow))).await;
+        let request = "GET / HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n";
+        let mut running = Vec::new();
+        for _ in 1..MAX_OPEN {
+            running.push(send(addr, request).await);
+        }
+        let _all = started
+            .acquire_many(u32::try_from(MAX_OPEN - 1).unwrap())
+            .await
+            .unwrap();
+
+        //* When - an idle connection, then a request that takes its place, then 1 with no place left
+        let mut idle = send(addr, "").await;
+        running.push(send(addr, request).await);
+        let idle = timeout(Duration::from_secs(2), idle.read(&mut [0; 1])).await;
+        let _last = started.acquire().await.unwrap();
+        let mut refused = send(addr, "").await;
+        let refused = timeout(Duration::from_secs(2), refused.read(&mut [0; 1])).await;
+
+        //* Then
+        assert!(idle.is_ok(), "the idle connection is still open");
+        assert!(refused.is_ok(), "a connection past the limit is still open");
+        go.add_permits(MAX_OPEN);
+        for mut connection in running {
+            let mut answer = String::new();
+            connection.read_to_string(&mut answer).await.unwrap();
+            assert!(answer.ends_with("done"), "cut off: {answer:?}");
+        }
+    }
+
     /// Checks that the server at `addr` closes a connection that sends nothing, and 1 that stops
-    /// partway through its headers, once [`HEADERS_WITHIN`] has passed. Needs a paused clock.
+    /// partway through its headers or its body, once [`RECEIVED_WITHIN`] has passed. Needs a paused
+    /// clock.
     pub async fn assert_closes_silent_connections(addr: SocketAddr) {
-        for sent in ["", "GET /health HTTP/1.1\r\nHost: x\r\n"] {
+        let headers = "POST / HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\n";
+        let half_a_body = format!("{headers}Content-Length: 40\r\n\r\n{{");
+        for sent in ["", headers, &half_a_body] {
             let mut stream = TcpStream::connect(addr).await.unwrap();
             stream.write_all(sent.as_bytes()).await.unwrap();
             let opened = Instant::now();
 
-            let closed = timeout(HEADERS_WITHIN * 6, stream.read_to_end(&mut Vec::new())).await;
+            let closed = timeout(RECEIVED_WITHIN * 6, stream.read_to_end(&mut Vec::new())).await;
 
             assert!(closed.is_ok(), "still open after sending {sent:?}");
-            assert!(opened.elapsed() >= HEADERS_WITHIN - Duration::from_secs(1));
+            assert!(opened.elapsed() >= RECEIVED_WITHIN - Duration::from_secs(1));
         }
     }
 
