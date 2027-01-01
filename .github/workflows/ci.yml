@@ -46,7 +46,7 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Install cargo-machete
-        uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c # v2
+        uses: taiki-e/install-action@81b89d44df846439960c6ad4e5581e1a72ab5ba7 # v2
         with:
           tool: cargo-machete
 
@@ -73,7 +73,7 @@ jobs:
           sweep-cache: true
 
       - name: Install cargo-nextest
-        uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c # v2
+        uses: taiki-e/install-action@81b89d44df846439960c6ad4e5581e1a72ab5ba7 # v2
         with:
           tool: cargo-nextest
 
